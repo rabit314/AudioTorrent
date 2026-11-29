@@ -24,7 +24,7 @@ class AutomaticTextAndCacheTest {
   private val context: Context get() = ApplicationProvider.getApplicationContext()
   private val track = ReadAlongTrack("plan016-public-fixture", 3)
   private val identity = BookIdentity("Public Fixture", "Test Author")
-  private val edition = BookEdition(identity.title, identity.author, "English", "EPUB", null, "https://zlib.li/book/16")
+  private val edition = BookEdition(identity.title, identity.author, "English", "EPUB", null, "https://libgen.li/ads.php?md5=0123456789abcdef0123456789abcdef", provider = TextProvider.LIBGEN, providerId = "0123456789abcdef0123456789abcdef")
   private val text = "The little boat moved slowly across the quiet water."
   private fun book() = StoredReadAlongBook("public-book", EpubBook(identity.title, identity.author,
     listOf(EpubChapter(1, "c", "c.xhtml", "One", text, 10))), "fixture.epub")
@@ -49,58 +49,55 @@ class AutomaticTextAndCacheTest {
     finally { main { r.close() }; db.close(); context.deleteDatabase(name) }
   }
 
-  @Test fun clearMatchAutomaticallyDownloadsImportsAndAttachesOnlySelectedTracks() = runBlocking {
+  @Test fun activatingAndViewingTextNeverSearchesAutomaticallyAndManualSelectionAttachesSelectedTracks() = runBlocking {
     val searches = AtomicInteger(); val downloads = AtomicInteger()
     val catalog = object : BookCatalog {
       override fun search(query: String): List<BookEdition> { searches.incrementAndGet(); assertEquals(identity.query, query); return listOf(edition) }
       override fun download(edition: BookEdition, renderedHtml: String?): Triple<ByteArray, String, String> { downloads.incrementAndGet(); return epub() }
     }
     fixture(catalog) { r, store ->
-      main { r.ensureBookText(identity, setOf(3, 4), track.copy(fileIndex = 9)) }
-      assertEquals(0, searches.get())
-      main { r.ensureBookText(identity, setOf(3, 4)); r.ensureBookText(identity, setOf(3, 4)) }
+      delay(150)
+      assertEquals(0, searches.get()); assertEquals(0, downloads.get())
+      main { r.searchBooks(identity.query, title = identity.title, author = identity.author) }
+      eventually { r.state.value.editions.isNotEmpty() && !r.state.value.searching }
+      assertEquals(1, searches.get()); assertEquals(0, downloads.get())
+      main { r.downloadEdition(r.state.value.editions.single(), setOf(3, 4)) }
       eventually { r.state.value.bookId != null && r.state.value.lines.isNotEmpty() }
       assertEquals(identity.title, r.state.value.title); assertEquals(setOf(3, 4), store.associatedTracks(r.state.value.bookId!!))
       assertNull(store.book(track.copy(fileIndex = 9)))
-      main { r.setVisible(false); r.setVisible(true); r.ensureBookText(identity, setOf(3, 4)) }
       assertEquals(1, searches.get()); assertEquals(1, downloads.get())
-    }
-  }
-
-  @Test fun uncertainEditionRequiresChoiceAndDoesNotSearchAgainOnViewOrTrackReturn() = runBlocking {
-    val searches = AtomicInteger(); val downloads = AtomicInteger()
-    fixture(object : BookCatalog {
-      override fun search(query: String): List<BookEdition> { searches.incrementAndGet(); return listOf(edition.copy(author = "Unknown")) }
-      override fun download(edition: BookEdition, renderedHtml: String?): Triple<ByteArray, String, String> { downloads.incrementAndGet(); return epub() }
-    }) { r, _ ->
-      main { r.ensureBookText(identity.copy(author = ""), setOf(3)) }
-      eventually { r.state.value.choosingEdition }
-      main { r.setVisible(false); r.setVisible(true); r.ensureBookText(identity.copy(author = ""), setOf(3)); r.activate(track.copy(fileIndex = 8)) }
-      loaded(r); main { r.activate(track) }; loaded(r)
-      main { r.ensureBookText(identity.copy(author = ""), setOf(3)) }
-      assertTrue(r.state.value.choosingEdition); assertEquals(1, searches.get()); assertEquals(0, downloads.get())
     }
   }
 
   @Test fun browserAccessResumesSearchAndThenThePendingDownloadAcrossViewSwitch() = runBlocking {
     val searches = AtomicInteger(); val downloads = AtomicInteger()
     fixture(object : BookCatalog {
-      override fun search(query: String): List<BookEdition> { searches.incrementAndGet(); throw SiteAccessRequired("https://zlib.li/s/Public") }
+      override fun search(query: String): List<BookEdition> { searches.incrementAndGet(); throw SiteAccessRequired("https://libgen.li/index.php?req=Public") }
       override fun download(edition: BookEdition, renderedHtml: String?): Triple<ByteArray, String, String> {
         if (downloads.incrementAndGet() == 1) throw SiteAccessRequired(edition.url)
         return epub()
       }
     }) { r, _ ->
-      main { r.ensureBookText(identity, setOf(3)) }; eventually { r.state.value.accessUrl != null }
-      main { r.resumeSiteAccess("""<z-bookcard href="/book/16" title="Public Fixture" author="Test Author" language="English" extension="epub"></z-bookcard>""", "https://zlib.li/s/Public", track) }
-      eventually { r.state.value.accessUrl == edition.url }
-      main { r.setVisible(false); r.setVisible(true); r.resumeSiteAccess("<html>Download</html>", edition.url, track) }
+      main { r.searchBooks(identity.query, title = identity.title, author = identity.author) }; eventually { r.state.value.accessUrl != null }
+      val libgenHtml = """
+        <table id="tablelibgen"><tbody><tr>
+          <td><a href="edition.php?id=16">Public Fixture</a></td>
+          <td>Test Author</td><td></td><td>2020</td><td>English</td><td>100</td><td>1 MB</td><td>epub</td>
+          <td><a href="/ads.php?md5=0123456789abcdef0123456789abcdef">1</a></td>
+        </tr></tbody></table>
+      """.trimIndent()
+      main { r.resumeSiteAccess(libgenHtml, "https://libgen.li/index.php?req=Public", track) }
+      eventually { r.state.value.editions.isNotEmpty() && r.state.value.accessUrl == null }
+      val resolvedEdition = r.state.value.editions.single()
+      main { r.downloadEdition(resolvedEdition, setOf(3)) }
+      eventually { r.state.value.accessUrl == resolvedEdition.url }
+      main { r.setVisible(false); r.setVisible(true); r.resumeSiteAccess("<html><a href='get.php?md5=0123456789abcdef0123456789abcdef&key=k'>GET</a></html>", resolvedEdition.url, track) }
       eventually { r.state.value.bookId != null && r.state.value.lines.isNotEmpty() }
       assertEquals(1, searches.get()); assertEquals(2, downloads.get())
     }
   }
 
-  @Test fun failedAutoDownloadHasTargetedRetryAndInvalidImportRecovery() = runBlocking {
+  @Test fun failedManualDownloadHasTargetedRetryAndInvalidImportRecovery() = runBlocking {
     val downloads = AtomicInteger()
     fixture(object : BookCatalog {
       override fun search(query: String) = listOf(edition)
@@ -109,13 +106,13 @@ class AutomaticTextAndCacheTest {
         return Triple("<html>Not a book</html>".toByteArray(), "bad.epub", "application/epub+zip")
       }
     }) { r, _ ->
-      main { r.ensureBookText(identity, setOf(3)) }; eventually { r.state.value.recoveryLabel == "Retry ebook download" }
+      main { r.downloadEdition(edition, setOf(3)) }; eventually { r.state.value.recoveryLabel == "Retry ebook download" }
       main { r.retry() }; eventually { r.state.value.recovery == ReadAlongRecovery.PICK_FILE }
       assertEquals(2, downloads.get()); assertNull(r.state.value.bookId)
     }
   }
 
-  @Test fun manualImportAndTrackChangeRejectAnObsoleteAutomaticDownload() = runBlocking {
+  @Test fun manualImportAndTrackChangeRejectAnObsoleteDownload() = runBlocking {
     val entered = CountDownLatch(1); val release = CountDownLatch(1)
     try {
       fixture(object : BookCatalog {
@@ -124,7 +121,7 @@ class AutomaticTextAndCacheTest {
           entered.countDown(); check(release.await(10, TimeUnit.SECONDS)); return epub()
         }
       }) { r, store ->
-        main { r.ensureBookText(identity, setOf(3)) }
+        main { r.downloadEdition(edition, setOf(3)) }
         assertTrue(entered.await(10, TimeUnit.SECONDS))
         main { r.importBytes("A manually selected public book sentence.".toByteArray(), "manual.txt", "text/plain", setOf(3)) }
         eventually { r.state.value.bookId != null }

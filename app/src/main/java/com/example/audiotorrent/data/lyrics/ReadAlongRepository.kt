@@ -24,7 +24,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.HttpUrl.Companion.toHttpUrl
 
 data class ReaderSearchHit(
   val sentenceId: Long,
@@ -64,10 +63,7 @@ class ReadAlongRepository(
   private var searchResults: List<BookEdition> = emptyList()
   private data class Lookup(val track: ReadAlongTrack, val version: Long, val request: Long,
     val query: String, val title: String, val author: String, var titleOnly: Boolean = false,
-    val automaticKey: String? = null, val selectedTracks: Set<Int> = emptySet(), val provider: TextProvider = TextProvider.AUTOMATIC,
-    var prewarmAttempted: Boolean = false)
-  private data class AutomaticResult(val editions: List<BookEdition>, val message: String?, val accessUrl: String? = null)
-  private val automaticAttempts = mutableMapOf<String, AutomaticResult?>()
+    val provider: TextProvider = TextProvider.ALL)
   private data class Download(val track: ReadAlongTrack, val version: Long, val edition: BookEdition, val indices: Set<Int>)
   private var pendingDownload: Download? = null
   private var lookup: Lookup? = null
@@ -127,7 +123,6 @@ class ReadAlongRepository(
     if (mutable.value.track == track) return
     invalidateCorrection()
     generation++
-    lookup?.automaticKey?.let { if (lookupJob?.isActive == true && automaticAttempts[it] == null) automaticAttempts.remove(it) }
     loadJob?.cancel(); importJob?.cancel(); analysisJob?.cancel(); lookupJob?.cancel(); bufferRetryJob?.cancel()
     decoder.release()
     pendingDownload = null
@@ -374,45 +369,8 @@ class ReadAlongRepository(
     startImport(track, selectedTracks) { Triple(bytes, name, mime) }
   }
 
-  fun ensureBookText(identity: BookIdentity, selectedTracks: Set<Int>, expectedTrack: ReadAlongTrack? = mutable.value.track) {
-    val snapshot = mutable.value
-    val track = snapshot.track ?: return
-    if (track != expectedTrack || !visible || snapshot.bookId != null || snapshot.phase != ReadAlongPhase.EMPTY || snapshot.searching ||
-      identity.title.isBlank() || identity.title.equals("Audiobook", true)) return
-    if (catalogMetadata.book(track.infoHash)?.canAutoMatchText == false) {
-      mutable.update { it.copy(lookupMessage = "Automatic narration matching supports English. Choose or import text for this recording.") }
-      return
-    }
-    val key = listOf(track.infoHash, selectedTracks.sorted().joinToString(","),
-      ReadAlongText.tokens(identity.title).joinToString(" "), ReadAlongText.tokens(identity.author).sorted().joinToString(" ")).joinToString("\n")
-    if (automaticAttempts.containsKey(key)) {
-      val saved = automaticAttempts[key]
-      if (saved != null) {
-        if (saved.accessUrl != null && (library is GutenbergFirstCatalog || library is ZLibraryClient) &&
-          ZLibraryPrewarmer.hasClearanceCookie(saved.accessUrl)
-        ) {
-          automaticAttempts.remove(key)
-        } else {
-          mutable.update {
-            it.copy(
-              editions = saved.editions,
-              choosingEdition = saved.editions.isNotEmpty(),
-              lookupMessage = saved.message,
-              accessUrl = saved.accessUrl,
-            )
-          }
-          return
-        }
-      } else {
-        return
-      }
-    }
-    automaticAttempts[key] = null
-    searchBooks(identity.query, title = identity.title, author = identity.author, automaticKey = key, selectedTracks = selectedTracks)
-  }
-
   fun searchBooks(query: String, force: Boolean = false, title: String = query, author: String = "",
-    automaticKey: String? = null, selectedTracks: Set<Int> = emptySet(), provider: TextProvider = TextProvider.AUTOMATIC) {
+    provider: TextProvider = TextProvider.ALL) {
     val track = mutable.value.track ?: return
     pendingDownload = null
     fun normalize(value: String) = value.trim().replace(WHITESPACE_COLLAPSE_REGEX, " ").lowercase(java.util.Locale.ROOT)
@@ -420,7 +378,7 @@ class ReadAlongRepository(
     val normalized = listOf(query, title, author, provider.name).joinToString("\n") { normalize(it) }
     if (!force && searchKey == normalized && searchSucceeded) {
       lookupJob?.cancel()
-      val search = Lookup(track, generation, ++lookupSequence, query.trim(), title.trim(), author.trim(), automaticKey = automaticKey, selectedTracks = selectedTracks, provider = provider)
+      val search = Lookup(track, generation, ++lookupSequence, query.trim(), title.trim(), author.trim(), provider = provider)
       lookup = search
       clearRecovery()
       finishLookup(search, searchResults)
@@ -433,10 +391,9 @@ class ReadAlongRepository(
     val request = ++lookupSequence
     lookupJob?.cancel()
     clearRecovery()
-    mutable.update { it.copy(searching = true, editions = emptyList(), accessUrl = null, lookupMessage = null, choosingEdition = false) }
-    val search = Lookup(track, version, request, query.trim(), title.trim(), author.trim(), automaticKey = automaticKey, selectedTracks = selectedTracks, provider = provider)
+    mutable.update { it.copy(searching = true, editions = emptyList(), accessUrl = null, lookupMessage = null) }
+    val search = Lookup(track, version, request, query.trim(), title.trim(), author.trim(), provider = provider)
     lookup = search
-    if (provider == TextProvider.ZLIBRARY) ZLibraryPrewarmer.warmUp(context)
     lookupJob = scope.launch { runLookup(search) }
   }
 
@@ -444,8 +401,22 @@ class ReadAlongRepository(
 
   private suspend fun runLookup(search: Lookup) {
       try {
-        val outcome = withContext(Dispatchers.IO) { library.lookup(BookLookupRequest(if (search.titleOnly) search.title else search.query,
-          search.title, search.author, catalogMetadata.book(search.track.infoHash)?.textSourceUrl.takeIf { search.automaticKey != null }, search.provider)) }
+        val linkedTextUrl = catalogMetadata.book(search.track.infoHash)?.let { meta ->
+          meta.textSourceUrl?.takeIf {
+            search.title.isNotBlank() && ReadAlongText.tokens(search.title) == ReadAlongText.tokens(meta.title)
+          }
+        }
+        val outcome = withContext(Dispatchers.IO) {
+          library.lookup(
+            BookLookupRequest(
+              query = if (search.titleOnly) search.title else search.query,
+              title = search.title,
+              author = search.author,
+              linkedTextUrl = linkedTextUrl,
+              provider = search.provider,
+            ),
+          )
+        }
         val results = outcome.editions
         if (lookupCurrent(search)) {
           if (outcome.accessUrl == null && shouldBroaden(search, results)) {
@@ -455,41 +426,19 @@ class ReadAlongRepository(
             return
           }
           finishLookup(search, results, outcome)
-          outcome.accessUrl?.let { targetUrl ->
-            triggerPrewarmRetry(search, targetUrl)
-          }
         }
       } catch (error: Exception) {
         if (error is CancellationException) throw error
         if (lookupCurrent(search)) {
           val accessUrl = (error as? SiteAccessRequired)?.url
-          search.automaticKey?.let { automaticAttempts[it] = AutomaticResult(emptyList(), error.message, accessUrl) }
           mutable.update { it.copy(searching = false, accessUrl = accessUrl, lookupMessage = error.message) }
-          if (error is SiteAccessRequired) {
-            triggerPrewarmRetry(search, error.url)
-          } else {
+          if (error !is SiteAccessRequired) {
             offerRecovery(search.track, search.version, "Retry search") {
-              searchBooks(search.query, force = true, title = search.title, author = search.author,
-                automaticKey = search.automaticKey, selectedTracks = search.selectedTracks, provider = search.provider)
+              searchBooks(search.query, force = true, title = search.title, author = search.author, provider = search.provider)
             }
           }
         }
       }
-  }
-
-  private fun triggerPrewarmRetry(search: Lookup, targetUrl: String) {
-    if (library !is GutenbergFirstCatalog && library !is ZLibraryClient) return
-    val targetHost = runCatching { targetUrl.toHttpUrl().host }.getOrNull().orEmpty()
-    if (!ZLibraryClient.isAllowedHost(targetHost)) return
-    if (search.prewarmAttempted) return
-    search.prewarmAttempted = true
-    ZLibraryPrewarmer.warmUp(context, forceRefresh = true, targetUrl = targetUrl) { success ->
-      if (success && lookupCurrent(search) && mutable.value.accessUrl != null) {
-        search.automaticKey?.let { automaticAttempts.remove(it) }
-        mutable.update { it.copy(accessUrl = null, searching = true, lookupMessage = "Site access verified. Loading books…") }
-        lookupJob = scope.launch { runLookup(search) }
-      }
-    }
   }
 
   private fun finishLookup(search: Lookup, results: List<BookEdition>, outcome: BookLookupResult = BookLookupResult(results)) {
@@ -497,24 +446,8 @@ class ReadAlongRepository(
     searchSucceeded = outcome.complete
     searchResults = BookSearch.rank(results, search.query, search.title, search.author)
     val message = outcome.message ?: if (results.isEmpty()) "No editions found. Try a different title or import your ebook."
-      else if (search.automaticKey != null) "Choose the edition that matches your audiobook."
       else if (search.titleOnly) "Results for ${search.title} (title only)." else null
-    search.automaticKey?.let { automaticAttempts[it] = AutomaticResult(searchResults, message, outcome.accessUrl) }
-    mutable.update { it.copy(searching = false, accessUrl = outcome.accessUrl, editions = searchResults,
-      choosingEdition = search.automaticKey != null && results.isNotEmpty(), lookupMessage = message) }
-    if (search.automaticKey != null) {
-      BookSearch.automaticEdition(searchResults, BookIdentity(search.title, search.author))?.let {
-        downloadEdition(it, search.selectedTracks)
-        return
-      }
-      if (results.isEmpty() && outcome.accessUrl == null && outcome.complete &&
-        readerPreferences.autoGenerateScript.value && models.isInstalled(readerPreferences.speechModelTier.value) &&
-        catalogMetadata.book(search.track.infoHash)?.canAutoMatchText != false
-      ) {
-        generateScriptFromAudio(search.title.ifBlank { search.query }, search.title, search.track)
-        return
-      }
-    }
+    mutable.update { it.copy(searching = false, accessUrl = outcome.accessUrl, editions = searchResults, lookupMessage = message) }
     if (!outcome.complete && outcome.accessUrl == null) offerRecovery(search.track, search.version, "Retry search") {
       searchBooks(search.query, force = true, title = search.title, author = search.author, provider = search.provider)
     }
@@ -560,7 +493,6 @@ class ReadAlongRepository(
         searching = false,
         accessUrl = null,
         editions = emptyList(),
-        choosingEdition = false,
         lookupMessage = null,
         message = "Preparing audio script…",
       )
@@ -625,14 +557,14 @@ class ReadAlongRepository(
     search.author.isNotBlank() && !search.title.equals(search.query, true) &&
     results.none { BookSearch.matchesTitle(it, search.title) }
 
-  fun downloadEdition(edition: BookEdition, selectedTracks: Set<Int>, renderedHtml: String? = null, prewarmed: Boolean = false) {
+  fun downloadEdition(edition: BookEdition, selectedTracks: Set<Int>, renderedHtml: String? = null) {
     val track = mutable.value.track ?: return
     val version = generation
     val request = ++lookupSequence
     lookupJob?.cancel()
     pendingDownload = Download(track, version, edition, selectedTracks)
     clearRecovery()
-    mutable.update { it.copy(searching = true, lookupMessage = "Downloading ${edition.title}…", accessUrl = null, choosingEdition = false) }
+    mutable.update { it.copy(searching = true, lookupMessage = "Downloading ${edition.title}…", accessUrl = null) }
     lookupJob = scope.launch {
       try {
         val (bytes, name, mime) = withContext(Dispatchers.IO) { library.download(edition, renderedHtml) }
@@ -644,16 +576,7 @@ class ReadAlongRepository(
         if (error is CancellationException) throw error
         if (current(track, version) && request == lookupSequence) {
           mutable.update { it.copy(searching = false, accessUrl = (error as? SiteAccessRequired)?.url, lookupMessage = error.message) }
-          if (error is SiteAccessRequired && !prewarmed && (library is GutenbergFirstCatalog || library is ZLibraryClient) &&
-            runCatching { ZLibraryClient.isAllowedHost(error.url.toHttpUrl().host) }.getOrDefault(false)
-          ) {
-            ZLibraryPrewarmer.warmUp(context, forceRefresh = true, targetUrl = edition.url) { success ->
-              if (success && current(track, version) && request == lookupSequence && mutable.value.accessUrl != null) {
-                mutable.update { it.copy(accessUrl = null, searching = true, lookupMessage = "Site access verified. Downloading…") }
-                downloadEdition(edition, selectedTracks, renderedHtml, prewarmed = true)
-              }
-            }
-          } else if (error !is SiteAccessRequired) {
+          if (error !is SiteAccessRequired) {
             offerRecovery(track, version, "Retry ebook download") { downloadEdition(edition, selectedTracks, renderedHtml) }
           }
         }
@@ -667,25 +590,16 @@ class ReadAlongRepository(
     if (download != null && current(download.track, download.version)) {
       val editionPage = CatalogDownloadBridge.isDownloadCapture(html) ||
         url.substringBefore('?').trimEnd('/') == download.edition.url.substringBefore('?').trimEnd('/') ||
-        html.contains("/dl/", ignoreCase = true) ||
-        html.contains("/download/", ignoreCase = true) ||
-        html.contains("/slow_download/", ignoreCase = true) ||
-        html.contains("/fast_download/", ignoreCase = true) ||
-        html.contains("/auto_download/", ignoreCase = true) ||
         html.contains("get.php", ignoreCase = true)
       downloadEdition(download.edition, download.indices, html.takeIf { editionPage })
     } else {
       val search = lookup ?: return
       if (!lookupCurrent(search)) return
-      val hasCards = html.contains("<z-bookcard", ignoreCase = true) ||
-        html.contains("resItemBox", ignoreCase = true) ||
-        html.contains("book-card", ignoreCase = true) ||
-        html.contains("js-aarecord-list-outer", ignoreCase = true) ||
-        html.contains("tablelibgen", ignoreCase = true)
-      val isSearchPage = url.contains("/s/") || url.contains("/search") || url.contains("index.php")
+      val hasCards = html.contains("tablelibgen", ignoreCase = true)
+      val isSearchPage = url.contains("index.php") || url.contains("/search")
       if (isSearchPage || hasCards) {
         acceptRenderedSearch(html, url, expectedTrack)
-      } else if (needsBrowserChallenge(url, html)) {
+      } else if (needsBrowserChallenge(html)) {
         mutable.update { it.copy(accessUrl = url, searching = false, lookupMessage = "Complete the browser verification or sign in to continue.") }
       } else {
         mutable.update { it.copy(accessUrl = null, searching = true) }
@@ -694,31 +608,14 @@ class ReadAlongRepository(
     }
   }
 
-  private fun needsBrowserChallenge(url: String, html: String): Boolean {
-    val host = runCatching { url.toHttpUrl().host }.getOrNull().orEmpty()
-    return when {
-      WeLibClient.isAllowedHost(host) -> WeLibClient.needsAccess(200, html)
-      AnnasArchiveClient.isAllowedHost(host) -> AnnasArchiveClient.needsAccess(200, html)
-      LibGenClient.isAllowedHost(host) -> CatalogHttpHelpers.isChallengeHtml(200, html)
-      else -> ZLibraryClient.needsAccess(200, html)
-    }
-  }
+  private fun needsBrowserChallenge(html: String): Boolean = CatalogHttpHelpers.isChallengeHtml(200, html)
 
   fun acceptRenderedSearch(html: String, url: String, expectedTrack: ReadAlongTrack? = mutable.value.track) {
     if (expectedTrack != mutable.value.track) return
     val search = lookup ?: return
     if (!lookupCurrent(search)) return
-    val host = runCatching { url.toHttpUrl().host }.getOrNull().orEmpty()
-    val renderedResults = when {
-      WeLibClient.isAllowedHost(host) || html.contains("id=\"aarecord-list\"", ignoreCase = true) ->
-        WeLibClient.parseResults(html, url)
-      AnnasArchiveClient.isAllowedHost(host) || html.contains("js-aarecord-list-outer", ignoreCase = true) ->
-        AnnasArchiveClient.parseResults(html, url)
-      LibGenClient.isAllowedHost(host) || html.contains("id=\"tablelibgen\"", ignoreCase = true) ->
-        LibGenClient.parseResults(html, url)
-      else -> ZLibraryClient.parseResults(html, url)
-    }
-    if (renderedResults.isEmpty() && needsBrowserChallenge(url, html)) {
+    val renderedResults = LibGenClient.parseResults(html, url)
+    if (renderedResults.isEmpty() && needsBrowserChallenge(html)) {
       mutable.update {
         it.copy(
           searching = false,
@@ -728,8 +625,8 @@ class ReadAlongRepository(
       }
       return
     }
-    val retained = if (search.provider == TextProvider.AUTOMATIC) {
-      searchResults.filter { it.provider in setOf(TextProvider.GUTENBERG, TextProvider.LIBGEN) }
+    val retained = if (search.provider == TextProvider.ALL) {
+      searchResults.filter { it.provider == TextProvider.GUTENBERG }
     } else emptyList()
     val parsed = retained + renderedResults
     if (shouldBroaden(search, parsed)) {

@@ -142,12 +142,7 @@ class PlaybackController(
     },
     library = com.example.audiotorrent.data.lyrics.GutenbergFirstCatalog(
       gutenberg = com.example.audiotorrent.data.lyrics.GutenbergClient(),
-      fallback = com.example.audiotorrent.data.lyrics.ZLibraryClient(),
       libgen = com.example.audiotorrent.data.lyrics.LibGenClient(),
-      annasArchive = com.example.audiotorrent.data.lyrics.AnnasArchiveClient(
-        secretKey = { com.example.audiotorrent.data.lyrics.ReaderPreferences.readAnnasSecretKey(context) },
-      ),
-      welib = com.example.audiotorrent.data.lyrics.WeLibClient(),
     ),
   )
 

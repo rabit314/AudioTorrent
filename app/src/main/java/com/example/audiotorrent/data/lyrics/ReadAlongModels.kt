@@ -137,7 +137,6 @@ data class ReadAlongState(
   val alignmentAttempted: Boolean = false,
   val correction: SyncCorrectionState = SyncCorrectionState(),
   val canUndoCorrection: Boolean = false,
-  val choosingEdition: Boolean = false,
   val preparingAhead: Boolean = false,
   val syncProgress: Float? = null,
   val syncCoverage: SyncCoverageStats? = null,

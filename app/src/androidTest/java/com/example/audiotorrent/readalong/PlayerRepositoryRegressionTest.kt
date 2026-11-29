@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class PlayerRepositoryRegressionTest {
   private val context: Context get() = ApplicationProvider.getApplicationContext()
   private val track = ReadAlongTrack("public-regression", 2)
-  private val edition = BookEdition("Example", "Author", "English", "EPUB", null, "https://zlib.li/book/1")
+  private val edition = BookEdition("Example", "Author", "English", "EPUB", null, "https://libgen.li/ads.php?md5=0123456789abcdef0123456789abcdef", provider = TextProvider.LIBGEN, providerId = "0123456789abcdef0123456789abcdef")
   private fun book() = EpubBook("Example", "Author", listOf(EpubChapter(1, "c", "c.xhtml", "Chapter", "The little boat moved slowly across the quiet water.", 10)))
   private suspend fun ready(repository: ReadAlongRepository) = withTimeout(10_000) { repository.state.first { (it.phase == ReadAlongPhase.READY && it.lines.isNotEmpty()) || it.phase == ReadAlongPhase.EMPTY } }
 
@@ -67,9 +67,17 @@ class PlayerRepositoryRegressionTest {
       withContext(Dispatchers.Main) { repository.searchBooks("fail") }
       assertEquals(1, repository.state.value.editions.size); assertEquals(3, calls.get())
       withContext(Dispatchers.Main) {
-        repository.acceptRenderedSearch("<z-bookcard title='Example' href='/book/1'><img src='/cover.jpg'></z-bookcard>", ZLibraryClient.BASE)
+        val html = """
+          <table id="tablelibgen"><tbody><tr>
+            <td><img src='/cover.jpg'></td>
+            <td><a href='edition.php?id=1'>Example</a></td>
+            <td>Author</td><td></td><td>2020</td><td>English</td><td>100</td><td>1 MB</td><td>epub</td>
+            <td><a href='/ads.php?md5=0123456789abcdef0123456789abcdef'>1</a></td>
+          </tr></tbody></table>
+        """.trimIndent()
+        repository.acceptRenderedSearch(html, LibGenClient.BASE)
       }
-      assertEquals("${ZLibraryClient.BASE}/cover.jpg", repository.state.value.editions.single().coverUrl)
+      assertEquals("${LibGenClient.BASE}/cover.jpg", repository.state.value.editions.single().coverUrl)
     } finally { gate.countDown(); withContext(Dispatchers.Main) { repository.close() }; database.close(); context.deleteDatabase(name) }
   }
 

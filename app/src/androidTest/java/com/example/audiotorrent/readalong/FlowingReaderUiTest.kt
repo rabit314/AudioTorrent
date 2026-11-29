@@ -89,7 +89,7 @@ class FlowingReaderUiTest {
     assertEquals(1, seeks.size)
   }
 
-  @Test fun pagerPreloadingDoesNotAcquireUntilTextSettlesAndTabsTrackSwipes() {
+  @Test fun pagerSwipingDoesNotSearchAutomaticallyAndManualSearchStartsLookup() {
     val dbName = "pager-${UUID.randomUUID()}.db"; val db = TorrentDatabase(compose.activity, dbName)
     val searches = AtomicInteger(); val seeks = AtomicInteger()
     val r = ReadAlongRepository(compose.activity, ReadAlongStore(db), ReadAlongAudioDecoder { _, _, _ -> error("No audio") }, library = object : BookCatalog {
@@ -105,7 +105,11 @@ class FlowingReaderUiTest {
       assertEquals(0, searches.get())
       compose.onNodeWithTag("player-pager").performTouchInput { swipeLeft() }
       compose.onNodeWithTag("reader-visible").assertIsDisplayed()
+      compose.waitForIdle()
+      assertEquals(0, searches.get())
+      compose.onNodeWithText("Find book text").performClick()
       compose.waitUntil(10_000) { searches.get() == 1 && !r.state.value.searching }
+      compose.onNodeWithText("Done").performClick()
       compose.onNodeWithTag("player-pager").performTouchInput { swipeRight() }
       compose.onNodeWithTag("reader-visible").assertIsNotDisplayed()
       compose.onNodeWithTag("player-pager").performTouchInput { swipeLeft() }

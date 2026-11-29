@@ -156,7 +156,7 @@ class IntegratedPlayerUiTest {
     var image by mutableStateOf<String?>("fixture:slow")
     var visible by mutableStateOf(true)
     compose.setContent { MaterialTheme { if (visible) BookEditionRow(
-      BookEdition("A long ebook edition title which occupies several lines", "Author", "English", "EPUB", "9780306406157", "https://zlib.li/book/1", coverUrl = image), { selections.incrementAndGet() }, imageLoader = loader,
+      BookEdition("A long ebook edition title which occupies several lines", "Author", "English", "EPUB", "9780306406157", "https://libgen.li/ads.php?md5=0123456789abcdef0123456789abcdef", coverUrl = image), { selections.incrementAndGet() }, imageLoader = loader,
     ) } }
     try {
       val before = compose.onNodeWithTag("edition-cover", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot

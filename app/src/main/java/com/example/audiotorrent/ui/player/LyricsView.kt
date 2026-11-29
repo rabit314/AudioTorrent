@@ -87,9 +87,7 @@ fun LyricsView(
   val spacingPref by repository.readerPreferences.lineSpacing.collectAsStateWithLifecycle()
   val keepScreenOn by repository.readerPreferences.keepScreenOn.collectAsStateWithLifecycle()
   val syncMode by repository.readerPreferences.syncMode.collectAsStateWithLifecycle()
-  val autoGenerateScript by repository.readerPreferences.autoGenerateScript.collectAsStateWithLifecycle()
   val speechModelTier by repository.readerPreferences.speechModelTier.collectAsStateWithLifecycle()
-  val savedAnnasKey by repository.readerPreferences.annasSecretKey.collectAsStateWithLifecycle()
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
 
@@ -114,7 +112,7 @@ fun LyricsView(
   val suggestedQuery = BookIdentity(cleanBookTitle, searchAuthor).query
   var previousSuggestion by rememberSaveable(state.track) { mutableStateOf(suggestedQuery) }
   var query by rememberSaveable(state.track) { mutableStateOf(suggestedQuery) }
-  var textProvider by rememberSaveable(state.track) { mutableStateOf(TextProvider.AUTOMATIC) }
+  var textProvider by rememberSaveable(state.track) { mutableStateOf(TextProvider.ALL) }
   LaunchedEffect(suggestedQuery) {
     if (query == previousSuggestion) query = suggestedQuery
     previousSuggestion = suggestedQuery
@@ -129,8 +127,6 @@ fun LyricsView(
   var showSyncSheet by rememberSaveable { mutableStateOf(false) }
   var showBookNav by rememberSaveable { mutableStateOf(false) }
   var showAccess by remember(state.track) { mutableStateOf(false) }
-  var interactiveAccessNonce by remember(state.track) { mutableIntStateOf(0) }
-  var handledInteractiveAccessNonce by remember(state.track) { mutableIntStateOf(0) }
   var showReplaceScriptConfirm by remember(state.track) { mutableStateOf(false) }
   var exportFullBookMode by remember { mutableStateOf(false) }
   var hasMultiChapterScripts by remember { mutableStateOf(false) }
@@ -179,9 +175,6 @@ fun LyricsView(
     picker.launch(arrayOf("application/epub+zip", "application/pdf", "text/*", "application/x-subrip", "application/octet-stream"))
   }
   fun search() {
-    if (textProvider in setOf(TextProvider.WELIB, TextProvider.ANNAS_ARCHIVE, TextProvider.ZLIBRARY)) {
-      interactiveAccessNonce++
-    }
     repository.searchBooks(
       query,
       title = if (query == suggestedQuery) cleanBookTitle else query,
@@ -230,8 +223,7 @@ fun LyricsView(
     repository.setVisible(isVisible)
     onDispose { repository.setVisible(false) }
   }
-  LaunchedEffect(state.track, state.phase, state.bookId, cleanBookTitle, searchAuthor, bookIdentityReady, bookIdentityTrack, isVisible) {
-    if (bookIdentityReady && isVisible) repository.ensureBookText(BookIdentity(cleanBookTitle, searchAuthor), selectedTracks, bookIdentityTrack ?: state.track)
+  LaunchedEffect(state.bookId, state.phase, state.searching) {
     if (state.bookId != null && state.phase != ReadAlongPhase.LOADING && !state.searching) showSearch = false
   }
   LaunchedEffect(isVisible, bookIdentityReady, state.track, state.bookId, state.source, state.phase) {
@@ -240,13 +232,6 @@ fun LyricsView(
       state.phase != ReadAlongPhase.LOADING
     ) {
       onPrepareAudioForScript()
-    }
-  }
-  LaunchedEffect(state.choosingEdition) { if (state.choosingEdition) showSearch = true }
-  LaunchedEffect(state.accessUrl, interactiveAccessNonce) {
-    if (state.accessUrl != null && isVisible && interactiveAccessNonce > handledInteractiveAccessNonce) {
-      handledInteractiveAccessNonce = interactiveAccessNonce
-      showAccess = true
     }
   }
   LaunchedEffect(state.bookId, state.trackIndices) { if (state.trackIndices.isNotEmpty()) selectedTracks = state.trackIndices }
@@ -524,26 +509,6 @@ fun LyricsView(
       Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         TextProvider.entries.forEach { provider -> FilterChip(textProvider == provider, { textProvider = provider; search() }, label = { Text(provider.label) }) }
       }
-      if (textProvider == TextProvider.ANNAS_ARCHIVE) {
-        var keyDraft by remember(savedAnnasKey) { mutableStateOf(savedAnnasKey) }
-        Row(
-          modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          OutlinedTextField(
-            value = keyDraft,
-            onValueChange = { keyDraft = it },
-            label = { Text("Optional Anna's member key") },
-            singleLine = true,
-            visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-            modifier = Modifier.weight(1f),
-          )
-          TextButton(onClick = { repository.readerPreferences.setAnnasSecretKey(keyDraft) }) {
-            Text(if (keyDraft.isBlank()) "Clear" else "Save")
-          }
-        }
-      }
       TextButton(onClick = { search() }) { Text("Search") }
       ReadAlongStatus(
         state,
@@ -564,9 +529,6 @@ fun LyricsView(
           BookEditionRow(
             edition = edition,
             onSelect = {
-              if (edition.provider in setOf(TextProvider.WELIB, TextProvider.ANNAS_ARCHIVE, TextProvider.ZLIBRARY)) {
-                interactiveAccessNonce++
-              }
               repository.downloadEdition(edition, selectedTracks)
             },
             enabled = !state.searching,
@@ -646,7 +608,6 @@ fun LyricsView(
     SyncCoverageDialog(
       state = state,
       syncMode = syncMode,
-      autoGenerateScript = autoGenerateScript,
       speechModelTier = speechModelTier,
       activeModelTag = repository.activeSpeechModelTag(),
       isFastDownloaded = repository.isSpeechModelDownloaded(SpeechModelTier.FAST),
@@ -656,7 +617,6 @@ fun LyricsView(
       onSelectModelTier = repository::setSpeechModelTier,
       onDownloadModelTier = repository::downloadModelTier,
       onToggleFullTrack = repository::setTranscribeFullTrack,
-      onToggleAutoScript = repository.readerPreferences::setAutoGenerateScript,
       onRetryCurrent = { repository.retryCurrentPassage(); showSyncSheet = false },
       onOpenCorrectSync = { showSyncSheet = false; beginCorrection(null) },
       onExportTxt = { showSyncSheet = false; launchTxtExport(false) },
@@ -883,7 +843,6 @@ private fun ReaderAppearanceDialog(
 private fun SyncCoverageDialog(
   state: ReadAlongState,
   syncMode: SyncMode,
-  autoGenerateScript: Boolean,
   speechModelTier: SpeechModelTier,
   activeModelTag: String,
   isFastDownloaded: Boolean,
@@ -893,7 +852,6 @@ private fun SyncCoverageDialog(
   onSelectModelTier: (SpeechModelTier) -> Unit,
   onDownloadModelTier: (SpeechModelTier) -> Unit,
   onToggleFullTrack: (Boolean) -> Unit,
-  onToggleAutoScript: (Boolean) -> Unit,
   onRetryCurrent: () -> Unit,
   onOpenCorrectSync: () -> Unit,
   onExportTxt: () -> Unit,
@@ -985,17 +943,6 @@ private fun SyncCoverageDialog(
               )
             }
             Switch(checked = state.transcribingFullTrack || syncMode == SyncMode.FULL_TRACK, onCheckedChange = onToggleFullTrack)
-          }
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Column(Modifier.weight(1f)) {
-              Text("Auto-generate when no book found", style = MaterialTheme.typography.bodyMedium)
-              Text("Starts script automatically if search finds no match.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Switch(checked = autoGenerateScript, onCheckedChange = onToggleAutoScript)
           }
         }
 

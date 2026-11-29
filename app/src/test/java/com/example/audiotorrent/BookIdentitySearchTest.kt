@@ -43,7 +43,7 @@ class BookIdentitySearchTest {
 
   @Test fun authorAndEnglishRankExactTitleBeforeBroadTokenMatches() {
     fun edition(title: String, author: String = "John Vaillant", language: String = "English", id: String = title) =
-      BookEdition(title, author, language, "EPUB", null, "https://zlib.li/book/$id")
+      BookEdition(title, author, language, "EPUB", null, "https://libgen.li/ads.php?md5=$id")
     val exact = edition("The Golden Spruce")
     val wrongAuthor = edition("The Golden Spruce", "Someone Else", id = "wrong")
     val foreign = edition("The Golden Spruce", language = "French", id = "fr")
@@ -55,8 +55,24 @@ class BookIdentitySearchTest {
   }
 
   @Test fun parsedAndRenderedCardsShareRankingAndUrlDeduplication() {
-    val html = """<z-bookcard title="The Golden Spruce Workbook" href="/book/2" author="Other"/><z-bookcard title="The Golden Spruce" href="/book/1" author="John Vaillant"/>"""
-    val cards = ZLibraryClient.parseResults(html, ZLibraryClient.BASE)
+    val html = """
+      <table id="tablelibgen">
+        <thead><tr><th>Title</th><th>Author(s)</th><th>Publisher</th><th>Year</th><th>Language</th><th>Pages</th><th>Size</th><th>Ext.</th><th>Mirrors</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><a href="edition.php?id=2">The Golden Spruce Workbook</a></td>
+            <td>Other</td><td></td><td>2020</td><td>English</td><td>100</td><td>1 MB</td><td>epub</td>
+            <td><a href="/ads.php?md5=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">1</a></td>
+          </tr>
+          <tr>
+            <td><a href="edition.php?id=1">The Golden Spruce</a></td>
+            <td>John Vaillant</td><td></td><td>2005</td><td>English</td><td>240</td><td>1 MB</td><td>epub</td>
+            <td><a href="/ads.php?md5=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">1</a></td>
+          </tr>
+        </tbody>
+      </table>
+    """.trimIndent()
+    val cards = LibGenClient.parseResults(html, LibGenClient.BASE)
     assertEquals("The Golden Spruce", BookSearch.rank(cards, "The Golden Spruce John Vaillant", "The Golden Spruce", "John Vaillant").first().title)
   }
 }

@@ -69,17 +69,20 @@ class ReaderPreferencesUiTest {
     } finally { compose.runOnUiThread { r.readerPreferences.setTextSize(previous); r.close() }; db.close(); activity.deleteDatabase(name) }
   }
 
-  @Test fun openingTextAutomaticallySearchesAndExposesSiteAccessRecovery() {
+  @Test fun openingTextNeverSearchesAutomaticallyAndManualSearchExposesSiteAccessRecovery() {
     val activity = compose.activity; val name = "auto-ui-${UUID.randomUUID()}.db"; val db = TorrentDatabase(activity, name)
     val searches = AtomicInteger()
     val r = ReadAlongRepository(activity, ReadAlongStore(db), ReadAlongAudioDecoder { _, _, _ -> error("Unused") }, library = object : BookCatalog {
-      override fun search(query: String): List<BookEdition> { searches.incrementAndGet(); throw SiteAccessRequired("https://zlib.li/s/Public") }
+      override fun search(query: String): List<BookEdition> { searches.incrementAndGet(); throw SiteAccessRequired("https://libgen.li/index.php?req=Public") }
       override fun download(edition: BookEdition, renderedHtml: String?) = error("Unused")
     })
     try {
       compose.runOnUiThread { r.activate(ReadAlongTrack("auto-ui-public", 0)) }
       compose.waitUntil(10_000) { r.state.value.phase == ReadAlongPhase.EMPTY }
       compose.setContent { MaterialTheme { LyricsView(r, emptyList(), "Public Fixture", {}, searchAuthor = "Test Author") } }
+      compose.waitForIdle()
+      assertEquals(0, searches.get())
+      compose.onNodeWithText("Find book text").performClick()
       compose.waitUntil(10_000) { r.state.value.accessUrl != null }
       compose.onNodeWithText("Open site access").assertIsDisplayed()
       assertEquals(1, searches.get())

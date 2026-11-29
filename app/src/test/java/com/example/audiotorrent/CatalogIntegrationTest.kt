@@ -112,50 +112,41 @@ class CatalogIntegrationTest {
     assertNull(GutenbergClient.bookId("https://www.gutenberg.org.evil.test/ebooks/1342"))
     assertNull(GutenbergClient.bookId("https://user@www.gutenberg.org/ebooks/1342"))
   }
-  @Test fun linkedGutenbergEditionAvoidsFallbackSearchAndDownloadRoutesByProvider() {
+  @Test fun linkedGutenbergEditionAvoidsLibGenSearchAndDownloadRoutesByProvider() {
     var requested: String? = null
     val pg = object : GutenbergCatalog {
       override fun byId(id: String): List<BookEdition> { requested = id; return listOf(edition(id)) }
       override fun search(query: String): List<BookEdition> = error("Linked edition should be resolved directly")
       override fun download(edition: BookEdition, renderedHtml: String?) = Triple("pg".toByteArray(), "pg.epub", "application/epub+zip")
     }
-    val client = GutenbergFirstCatalog(pg, catalog(emptyList(), "zlib"))
+    val client = GutenbergFirstCatalog(pg, catalog(emptyList(), "libgen"))
     val selected = client.lookup(BookLookupRequest(identity.query, identity.title, identity.author, "https://www.gutenberg.org/ebooks/1342")).editions.single()
     assertEquals("1342", requested); assertTrue(selected.linkedSource)
     assertEquals("pg", client.download(selected).first.toString(Charsets.UTF_8))
-    assertEquals("zlib", client.download(edition(provider = TextProvider.ZLIBRARY)).first.toString(Charsets.UTF_8))
+    assertEquals("libgen", client.download(edition(provider = TextProvider.LIBGEN)).first.toString(Charsets.UTF_8))
   }
-  @Test fun gutenbergFirstFallbackAndAccessRecoveryRetainPublicResults() {
+  @Test fun gutenbergFirstLibGenAndAccessRecoveryRetainPublicResults() {
     val unrelated = edition().copy(title = "Another Book")
     val access = object : BookCatalog {
-      override fun search(query: String): List<BookEdition> = throw SiteAccessRequired("https://zlib.li/s/book")
+      override fun search(query: String): List<BookEdition> = throw SiteAccessRequired("https://libgen.li/index.php?req=book")
       override fun download(edition: BookEdition, renderedHtml: String?): Triple<ByteArray, String, String> = error("unused")
     }
     val client = GutenbergFirstCatalog(catalog(listOf(unrelated)), access)
     val result = client.lookup(BookLookupRequest(identity.query, identity.title, identity.author))
     assertEquals(listOf(unrelated), result.editions); assertNotNull(result.accessUrl); assertFalse(result.complete)
     val offline = object : BookCatalog by catalog(emptyList()) { override fun search(query: String): List<BookEdition> = throw IOException("offline") }
-    assertEquals(TextProvider.ZLIBRARY, GutenbergFirstCatalog(offline, catalog(listOf(edition(provider = TextProvider.ZLIBRARY))))
+    assertEquals(TextProvider.LIBGEN, GutenbergFirstCatalog(offline, catalog(listOf(edition(provider = TextProvider.LIBGEN))))
       .lookup(BookLookupRequest(identity.title)).editions.single().provider)
   }
-  @Test fun ambiguityRequiresChoiceAndReversedAuthorsStillMatch() {
-    val pg = edition().copy(author = "Author, Test")
-    assertEquals(pg, BookSearch.automaticEdition(listOf(pg), identity))
-    assertNull(BookSearch.automaticEdition(listOf(pg, pg.copy(providerId = "2", url = "https://www.gutenberg.org/ebooks/2")), identity))
-    val linked = pg.copy(linkedSource = true)
-    assertEquals(linked, BookSearch.automaticEdition(listOf(linked, edition("2")), identity))
-    assertNull(BookSearch.automaticEdition(listOf(pg.copy(language = "fr")), identity))
-    assertNull(BookSearch.automaticEdition(listOf(pg), identity.copy(author = "")))
-  }
-  @Test fun wrongAuthorDoesNotBlockFallbackAndManualProviderFilterIsRespected() {
-    val z = edition("z", TextProvider.ZLIBRARY)
-    val client = GutenbergFirstCatalog(catalog(listOf(edition().copy(author = "Different Author"))), catalog(listOf(z)))
-    assertEquals(z, BookSearch.automaticEdition(client.lookup(BookLookupRequest(identity.query, identity.title, identity.author)).editions, identity))
+  @Test fun wrongAuthorDoesNotBlockLibGenAndManualProviderFilterIsRespected() {
+    val lg = edition("lg", TextProvider.LIBGEN)
+    val client = GutenbergFirstCatalog(catalog(listOf(edition().copy(author = "Different Author"))), catalog(listOf(lg)))
+    assertEquals(lg, client.lookup(BookLookupRequest(identity.query, identity.title, identity.author)).editions.first())
     assertEquals(TextProvider.GUTENBERG, client.lookup(BookLookupRequest(identity.query, identity.title, identity.author,
       provider = TextProvider.GUTENBERG)).editions.single().provider)
-    assertEquals(listOf(z), client.lookup(BookLookupRequest(identity.query, provider = TextProvider.ZLIBRARY)).editions)
+    assertEquals(listOf(lg), client.lookup(BookLookupRequest(identity.query, provider = TextProvider.LIBGEN)).editions)
   }
-  @Test fun unavailableLinkedBookStillTriesGutenbergSearchBeforeFallback() {
+  @Test fun unavailableLinkedBookStillTriesGutenbergSearchBeforeLibGen() {
     var searched = false
     val pg = object : GutenbergCatalog {
       override fun byId(id: String): List<BookEdition> = throw IOException("Not found")
@@ -206,16 +197,11 @@ class CatalogIntegrationTest {
     assertFalse(LibriVoxClient.matches(book, "Pride Dickens"))
   }
 
-  @Test fun gutenberg503ReportsMaintenanceAndZLibCTokenChallengeRequestsAccess() {
-    assertTrue(ZLibraryClient.needsAccess(503, "<html><title>Checking your browser ...</title><script>document.cookie='c_token=abc';</script></html>"))
-    assertTrue(ZLibraryClient.needsAccess(513, "<html><title>Verifying your browser | DiamWall</title></html>"))
-    assertFalse(ZLibraryClient.needsAccess(200, "<html><title>Z-Library</title><body>Books</body></html>"))
-    assertTrue(ZLibraryPrewarmer.hasClearanceToken("bsrv=1; c_token=pow123; c_time=99"))
-    assertTrue(ZLibraryPrewarmer.hasClearanceToken("cf_clearance=xyz"))
-    assertTrue(ZLibraryPrewarmer.hasClearanceToken("remix_userkey=u1"))
-    assertTrue(ZLibraryPrewarmer.hasClearanceToken("diamwall=dw1"))
-    assertTrue(ZLibraryPrewarmer.isChallengeTitle("Verifying your browser | DiamWall"))
-    assertFalse(ZLibraryPrewarmer.hasClearanceToken("bsrv=only_session; c_token="))
+  @Test fun gutenberg503ReportsMaintenanceAndChallengePagesRequestSiteAccess() {
+    assertTrue(CatalogHttpHelpers.isChallengeHtml(503, "<html><title>Checking your browser ...</title><script>document.cookie='c_token=abc';</script></html>"))
+    assertTrue(CatalogHttpHelpers.isChallengeHtml(513, "<html><title>Verifying your browser</title></html>"))
+    assertFalse(CatalogHttpHelpers.isChallengeHtml(200, "<html><title>Search results</title><body>Books</body></html>"))
+    assertTrue(CatalogHttpHelpers.isChallengeTitle("Verify you are human by completing the action below."))
 
     val transport = OkHttpClient.Builder().addInterceptor { chain ->
       Response.Builder()
@@ -243,14 +229,14 @@ class CatalogIntegrationTest {
         override fun search(query: String): List<BookEdition> = throw thrown
         override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
       }
-      val zlib = object : BookCatalog {
-        override fun search(query: String): List<BookEdition> = throw SiteAccessRequired(ZLibraryClient.BASE)
+      val libgen = object : BookCatalog {
+        override fun search(query: String): List<BookEdition> = throw SiteAccessRequired(LibGenClient.BASE)
         override fun download(edition: BookEdition, renderedHtml: String?): Triple<ByteArray, String, String> = error("unused")
       }
-      val outcome = GutenbergFirstCatalog(pg, zlib).lookup(BookLookupRequest(identity.query, identity.title, identity.author))
+      val outcome = GutenbergFirstCatalog(pg, libgen).lookup(BookLookupRequest(identity.query, identity.title, identity.author))
       assertTrue(outcome.editions.isEmpty())
       assertFalse(outcome.complete)
-      assertEquals(ZLibraryClient.BASE, outcome.accessUrl)
+      assertEquals(LibGenClient.BASE, outcome.accessUrl)
       assertTrue(outcome.message?.contains("Gutenberg", ignoreCase = true) == true)
     } finally {
       transport.dispatcher.executorService.shutdownNow()

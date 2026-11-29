@@ -59,14 +59,13 @@ class PdfAndMultiSourceAndroidTest {
     }
   }
 
-  @Test fun renderedWeLibAndAnnasArchivePagesPopulateEditionsCleanly() = runBlocking {
+  @Test fun renderedLibGenPagePopulatesEditionsCleanly() = runBlocking {
     val dbName = "rendered-sources-${UUID.randomUUID()}.db"
     val db = TorrentDatabase(context, dbName)
     val accessCatalog = object : BookCatalog {
       override fun search(query: String): List<BookEdition> = emptyList()
       override fun lookup(request: BookLookupRequest): BookLookupResult = when (request.provider) {
-        TextProvider.WELIB -> throw SiteAccessRequired("https://welib.gl/search?q=${request.query}")
-        TextProvider.ANNAS_ARCHIVE -> throw SiteAccessRequired("https://annas-archive.gl/search?q=${request.query}")
+        TextProvider.LIBGEN -> throw SiteAccessRequired("https://libgen.li/index.php?req=${request.query}")
         else -> BookLookupResult(emptyList())
       }
       override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
@@ -76,34 +75,21 @@ class PdfAndMultiSourceAndroidTest {
     try {
       withContext(Dispatchers.Main) {
         repo.activate(track)
-        repo.searchBooks("Moby Dick", provider = TextProvider.WELIB)
+        repo.searchBooks("Moby Dick", provider = TextProvider.LIBGEN)
       }
-      withTimeout(5000) { repo.state.first { it.accessUrl?.contains("welib.gl") == true } }
+      withTimeout(5000) { repo.state.first { it.accessUrl?.contains("libgen.li") == true } }
 
-      val weLibHtml = """
-        <div id="aarecord-list"><div class="book-list"><div class="book-card">
-          <a href="/md5/024c0b8c27b919a25be0b9303f050405"><h2>Moby-Dick</h2></a>
-          <a href="/search?q=Herman%20Melville">Herman Melville</a>
-          <div class="mb-1"><span class="uppercase">epub</span><span>· English</span><span>· 1.5 MB</span></div>
-        </div></div></div>
+      val libGenHtml = """
+        <table id="tablelibgen"><tbody><tr>
+          <td><a href="edition.php?id=1">Moby-Dick</a></td>
+          <td>Herman Melville</td><td></td><td>1851</td><td>English</td><td>500</td><td>1.5 MB</td><td>epub</td>
+          <td><a href="/ads.php?md5=024c0b8c27b919a25be0b9303f050405">1</a></td>
+        </tr></tbody></table>
       """.trimIndent()
-      withContext(Dispatchers.Main) { repo.resumeSiteAccess(weLibHtml, "https://welib.gl/search?q=Moby+Dick", track) }
-      assertEquals(TextProvider.WELIB, repo.state.value.editions.single().provider)
+      withContext(Dispatchers.Main) { repo.resumeSiteAccess(libGenHtml, "https://libgen.li/index.php?req=Moby+Dick", track) }
+      assertEquals(TextProvider.LIBGEN, repo.state.value.editions.single().provider)
+      assertEquals("EPUB", repo.state.value.editions.single().format)
       assertNull(repo.state.value.accessUrl)
-
-      withContext(Dispatchers.Main) { repo.searchBooks("Moby Dick", provider = TextProvider.ANNAS_ARCHIVE) }
-      withTimeout(5000) { repo.state.first { it.accessUrl?.contains("annas-archive.gl") == true } }
-
-      val annasHtml = """
-        <div class="js-aarecord-list-outer"><div class="flex"><div>
-          <a href="/md5/077484a10743e5dd5d151013e8c732f4" class="js-vim-focus">Moby-Dick Or the Whale</a>
-          <a href="/search?q=Melville"><span class="icon-[mdi--user-edit]"></span> Melville, Herman</a>
-          <div class="text-gray-800">✅ English [en] · PDF · 2.1MB · 1851</div>
-        </div></div></div>
-      """.trimIndent()
-      withContext(Dispatchers.Main) { repo.resumeSiteAccess(annasHtml, "https://annas-archive.gl/search?q=Moby+Dick&check=1", track) }
-      assertEquals(TextProvider.ANNAS_ARCHIVE, repo.state.value.editions.single().provider)
-      assertEquals("PDF", repo.state.value.editions.single().format)
     } finally {
       withContext(Dispatchers.Main) { repo.close() }
       db.close()

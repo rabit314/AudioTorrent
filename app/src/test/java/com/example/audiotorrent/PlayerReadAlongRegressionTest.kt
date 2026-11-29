@@ -7,18 +7,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlayerReadAlongRegressionTest {
-  private fun card(image: String) = """<z-bookcard href="/book/1/example" title="Example" extension="epub">$image</z-bookcard>"""
+  private fun row(image: String) = """
+    <table id="tablelibgen">
+      <tbody>
+        <tr>
+          <td>$image</td>
+          <td><a href="edition.php?id=1">Example</a></td>
+          <td>Author</td><td></td><td>2020</td><td>English</td><td>100</td><td>1 MB</td><td>epub</td>
+          <td><a href="/ads.php?md5=0123456789abcdef0123456789abcdef">1</a></td>
+        </tr>
+      </tbody>
+    </table>
+  """.trimIndent()
 
   @Test fun normalAndRenderedCardsResolveLazyAndNormalCoverUrls() {
-    assertEquals("https://covers.example/book.jpg", ZLibraryClient.parseResults(card("<img data-src='//covers.example/book.jpg' src='placeholder.jpg'>"), "https://zlib.li/s/query").single().coverUrl)
-    assertEquals("https://zlib.li/covers/book.jpg", ZLibraryClient.parseResults(card("<img src='../covers/book.jpg'>"), "https://zlib.li/s/query").single().coverUrl)
-    assertEquals("https://zlib.li/book/cover.jpg", ZLibraryClient.parseResults(card("<img data-original='cover.jpg'>"), "https://zlib.li/book/1").single().coverUrl)
+    assertEquals("https://covers.example/book.jpg", LibGenClient.parseResults(row("<img data-src='//covers.example/book.jpg' src='placeholder.jpg'>"), "https://libgen.li/index.php?req=query").single().coverUrl)
+    assertEquals("https://libgen.li/covers/book.jpg", LibGenClient.parseResults(row("<img src='../covers/book.jpg'>"), "https://libgen.li/s/query").single().coverUrl)
+    assertEquals("https://libgen.li/book/cover.jpg", LibGenClient.parseResults(row("<img src='cover.jpg'>"), "https://libgen.li/book/1").single().coverUrl)
   }
 
   @Test fun missingOrInvalidCoverDoesNotLoseEditionAndNormalUrlIsFallback() {
-    assertNull(ZLibraryClient.parseResults(card(""), ZLibraryClient.BASE).single().coverUrl)
-    assertNull(ZLibraryClient.parseResults(card("<img src='data:image/png;base64,abc'>"), ZLibraryClient.BASE).single().coverUrl)
-    assertEquals("${ZLibraryClient.BASE}/real.jpg", ZLibraryClient.parseResults(card("<img data-src='javascript:alert(1)' src='/real.jpg'>"), ZLibraryClient.BASE).single().coverUrl)
+    assertNull(LibGenClient.parseResults(row(""), LibGenClient.BASE).single().coverUrl)
+    assertNull(LibGenClient.parseResults(row("<img src='data:image/png;base64,abc'>"), LibGenClient.BASE).single().coverUrl)
+    assertEquals("${LibGenClient.BASE}/real.jpg", LibGenClient.parseResults(row("<img data-src='javascript:alert(1)' src='/real.jpg'>"), LibGenClient.BASE).single().coverUrl)
   }
 
   @Test fun trustworthyTimingsAndTranscriptsNeverOfferEstimation() {

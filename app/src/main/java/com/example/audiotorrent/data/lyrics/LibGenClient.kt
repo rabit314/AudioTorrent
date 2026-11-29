@@ -114,7 +114,7 @@ class LibGenClient(
     }
 
     firstAccess?.let { throw it }
-    throw lastBusyError ?: IOException("LibGen download servers are busy. Retry or use WeLib / Anna's Archive.")
+    throw lastBusyError ?: IOException("LibGen download servers are busy. Retry or import a local ebook.")
   }
 
   private fun buildMirrorOrigins(editionUrl: String): List<String> {

@@ -132,118 +132,10 @@ class MultiSourceAndPdfTest {
     assertFalse(LibGenClient.isDbBusy(200, "<html>OK</html>"))
   }
 
-  @Test fun welibParsesVerifiedCardDomAndDetailDownloadLinks() {
-    val searchHtml = """
-      <div id="aarecord-list">
-        <div class="book-list">
-          <div class="book-card">
-            <a href="/md5/05ff6931d11746bc699307f7a7595b6a">
-              <div class="book-cover">
-                <img src="https://img.y-cdn-y.com/covers/proxy?url=a" data-title="Moby Dick: Or, The Whale" data-author="Herman Melville">
-              </div>
-            </a>
-            <a href="/md5/05ff6931d11746bc699307f7a7595b6a"><h2>Moby Dick: Or, The Whale</h2></a>
-            <a href="/search?q=Herman%20Melville">Herman Melville</a>
-            <div class="mb-1">
-              <span class="uppercase">epub · PDF</span>
-              <span>· English</span>
-              <span>· 2009</span>
-              <span>· 1.5 MB</span>
-            </div>
-            <a href="/auto_download/05ff6931d11746bc699307f7a7595b6a/0/0">Download</a>
-          </div>
-          <div class="book-card">
-            <a href="/md5/6c55ed82eab2715f1b52375f8257ff5b"><h2>Moby-Dick, Norton</h2></a>
-            <div class="mb-1"><span class="uppercase">pdf</span><span>· English</span><span>· 176.4 MB</span></div>
-          </div>
-        </div>
-      </div>
-    """.trimIndent()
-
-    val results = WeLibClient.parseResults(searchHtml, "https://welib.gl/search?q=Moby+Dick")
-    assertEquals(1, results.size)
-    val item = results.single()
-    assertEquals(TextProvider.WELIB, item.provider)
-    assertEquals("Moby Dick: Or, The Whale", item.title)
-    assertEquals("Herman Melville", item.author)
-    assertEquals("EPUB", item.format)
-    assertEquals("English", item.language)
-    assertEquals("05ff6931d11746bc699307f7a7595b6a", item.providerId)
-    assertEquals("https://welib.gl/md5/05ff6931d11746bc699307f7a7595b6a", item.url)
-    assertEquals("https://welib.gl/auto_download/05ff6931d11746bc699307f7a7595b6a/0/0", item.downloadUrl)
-
-    val detailHtml = """
-      <div id="md5-panel-downloads">
-        <a href="/fast_download/024c0b8c27b919a25be0b9303f050405/0/0">Fast</a>
-        <a href="/slow_download/024c0b8c27b919a25be0b9303f050405/0/0">Slow</a>
-        <span class="preview" data-book-url="/fast_preview/f4276438c8c994e5c43300c6b4df0cb2/0/0?viewer=1">Read</span>
-      </div>
-    """.trimIndent()
-    assertEquals(
-      "https://welib.gl/slow_download/024c0b8c27b919a25be0b9303f050405/0/0",
-      WeLibClient.extractDownloadLink(detailHtml, "https://welib.gl/md5/024c0b8c27b919a25be0b9303f050405"),
-    )
-    assertEquals(
-      "https://welib.gl/fast_preview/f4276438c8c994e5c43300c6b4df0cb2/0/0?viewer=1",
-      WeLibClient.extractFastPreviewUrl(detailHtml, "https://welib.gl/md5/f4276438c8c994e5c43300c6b4df0cb2"),
-    )
-
-    val previewHtml = """
-      <p><a href="/fast_view?url=https%3A//y-cdn-y.com/hs7/zlib3/f4276438c8c994e5c43300c6b4df0cb2/book.epub&amp;md5=f4276438c8c994e5c43300c6b4df0cb2">View</a></p>
-      <img src="https://y-cdn-y.com/covers/proxy?url=cover.jpg">
-    """.trimIndent()
-    assertEquals(
-      "https://y-cdn-y.com/hs7/zlib3/f4276438c8c994e5c43300c6b4df0cb2/book.epub",
-      WeLibClient.extractPreviewFileUrl(previewHtml, "https://welib.gl/fast_preview/f4276438c8c994e5c43300c6b4df0cb2/0/0?viewer=1"),
-    )
-    assertNull(
-      WeLibClient.extractFileUrlFromViewerSrc("https://welib.gl/fast_view?url=https%3A//img.y-cdn-y.com/covers/proxy%3Fkey%3D1"),
-    )
-
-    assertTrue(WeLibClient.needsAccess(403, "<title>Just a moment...</title>"))
-    assertTrue(WeLibClient.needsAccess(200, "<html><head><title>Verify you are human by completing the action below. - WeLib</title></head><body><form id=\"captcha-form\"><div class=\"h-captcha\"></div></form></body></html>"))
-    assertTrue(ZLibraryPrewarmer.isChallengeTitle("Verify you are human by completing the action below. - WeLib"))
-  }
-
-  @Test fun annasArchiveParsesVerifiedSearchCardsAndChallengeDetection() {
-    val html = """
-      <div class="js-aarecord-list-outer">
-        <div class="flex">
-          <a href="/md5/077484a10743e5dd5d151013e8c732f4">
-            <img src="https://covers.z-lib.gd/cover.jpg">
-          </a>
-          <div>
-            <a href="/md5/077484a10743e5dd5d151013e8c732f4" class="js-vim-focus">Moby-Dick Or the Whale</a>
-            <a href="/search?q=Melville"><span class="icon-[mdi--user-edit]"></span> Melville, Herman</a>
-            <div class="text-gray-800">✅ English [en] · EPUB · 1.5MB · 1851 · 📕 Book (fiction)</div>
-          </div>
-        </div>
-        <div class="flex">
-          <div>
-            <a href="/md5/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" class="js-vim-focus">MOBI Only</a>
-            <div class="text-gray-800">English [en] · MOBI · 2.1MB · 2010</div>
-          </div>
-        </div>
-      </div>
-    """.trimIndent()
-
-    val results = AnnasArchiveClient.parseResults(html, "https://annas-archive.gl/search?q=Moby+Dick")
-    assertEquals(1, results.size)
-    val item = results.single()
-    assertEquals(TextProvider.ANNAS_ARCHIVE, item.provider)
-    assertEquals("Moby-Dick Or the Whale", item.title)
-    assertEquals("Melville, Herman", item.author)
-    assertEquals("EPUB", item.format)
-    assertEquals("English", item.language)
-    assertEquals("077484a10743e5dd5d151013e8c732f4", item.providerId)
-    assertEquals("https://annas-archive.gl/md5/077484a10743e5dd5d151013e8c732f4", item.url)
-    assertTrue(AnnasArchiveClient.needsAccess(403, "<title>DDoS-Guard</title>"))
-  }
-
   @Test fun downloadBridgePreservesCaptureMetadataSafely() {
     val encoded = CatalogDownloadBridge.encode(
       downloadUrl = "https://cdn.example.com/dl?a=1&b=2",
-      referer = "https://welib.gl/slow_download/abc/0/0",
+      referer = "https://libgen.li/ads.php?md5=a5347daf5676bb9344812b5dee5a760b",
       userAgent = "CustomAgent/1.0",
       filename = "attachment; filename=\"moby.pdf\"",
       mimeType = "application/pdf",
@@ -251,7 +143,7 @@ class MultiSourceAndPdfTest {
     assertTrue(CatalogDownloadBridge.isDownloadCapture(encoded))
     val parsed = CatalogDownloadBridge.parse(encoded)!!
     assertEquals("https://cdn.example.com/dl?a=1&b=2", parsed.url)
-    assertEquals("https://welib.gl/slow_download/abc/0/0", parsed.referer)
+    assertEquals("https://libgen.li/ads.php?md5=a5347daf5676bb9344812b5dee5a760b", parsed.referer)
     assertEquals("CustomAgent/1.0", parsed.userAgent)
     assertEquals("application/pdf", parsed.mimeType)
   }
@@ -319,13 +211,9 @@ class MultiSourceAndPdfTest {
     }
   }
 
-  @Test fun gutenbergFirstCatalogKeepsLibGenResultsWhenZLibraryNeedsAccess() {
-    val emptyPg = object : BookCatalog {
-      override fun search(query: String): List<BookEdition> = emptyList()
-      override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
-    }
-    val accessZlib = object : BookCatalog {
-      override fun search(query: String): List<BookEdition> = throw SiteAccessRequired("https://1lib.sk/s/book")
+  @Test fun gutenbergFirstCatalogReturnsLibGenResultsWhenGutenbergIsUnavailable() {
+    val failingPg = object : BookCatalog {
+      override fun search(query: String): List<BookEdition> = throw IllegalStateException("Gutenberg down")
       override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
     }
     val libgenEdition = BookEdition("Test Book", "Test Author", "English", "PDF", null, "https://libgen.li/ads.php?md5=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", provider = TextProvider.LIBGEN, providerId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
@@ -333,7 +221,7 @@ class MultiSourceAndPdfTest {
       override fun search(query: String): List<BookEdition> = listOf(libgenEdition)
       override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
     }
-    val multi = GutenbergFirstCatalog(emptyPg, accessZlib, libgen, null, null)
+    val multi = GutenbergFirstCatalog(failingPg, libgen)
     val auto = multi.lookup(BookLookupRequest("Test Book Author", "Test Book", "Test Author"))
     assertEquals(listOf(libgenEdition), auto.editions)
     assertNull(auto.accessUrl)

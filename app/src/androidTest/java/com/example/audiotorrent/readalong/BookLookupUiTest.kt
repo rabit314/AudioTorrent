@@ -61,8 +61,8 @@ class BookLookupUiTest {
       override fun lookup(request: BookLookupRequest) = BookLookupResult(
         editions = emptyList(),
         complete = false,
-        message = "Z-Library verification needed.",
-        accessUrl = "https://zlib.li/",
+        message = "LibGen verification needed.",
+        accessUrl = "https://libgen.li/",
       )
       override fun download(edition: BookEdition, renderedHtml: String?) = error("Unused")
     }
@@ -84,11 +84,11 @@ class BookLookupUiTest {
           LyricsView(repo, emptyList(), "Test Book", {}, isVisible = true)
         }
       }
-      compose.onNodeWithText("Z-Library verification needed.").assertIsDisplayed()
+      compose.onNodeWithText("LibGen verification needed.").assertIsDisplayed()
       compose.onNodeWithText("Open site access").assertIsDisplayed()
       compose.onNodeWithText("Dismiss").performClick()
       compose.waitForIdle()
-      compose.onAllNodesWithText("Z-Library verification needed.").assertCountEquals(0)
+      compose.onAllNodesWithText("LibGen verification needed.").assertCountEquals(0)
       compose.onAllNodesWithText("Open site access").assertCountEquals(0)
 
       // Case 2: Attached/loaded book -> closing Search leaves lookup clutter hidden under sync pill.
@@ -105,10 +105,10 @@ class BookLookupUiTest {
       compose.waitUntil(5000) { repo.state.value.bookId == "loaded-id" }
       compose.onNodeWithTag("text-settings-button").performClick()
       compose.onNodeWithText("Replace edition").performClick()
-      compose.waitUntil(5000) { repo.state.value.lookupMessage == "Z-Library verification needed." }
+      compose.waitUntil(5000) { repo.state.value.lookupMessage == "LibGen verification needed." }
       compose.onNodeWithText("Done").performClick()
       compose.waitForIdle()
-      compose.onAllNodesWithText("Z-Library verification needed.").assertCountEquals(0)
+      compose.onAllNodesWithText("LibGen verification needed.").assertCountEquals(0)
       compose.onAllNodesWithText("Open site access").assertCountEquals(0)
     } finally {
       compose.runOnUiThread { repo.close() }

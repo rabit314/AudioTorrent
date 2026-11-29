@@ -14,7 +14,16 @@ import java.util.Collections
 
 class BookLookupRegressionTest {
   private val context: Context get() = ApplicationProvider.getApplicationContext()
-  private val exact = BookEdition("The Golden Spruce", "John Vaillant", "English", "EPUB", null, "https://zlib.li/book/1")
+  private val exact = BookEdition(
+    "The Golden Spruce",
+    "John Vaillant",
+    "English",
+    "EPUB",
+    null,
+    "https://libgen.li/ads.php?md5=0123456789abcdef0123456789abcdef",
+    provider = TextProvider.LIBGEN,
+    providerId = "0123456789abcdef0123456789abcdef",
+  )
 
   @Test fun titleFallbackIsBoundedCachedAndRenderedResultsShareRanking() = runBlocking {
     val name = "lookup-plan-${UUID.randomUUID()}.db"
@@ -24,8 +33,11 @@ class BookLookupRegressionTest {
     val catalog = object : BookCatalog {
       override fun search(query: String): List<BookEdition> {
         queries += query
-        if (challenge) throw SiteAccessRequired("https://zlib.li/s/$query")
-        return if (query == exact.title) listOf(exact.copy(title = "The Golden Spruce Workbook", url = "https://zlib.li/book/2"), exact) else emptyList()
+        if (challenge) throw SiteAccessRequired("https://libgen.li/index.php?req=$query")
+        return if (query == exact.title) listOf(
+          exact.copy(title = "The Golden Spruce Workbook", url = "https://libgen.li/ads.php?md5=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", providerId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+          exact,
+        ) else emptyList()
       }
       override fun download(edition: BookEdition, renderedHtml: String?) = error("Never download from a search test")
     }
@@ -43,10 +55,23 @@ class BookLookupRegressionTest {
       challenge = true
       withContext(Dispatchers.Main) { repo.searchBooks("The Golden Spruce John Vaillant", force = true, title = exact.title, author = exact.author) }
       withTimeout(5000) { repo.state.first { it.accessUrl != null } }
-      val html = """<z-bookcard title="The Golden Spruce Workbook" href="/book/2"/><z-bookcard title="The Golden Spruce" author="John Vaillant" language="English" href="/book/1"/>"""
-      withContext(Dispatchers.Main) { repo.acceptRenderedSearch(html, ZLibraryClient.BASE, track) }
+      val html = """
+        <table id="tablelibgen"><tbody>
+          <tr>
+            <td><a href="edition.php?id=2">The Golden Spruce Workbook</a></td>
+            <td>Other</td><td></td><td>2020</td><td>English</td><td>100</td><td>1 MB</td><td>epub</td>
+            <td><a href="/ads.php?md5=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">1</a></td>
+          </tr>
+          <tr>
+            <td><a href="edition.php?id=1">The Golden Spruce</a></td>
+            <td>John Vaillant</td><td></td><td>2005</td><td>English</td><td>240</td><td>1 MB</td><td>epub</td>
+            <td><a href="/ads.php?md5=0123456789abcdef0123456789abcdef">1</a></td>
+          </tr>
+        </tbody></table>
+      """.trimIndent()
+      withContext(Dispatchers.Main) { repo.acceptRenderedSearch(html, LibGenClient.BASE, track) }
       assertEquals(exact.title, repo.state.value.editions.first().title)
-      withContext(Dispatchers.Main) { repo.activate(track.copy(fileIndex = 2)); repo.acceptRenderedSearch(html, ZLibraryClient.BASE, track) }
+      withContext(Dispatchers.Main) { repo.activate(track.copy(fileIndex = 2)); repo.acceptRenderedSearch(html, LibGenClient.BASE, track) }
       assertTrue(repo.state.value.editions.isEmpty())
     } finally { withContext(Dispatchers.Main) { repo.close() }; db.close(); context.deleteDatabase(name) }
   }
@@ -57,7 +82,7 @@ class BookLookupRegressionTest {
     val catalog = object : BookCatalog {
       override fun search(query: String): List<BookEdition> {
         queries += query
-        if (query.endsWith("John Vaillant")) throw SiteAccessRequired("https://zlib.li/s/query")
+        if (query.endsWith("John Vaillant")) throw SiteAccessRequired("https://libgen.li/index.php?req=query")
         return emptyList()
       }
       override fun download(edition: BookEdition, renderedHtml: String?) = error("Unused")
@@ -68,7 +93,7 @@ class BookLookupRegressionTest {
       withTimeout(5000) { repo.state.first { it.phase == ReadAlongPhase.EMPTY } }
       withContext(Dispatchers.Main) { repo.searchBooks("The Golden Spruce John Vaillant", title = exact.title, author = exact.author) }
       withTimeout(5000) { repo.state.first { it.accessUrl != null } }
-      withContext(Dispatchers.Main) { repo.acceptRenderedSearch("<html>No matches</html>", ZLibraryClient.BASE) }
+      withContext(Dispatchers.Main) { repo.acceptRenderedSearch("<html>No matches</html>", LibGenClient.BASE) }
       withTimeout(5000) { repo.state.first { !it.searching && it.accessUrl == null } }
       assertEquals(listOf("The Golden Spruce John Vaillant", exact.title), queries.toList())
       withContext(Dispatchers.Main) { repo.searchBooks("manual phrase") }
@@ -81,7 +106,7 @@ class BookLookupRegressionTest {
     val name = "provider-recovery-${UUID.randomUUID()}.db"; val db = TorrentDatabase(context, name)
     val old = exact.copy(title = "Old public book", provider = TextProvider.GUTENBERG, providerId = "1342", url = "https://www.gutenberg.org/ebooks/1342")
     val catalog = object : BookCatalog {
-      override fun search(query: String): List<BookEdition> = if (query == "old") listOf(old) else throw SiteAccessRequired("https://zlib.li/s/new")
+      override fun search(query: String): List<BookEdition> = if (query == "old") listOf(old) else throw SiteAccessRequired("https://libgen.li/index.php?req=new")
       override fun download(edition: BookEdition, renderedHtml: String?) = error("Unused")
     }
     val repo = ReadAlongRepository(context, ReadAlongStore(db), AudioWindowDecoder { error("Unused") }, library = catalog)
@@ -90,11 +115,18 @@ class BookLookupRegressionTest {
       withTimeout(5000) { repo.state.first { it.phase == ReadAlongPhase.EMPTY } }
       withContext(Dispatchers.Main) { repo.searchBooks("old") }
       withTimeout(5000) { repo.state.first { !it.searching && it.editions.isNotEmpty() } }
-      withContext(Dispatchers.Main) { repo.searchBooks("new", provider = TextProvider.ZLIBRARY) }
+      withContext(Dispatchers.Main) { repo.searchBooks("new", provider = TextProvider.LIBGEN) }
       withTimeout(5000) { repo.state.first { it.accessUrl != null } }
-      withContext(Dispatchers.Main) { repo.acceptRenderedSearch("""<z-bookcard title="New book" href="/book/99" language="English"/>""", ZLibraryClient.BASE) }
+      val newHtml = """
+        <table id="tablelibgen"><tbody><tr>
+          <td><a href="edition.php?id=99">New book</a></td>
+          <td>Author</td><td></td><td>2021</td><td>English</td><td>200</td><td>1 MB</td><td>epub</td>
+          <td><a href="/ads.php?md5=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">1</a></td>
+        </tr></tbody></table>
+      """.trimIndent()
+      withContext(Dispatchers.Main) { repo.acceptRenderedSearch(newHtml, LibGenClient.BASE) }
       assertEquals("New book", repo.state.value.editions.single().title)
-      assertEquals(TextProvider.ZLIBRARY, repo.state.value.editions.single().provider)
+      assertEquals(TextProvider.LIBGEN, repo.state.value.editions.single().provider)
     } finally { withContext(Dispatchers.Main) { repo.close() }; db.close(); context.deleteDatabase(name) }
   }
 
@@ -108,36 +140,34 @@ class BookLookupRegressionTest {
     assertNull(BookCatalogMetadata(context).title(hash))
   }
 
-  @Test fun automaticAccessUrlSurvivesViewSwitchAndIncompleteChallengeStaysInAccessState() = runBlocking {
+  @Test fun manualAccessUrlSurvivesViewSwitchAndIncompleteChallengeStaysInAccessState() = runBlocking {
     val name = "access-persist-${UUID.randomUUID()}.db"; val db = TorrentDatabase(context, name)
     val catalog = object : BookCatalog {
       override fun search(query: String): List<BookEdition> = emptyList()
       override fun lookup(request: BookLookupRequest) = BookLookupResult(
         editions = emptyList(),
-        message = "Z-Library needs a browser access check or login.",
-        accessUrl = "https://z-library.sk/s/Public",
+        message = "LibGen needs a browser access check.",
+        accessUrl = "https://libgen.li/index.php?req=Public",
         complete = false,
       )
       override fun download(edition: BookEdition, renderedHtml: String?) = error("Unused")
     }
     val repo = ReadAlongRepository(context, ReadAlongStore(db), AudioWindowDecoder { error("Unused") }, library = catalog)
     val track = ReadAlongTrack("access-persist", 0)
-    val identity = BookIdentity("Public Book", "Author Name")
     try {
       withContext(Dispatchers.Main) { repo.activate(track); repo.setVisible(true) }
       withTimeout(5000) { repo.state.first { it.phase == ReadAlongPhase.EMPTY } }
-      withContext(Dispatchers.Main) { repo.ensureBookText(identity, setOf(0), track) }
-      withTimeout(5000) { repo.state.first { it.accessUrl == "https://z-library.sk/s/Public" } }
+      withContext(Dispatchers.Main) { repo.searchBooks("Public Book Author Name", title = "Public Book", author = "Author Name") }
+      withTimeout(5000) { repo.state.first { it.accessUrl == "https://libgen.li/index.php?req=Public" } }
       withContext(Dispatchers.Main) {
-        repo.acceptRenderedSearch("<html><title>Verifying your browser | DiamWall</title></html>", "https://z-library.sk/s/Public", track)
+        repo.acceptRenderedSearch("<html><title>Checking your browser...</title></html>", "https://libgen.li/index.php?req=Public", track)
       }
-      assertEquals("https://z-library.sk/s/Public", repo.state.value.accessUrl)
+      assertEquals("https://libgen.li/index.php?req=Public", repo.state.value.accessUrl)
       withContext(Dispatchers.Main) {
         repo.setVisible(false)
         repo.setVisible(true)
-        repo.ensureBookText(identity, setOf(0), track)
       }
-      assertEquals("https://z-library.sk/s/Public", repo.state.value.accessUrl)
+      assertEquals("https://libgen.li/index.php?req=Public", repo.state.value.accessUrl)
     } finally { withContext(Dispatchers.Main) { repo.close() }; db.close(); context.deleteDatabase(name) }
   }
 }

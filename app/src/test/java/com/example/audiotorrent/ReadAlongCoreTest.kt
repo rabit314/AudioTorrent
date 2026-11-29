@@ -108,55 +108,21 @@ class ReadAlongCoreTest {
     assertEquals(listOf(2L), matcher.align(timedWords(text), hintSentence = 1).map { it.id })
   }
 
-  @Test fun siteChallengeAndExpiredSessionRequireInteractiveAccess() {
-    assertTrue(ZLibraryClient.needsAccess(503, "<title>Checking your browser ...</title>"))
-    assertTrue(ZLibraryClient.needsAccess(513, "<title>Verifying your browser | DiamWall</title>"))
-    assertTrue(ZLibraryClient.needsAccess(200, "<title>Sign in</title><a href='/login'>Sign in to download</a>"))
-    assertTrue(ZLibraryClient.needsAccess(200, "<input type='password'>"))
-    assertFalse(ZLibraryClient.needsAccess(200, "<title>Search results</title>"))
+  @Test fun siteChallengeDetectionAndLibGenHostValidation() {
+    assertTrue(CatalogHttpHelpers.isChallengeHtml(503, "<title>Checking your browser ...</title>"))
+    assertTrue(CatalogHttpHelpers.isChallengeHtml(403, "<title>Just a moment...</title>"))
+    assertTrue(CatalogHttpHelpers.isChallengeHtml(200, "<form id='captcha'><div class='h-captcha'></div></form>"))
+    assertFalse(CatalogHttpHelpers.isChallengeHtml(200, "<title>Search results</title>"))
+    assertTrue(LibGenClient.isAllowedHost("libgen.li"))
+    assertFalse(LibGenClient.isAllowedHost("evillibgen.li"))
+    assertThrows(IllegalArgumentException::class.java) { LibGenClient.validateUrl("http://libgen.li/index.php") }
   }
 
-  @Test fun nativeLookupParsesModernAndClassicCardsWithoutDuplicates() {
-    val html = """<z-bookcard title="The Sample Book" author="An Author" language="English" extension="EPUB" href="/book/123/sample" isbn="9780306406157"></z-bookcard><div class="resItemBox"><h3><a href="/book/124/other">Another Book</a></h3><div class="authors">Writer</div><div class="bookProperty_language"><span class="property_value">English</span></div></div>"""
-    val books = ZLibraryClient.parseResults(html, "https://zlib.li/s/sample")
-    assertEquals(2, books.size)
-    assertEquals("The Sample Book", books.first().title)
-    assertEquals("English", books.first().language)
-    assertEquals("https://zlib.li/book/123/sample", books.first().url)
-    assertNotNull(books.first().isbn)
-
-    val mirrorBooks = ZLibraryClient.parseResults(html, "https://z-library.sk/s/sample")
-    assertEquals("https://z-library.sk/book/123/sample", mirrorBooks.first().url)
-  }
-
-  @Test fun nativeLookupRejectsLookalikeDomains() {
-    assertTrue(ZLibraryClient.parseResults("<a href='https://evilzlib.li/book/1'>Fake</a>", ZLibraryClient.BASE).isEmpty())
-    assertThrows(IllegalArgumentException::class.java) { ZLibraryClient.validateUrl("http://zlib.li/book/1") }
-  }
-
-  @Test fun liveOctober2026CardShapeUsesSlotsAndIgnoresHiddenPromotions() {
-    // Sanitized public markup inspected on zlib.li/s/Frankenstein on 2026-10-24.
-    val html = """<z-bookcard href="/book/xK8evYX2Dj/frankenstein.html" download="/dl/vBzZ3O5p2w" extension="epub" language="English"><div slot="title">Frankenstein</div><div slot="author">Mary Shelley</div></z-bookcard><div hidden><z-bookcard href="/book/hidden/fake" extension="epub"><div slot="title">Hidden promotion</div></z-bookcard></div><z-bookcard href="/book/pdf/other" extension="pdf"><div slot="title">PDF edition</div></z-bookcard><z-bookcard href="/book/azw3/skip" extension="azw3"><div slot="title">AZW3 edition</div></z-bookcard>"""
-    val editions = ZLibraryClient.parseResults(html, ZLibraryClient.BASE)
-    assertEquals(2, editions.size)
-    assertEquals("Frankenstein", editions.first().title)
-    assertEquals("Mary Shelley", editions.first().author)
-    assertEquals("${ZLibraryClient.BASE}/dl/vBzZ3O5p2w", editions.first().downloadUrl)
-    assertEquals("PDF", editions[1].format)
-  }
-
-  @Test fun textProviderLabelsMatchUserFacingIntent() {
-    assertEquals("Automatic (All Sources)", TextProvider.AUTOMATIC.label)
-    assertEquals("Public Domain (Gutenberg)", TextProvider.GUTENBERG.label)
+  @Test fun textProviderLabelsExposeOnlyAllLibGenAndGutenberg() {
+    assertEquals(listOf(TextProvider.ALL, TextProvider.LIBGEN, TextProvider.GUTENBERG), TextProvider.entries)
+    assertEquals("All Sources", TextProvider.ALL.label)
     assertEquals("LibGen", TextProvider.LIBGEN.label)
-    assertEquals("Z-Library", TextProvider.ZLIBRARY.label)
-    assertEquals("Anna's Archive", TextProvider.ANNAS_ARCHIVE.label)
-    assertEquals("WeLib", TextProvider.WELIB.label)
-  }
-
-  @Test fun zlibraryPrewarmerHandlesClearanceCheckSafely() {
-    // In headless JVM unit test environment, CookieManager/WebView gracefully handles absent webview runtime
-    assertFalse(ZLibraryPrewarmer.hasClearanceCookie())
+    assertEquals("Public Domain (Gutenberg)", TextProvider.GUTENBERG.label)
   }
 
   @Test fun binarySearchStickyTrackingKeepsSentenceActiveDuringPauses() {

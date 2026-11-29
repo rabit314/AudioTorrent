@@ -103,21 +103,24 @@ object CatalogHttpHelpers {
     return clean in allowedHosts || allowedHosts.any { clean.endsWith(".$it") }
   }
 
-  fun isChallengeHtml(code: Int, html: String): Boolean {
-    val doc = Jsoup.parse(html)
-    val title = doc.title().lowercase(Locale.ROOT)
-    val challengePage = title.contains("checking your browser") ||
+  fun isChallengeTitle(rawTitle: String): Boolean {
+    val title = rawTitle.lowercase(Locale.ROOT)
+    return title.contains("just a moment") ||
+      title.contains("checking your browser") ||
       title.contains("verifying your browser") ||
       title.contains("verify you are human") ||
       title.contains("verify you're human") ||
-      title.contains("just a moment") ||
       title.contains("wait a moment") ||
       title.contains("attention required") ||
       title.contains("performing security verification") ||
       title.contains("security verification") ||
       title.contains("diamwall") ||
-      title.contains("ddos-guard") ||
-      title.contains("ddos") ||
+      title.contains("ddos")
+  }
+
+  fun isChallengeHtml(code: Int, html: String): Boolean {
+    val doc = Jsoup.parse(html)
+    val challengePage = isChallengeTitle(doc.title()) ||
       html.contains("c_token=", ignoreCase = true) ||
       html.contains("diamwall", ignoreCase = true) ||
       html.contains("/verify_captcha", ignoreCase = true) ||
@@ -210,7 +213,7 @@ object CatalogHttpHelpers {
       if (contentType.contains("html", true)) {
         val page = body.byteStream().use { BookImport.read(it, 2 * 1024 * 1024) }.toString(Charsets.UTF_8)
         if (isAccessRequired(response.code, page)) {
-          throw SiteAccessRequired(accessFallbackUrl, "$siteName blocked direct app download. Try Read / Slow download in site access, or open in Browser and Import.")
+          throw SiteAccessRequired(accessFallbackUrl, "$siteName blocked direct app download. Try site access, or open in Browser and Import.")
         }
         throw IOException("$siteName returned a web page instead of an ebook. Open site access or Browser and Import.")
       }

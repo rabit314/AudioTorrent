@@ -68,8 +68,9 @@ class PublicCatalogIntegrationTest {
       assertEquals("French", BookCatalogMetadata(context).book(name)!!.language)
       withContext(Dispatchers.Main) { repository.activate(ReadAlongTrack(name, 0)); repository.setVisible(true) }
       withTimeout(5000) { repository.state.first { it.phase == ReadAlongPhase.EMPTY } }
-      withContext(Dispatchers.Main) { repository.ensureBookText(BookIdentity("Candide", "Voltaire"), setOf(0)) }
+      delay(100)
       assertEquals(0, calls.get()); assertNull(repository.state.value.bookId)
+      assertFalse(BookCatalogMetadata(context).book(name)!!.canAutoMatchText)
       withContext(Dispatchers.Main) { repository.searchBooks("Candide", provider = TextProvider.GUTENBERG) }
       withTimeout(5000) { repository.state.first { !it.searching } }
       assertEquals(1, calls.get())
@@ -115,7 +116,7 @@ class PublicCatalogIntegrationTest {
     val digest = java.security.MessageDigest.getInstance("SHA-1").digest(joined.toByteArray())
     assertEquals(info.hashForPiece(piece).toHex(), digest.joinToString("") { "%02x".format(it.toInt() and 255) })
     val books = GutenbergFirstCatalog().lookup(BookLookupRequest("Pride and Prejudice Jane Austen", "Pride and Prejudice", "Jane Austen", resolved.textSourceUrl)).editions
-    val edition = BookSearch.automaticEdition(books, BookIdentity("Pride and Prejudice", "Jane Austen"))
+    val edition = books.firstOrNull { it.provider == TextProvider.GUTENBERG && it.linkedSource }
     assertNotNull(edition); assertEquals(TextProvider.GUTENBERG, edition!!.provider)
     val (epub, name, mime) = GutenbergClient().download(edition)
     assertEquals(TextSyncSource.NARRATION, BookImport.source(epub, name, mime))

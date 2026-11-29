@@ -31,7 +31,7 @@ LibriVox audio uses the existing torrent engine. `PublicWebseedBridge` exposes a
 
 Torrent metadata reads, removal and shutdown share a lifetime guard because native file storage is borrowed from live handles. Removed handles cannot be rediscovered by late alerts. Shutdown waits for readers before stopping the native session and releases the guard before joining its alert thread.
 
-`GutenbergFirstCatalog` resolves linked Gutenberg IDs, otherwise searches the official OPDS catalog before falling back to the existing text provider. `BookEdition` carries provider identity; downloads and browser recovery return to their originating provider. Multiple plausible editions require selection. Downloaded EPUBs enter the existing track-scoped import and narration-matching pipeline. Public catalog HTTP clients have bounded responses, separate cookie-free sessions and validated provider hosts/redirects. The OPDS adapter is isolated for future protocol migration.
+`GutenbergFirstCatalog` resolves linked Gutenberg IDs or queries Project Gutenberg's official OPDS catalog alongside LibGen (`LibGenClient`) according to the user-selected `TextProvider` filter (`ALL`, `GUTENBERG`, `LIBGEN`) via manual lookup (`ReadAlongRepository.searchBooks`). `BookEdition` carries provider identity; downloads and optional LibGen browser challenge recovery (`SiteAccessDialog`) return to their originating provider. Downloaded EPUB/PDF/FB2/TXT files enter the track-scoped import and narration-matching pipeline without automatic background fetching. Public catalog HTTP clients use bounded responses, validated hosts/redirects, and explicit user-triggered requests.
 
 ## Source map
 
