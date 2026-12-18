@@ -37,8 +37,14 @@ import kotlinx.coroutines.*
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AudiobookSearchScreen(container: AppContainer, onBack: () -> Unit, onOpenTorrent: (String) -> Unit, onOpenPlayer: () -> Unit,
-  search: AudioCatalogSearch = container.catalogSearch) {
+fun AudiobookSearchScreen(
+  container: AppContainer,
+  onBack: () -> Unit,
+  onOpenTorrent: (String) -> Unit,
+  onOpenPlayer: () -> Unit,
+  search: AudioCatalogSearch = container.catalogSearch,
+  initialSource: AudioBookSource? = null,
+) {
   val state by search.state.collectAsStateWithLifecycle()
   val player by container.playback.state.collectAsStateWithLifecycle()
   val scope = rememberCoroutineScope()
@@ -56,7 +62,15 @@ fun AudiobookSearchScreen(container: AppContainer, onBack: () -> Unit, onOpenTor
     search.search(query, state.source)
     if (query.isNotBlank()) scope.launch { withContext(Dispatchers.IO) { container.database.saveRecentSearch(query.trim()) }; refreshRecent() }
   }
-  LaunchedEffect(Unit) { refreshRecent(); if (!state.started) search.search("", null) }
+  LaunchedEffect(initialSource) {
+    refreshRecent()
+    if (initialSource != null) {
+      query = ""
+      search.search("", initialSource)
+    } else if (!state.started) {
+      search.search("", null)
+    }
+  }
   LaunchedEffect(selected) {
     detail = null; detailError = null; adding = false
     val item = selected ?: return@LaunchedEffect

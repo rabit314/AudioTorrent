@@ -5,7 +5,7 @@ import kotlinx.serialization.Serializable
 
 @Serializable data object Main : NavKey
 
-@Serializable data object AudioBookBay : NavKey
+@Serializable data class AudioBookBay(val sourceName: String? = null) : NavKey
 
 @Serializable data class TorrentDetail(val infoHash: String) : NavKey
 

@@ -10,6 +10,7 @@ import com.example.audiotorrent.data.audiobookbay.AudioBookSource
 import com.example.audiotorrent.data.catalog.AudioCatalogSearch
 import com.example.audiotorrent.data.catalog.AudiobookCatalog
 import com.example.audiotorrent.data.catalog.HdAudiobooksClient
+import com.example.audiotorrent.data.catalog.HomeDiscoveryFeed
 import com.example.audiotorrent.data.catalog.LibriVoxClient
 import com.example.audiotorrent.direct.DirectAudioEngine
 import com.example.audiotorrent.playback.PlaybackController
@@ -39,6 +40,12 @@ class AppContainer(context: Context) {
   val hdaudiobooks = HdAudiobooksClient()
   val catalog = AudiobookCatalog(audiobookbay, librivox, hdaudiobooks)
   val catalogSearch = AudioCatalogSearch(loader = catalog::page)
+  private val discoveryPrefs = context.applicationContext.getSharedPreferences("home_discovery", Context.MODE_PRIVATE)
+  val homeDiscovery = HomeDiscoveryFeed(
+    initialSource = HomeDiscoveryFeed.fromPersisted(discoveryPrefs.getString("selected_source", null)),
+    onSourceSelected = { source -> discoveryPrefs.edit().putString("selected_source", source.name).apply() },
+    loader = catalog::page,
+  )
 
   /** Unified library combining BitTorrent books and direct-HTTP streaming books. */
   val library: StateFlow<List<TorrentUi>> = combine(engine.torrents, directEngine.books) { torrents, direct ->

@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
+import com.example.audiotorrent.data.audiobookbay.AudioBookSource
 import com.example.audiotorrent.ui.catalog.AudiobookSearchScreen
 import com.example.audiotorrent.ui.history.HistoryScreen
 import com.example.audiotorrent.ui.library.LibraryScreen
@@ -25,7 +26,7 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
             container = container,
             onOpenTorrent = { infoHash -> backStack.add(TorrentDetail(infoHash)) },
             onOpenPlayer = { backStack.add(Player) },
-            onOpenAudioBookBay = { backStack.add(AudioBookBay) },
+            onOpenAudioBookBay = { source -> backStack.add(AudioBookBay(source?.name)) },
             onOpenHistory = { backStack.add(History) },
           )
         }
@@ -36,12 +37,13 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
             onOpenPlayer = { backStack.add(Player) },
           )
         }
-        entry<AudioBookBay> {
+        entry<AudioBookBay> { key ->
           AudiobookSearchScreen(
             container = container,
             onBack = { backStack.removeLastOrNull() },
             onOpenTorrent = { infoHash -> backStack.add(TorrentDetail(infoHash)) },
             onOpenPlayer = { backStack.add(Player) },
+            initialSource = AudioBookSource.entries.firstOrNull { it.name == key.sourceName },
           )
         }
         entry<TorrentDetail> { key ->

@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddCircleOutline
@@ -103,6 +104,8 @@ import com.example.audiotorrent.data.ListeningHistoryItem
 import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.WishlistBook
 import com.example.audiotorrent.data.audiobookbay.AudioBookItem
+import com.example.audiotorrent.data.audiobookbay.AudioBookSource
+import com.example.audiotorrent.data.catalog.HomeDiscoveryFeed
 import com.example.audiotorrent.theme.ReaderThemePreset
 import com.example.audiotorrent.theme.TextContrast
 import com.example.audiotorrent.theme.ThemeAccent
@@ -115,6 +118,7 @@ import com.example.audiotorrent.ui.formatRate
 import com.example.audiotorrent.ui.main.AboutDialog
 import com.example.audiotorrent.ui.main.AppLinks
 import com.example.audiotorrent.ui.main.ChangelogDialog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -125,12 +129,13 @@ fun LibraryScreen(
   container: AppContainer,
   onOpenTorrent: (String) -> Unit,
   onOpenPlayer: () -> Unit = {},
-  onOpenAudioBookBay: () -> Unit = {},
+  onOpenAudioBookBay: (AudioBookSource?) -> Unit = {},
   onOpenHistory: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val torrents by container.library.collectAsStateWithLifecycle()
   val playbackState by container.playback.state.collectAsStateWithLifecycle()
+  val discoveryState by container.homeDiscovery.state.collectAsStateWithLifecycle()
   val themeAppearance by container.playback.readAlong.readerPreferences.themeAppearance.collectAsStateWithLifecycle()
   val activeTheme = themeAppearance.resolvePreset(isSystemInDarkTheme())
   val context = LocalContext.current
@@ -138,8 +143,6 @@ fun LibraryScreen(
 
   var historyItems by remember { mutableStateOf<List<ListeningHistoryItem>>(emptyList()) }
   var wishlistItems by remember { mutableStateOf<List<WishlistBook>>(emptyList()) }
-  var trendingBooks by remember { mutableStateOf<List<AudioBookItem>>(emptyList()) }
-  var isTrendingLoading by remember { mutableStateOf(false) }
   var streamingItemId by remember { mutableStateOf<String?>(null) }
   var filterOfflineOnly by remember { mutableStateOf(false) }
 
@@ -175,14 +178,11 @@ fun LibraryScreen(
     }
   }
 
-  // Load history, wishlist and trending feed on launch
+  // Load history, wishlist and active homepage discovery feed on launch
   LaunchedEffect(Unit) {
     refreshHistory()
     refreshWishlist()
-    isTrendingLoading = true
-    container.audiobookbay.getLatest(1)
-      .onSuccess { trendingBooks = it }
-    isTrendingLoading = false
+    container.homeDiscovery.ensureLoaded()
   }
 
   // Refresh history only on key lifecycle events: track changes or play/pause transitions
@@ -244,7 +244,7 @@ fun LibraryScreen(
         },
         onOpenSearch = {
           scope.launch { drawerState.close() }
-          onOpenAudioBookBay()
+          onOpenAudioBookBay(null)
         },
         onAddTorrent = {
           scope.launch { drawerState.close() }
@@ -308,7 +308,7 @@ fun LibraryScreen(
           IconButton(onClick = onOpenHistory) {
             Icon(Icons.Default.History, contentDescription = "Listening History")
           }
-          IconButton(onClick = onOpenAudioBookBay) {
+          IconButton(onClick = { onOpenAudioBookBay(null) }) {
             Icon(Icons.Default.Search, contentDescription = "Search audiobooks")
           }
         },
@@ -490,54 +490,141 @@ fun LibraryScreen(
         }
       }
 
-      // 3. Trending on AudiobookBay Shelf
+      // 3. Multi-Source Discovery Shelf (AudiobookBay, HDAudiobooks, LibriVox)
       item {
+        val activeSource = discoveryState.selectedSource
+        val activeBooks = discoveryState.activeItems
+        val isActiveLoading = discoveryState.isActiveLoading
+        val activeError = discoveryState.activeError
         Column(modifier = Modifier.fillMaxWidth().padding(top = 16.dp)) {
           Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
           ) {
-            Text("Trending on AudiobookBay", style = MaterialTheme.typography.titleMedium)
-            TextButton(onClick = onOpenAudioBookBay) { Text("See All →") }
+            Text(
+              text = HomeDiscoveryFeed.sectionTitle(activeSource),
+              style = MaterialTheme.typography.titleMedium,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { onOpenAudioBookBay(activeSource) }) {
+              Text("See All →")
+            }
           }
 
-          if (isTrendingLoading && trendingBooks.isEmpty()) {
-            Box(Modifier.fillMaxWidth().height(140.dp), contentAlignment = Alignment.Center) {
-              CircularProgressIndicator(strokeWidth = 2.dp)
+          LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(bottom = 8.dp),
+          ) {
+            items(HomeDiscoveryFeed.ORDERED_SOURCES, key = { it.name }) { source ->
+              FilterChip(
+                selected = activeSource == source,
+                onClick = { container.homeDiscovery.selectSource(source) },
+                label = { Text(source.label) },
+                modifier = Modifier.testTag("home-source-${source.name}"),
+              )
             }
-          } else {
-            LazyRow(
-              contentPadding = PaddingValues(horizontal = 16.dp),
-              horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-              items(trendingBooks, key = { it.detailUrl }) { book ->
-                val isStreaming = streamingItemId == book.detailUrl
-                TrendingBookCard(
-                  book = book,
-                  isStreaming = isStreaming,
-                  onStream = {
-                    scope.launch {
-                      streamingItemId = book.detailUrl
-                      container.audiobookbay.getDetailAndMagnet(book)
-                        .onSuccess { detail ->
-                          container.engine.addMagnet(detail.magnetUri, detail.coverUrl, detail.title)
-                            .onSuccess { hash ->
-                              streamingItemId = null
-                              onOpenTorrent(hash)
-                            }
-                            .onFailure {
-                              streamingItemId = null
-                              error = it.message
-                            }
-                        }
-                        .onFailure {
+          }
+
+          when {
+            isActiveLoading && activeBooks.isEmpty() -> {
+              Box(
+                modifier = Modifier.fillMaxWidth().height(216.dp),
+                contentAlignment = Alignment.Center,
+              ) {
+                CircularProgressIndicator(strokeWidth = 2.dp)
+              }
+            }
+            activeBooks.isEmpty() && activeError != null -> {
+              Card(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(14.dp),
+                  horizontalArrangement = Arrangement.spacedBy(12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      "${activeSource.label} unavailable",
+                      style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                      activeError,
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 2,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                  FilledTonalButton(onClick = { container.homeDiscovery.refresh(activeSource) }) {
+                    Text("Retry")
+                  }
+                }
+              }
+            }
+            activeBooks.isEmpty() -> {
+              Card(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(14.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    "No titles loaded from ${activeSource.label} yet.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                  )
+                  TextButton(onClick = { container.homeDiscovery.refresh(activeSource) }) {
+                    Text("Refresh")
+                  }
+                }
+              }
+            }
+            else -> {
+              LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                items(activeBooks, key = { "${it.source.name}:${it.providerId}" }) { book ->
+                  val bookKey = "${book.source.name}:${book.providerId}"
+                  val isStreaming = streamingItemId == bookKey
+                  DiscoverBookCard(
+                    book = book,
+                    isStreaming = isStreaming,
+                    enabled = streamingItemId == null,
+                    onStream = {
+                      if (streamingItemId != null) return@DiscoverBookCard
+                      scope.launch {
+                        streamingItemId = bookKey
+                        try {
+                          val detail = container.catalog.detail(book)
+                          container.addAudiobook(detail)
+                            .onSuccess { id -> onOpenTorrent(id) }
+                            .onFailure { error = it.message ?: "Could not open this audiobook." }
+                        } catch (e: CancellationException) {
+                          throw e
+                        } catch (e: Exception) {
+                          error = e.message ?: "Could not load this audiobook."
+                        } finally {
                           streamingItemId = null
-                          error = it.message
                         }
-                    }
-                  },
-                )
+                      }
+                    },
+                  )
+                }
               }
             }
           }
@@ -1138,20 +1225,35 @@ private fun HistoryBookCard(
 }
 
 @Composable
-private fun TrendingBookCard(
+private fun DiscoverBookCard(
   book: AudioBookItem,
   isStreaming: Boolean,
+  enabled: Boolean,
   onStream: () -> Unit,
 ) {
+  val badgeLabel = remember(book.format, book.source) {
+    when {
+      book.format.isNotBlank() -> book.format
+      book.source == AudioBookSource.LIBRIVOX -> "Public"
+      else -> ""
+    }
+  }
   Card(
-    modifier = Modifier.width(130.dp),
+    modifier = Modifier
+      .width(136.dp)
+      .clip(RoundedCornerShape(12.dp))
+      .clickable(enabled = enabled, onClick = onStream),
     shape = RoundedCornerShape(12.dp),
     border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
   ) {
     Column(modifier = Modifier.padding(8.dp)) {
       Box(
-        modifier = Modifier.fillMaxWidth().height(150.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surface),
+        modifier = Modifier
+          .fillMaxWidth()
+          .height(150.dp)
+          .clip(RoundedCornerShape(8.dp))
+          .background(MaterialTheme.colorScheme.surface),
         contentAlignment = Alignment.Center,
       ) {
         if (!book.coverUrl.isNullOrBlank()) {
@@ -1162,14 +1264,26 @@ private fun TrendingBookCard(
             modifier = Modifier.fillMaxSize(),
           )
         } else {
-          Icon(Icons.Default.PlayArrow, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+          Icon(
+            Icons.AutoMirrored.Filled.MenuBook,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+          )
         }
       }
       Spacer(Modifier.height(6.dp))
       Text(
         book.title,
         style = MaterialTheme.typography.labelMedium,
+        minLines = 2,
         maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Text(
+        book.author.ifBlank { " " },
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
         overflow = TextOverflow.Ellipsis,
       )
       Spacer(Modifier.height(4.dp))
@@ -1178,23 +1292,29 @@ private fun TrendingBookCard(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        if (book.format.isNotBlank()) {
+        if (badgeLabel.isNotBlank()) {
           Surface(
             shape = RoundedCornerShape(4.dp),
             color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier.weight(1f, fill = false),
           ) {
             Text(
-              book.format,
-              modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+              badgeLabel,
+              modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onPrimaryContainer,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
             )
           }
+        } else {
+          Spacer(Modifier.width(1.dp))
         }
+        Spacer(Modifier.width(4.dp))
         if (isStreaming) {
           CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
         } else {
-          IconButton(onClick = onStream, modifier = Modifier.size(24.dp)) {
+          IconButton(onClick = onStream, enabled = enabled, modifier = Modifier.size(24.dp)) {
             Icon(Icons.Default.PlayArrow, contentDescription = "Stream", tint = MaterialTheme.colorScheme.primary)
           }
         }
