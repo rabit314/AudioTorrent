@@ -7,12 +7,14 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -22,6 +24,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -88,9 +91,25 @@ fun AudiobookSearchScreen(container: AppContainer, onBack: () -> Unit, onOpenTor
   }) { padding ->
     Column(Modifier.fillMaxSize().padding(padding)) {
       Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-        OutlinedTextField(query, { query = it }, label = { Text("Book title or author") }, singleLine = true,
-          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { submit() }),
-          modifier = Modifier.weight(1f).testTag("audiobook-query"))
+        OutlinedTextField(
+          value = query,
+          onValueChange = { query = it },
+          label = { Text("Book title or author") },
+          singleLine = true,
+          trailingIcon = {
+            if (query.isNotEmpty()) {
+              IconButton(
+                onClick = { query = "" },
+                modifier = Modifier.testTag("audiobook-query-clear"),
+              ) {
+                Icon(Icons.Default.Close, contentDescription = "Clear search")
+              }
+            }
+          },
+          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+          keyboardActions = KeyboardActions(onSearch = { submit() }),
+          modifier = Modifier.weight(1f).testTag("audiobook-query"),
+        )
         TextButton(onClick = { submit() }) { Text("Search") }
       }
       LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -99,11 +118,46 @@ fun AudiobookSearchScreen(container: AppContainer, onBack: () -> Unit, onOpenTor
           FilterChip(state.source == source, { search.search(query, source) }, label = { Text(source.label) })
         }
       }
-      if (recent.isNotEmpty()) LazyRow(contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        items(recent) { term -> InputChip(state.query == term, { query = term; submit() }, label = { Text(term) }, trailingIcon = {
-          TextButton(onClick = { scope.launch { withContext(Dispatchers.IO) { container.database.deleteRecentSearch(term) }; refreshRecent() } }, contentPadding = PaddingValues(0.dp)) { Text("×") }
-        }) }
-        item { TextButton(onClick = { scope.launch { withContext(Dispatchers.IO) { container.database.clearRecentSearches() }; refreshRecent() } }) { Text("Clear recent") } }
+      if (recent.isNotEmpty()) LazyRow(
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        items(recent) { term ->
+          InputChip(
+            selected = state.query == term,
+            onClick = { query = term; submit() },
+            label = { Text(term, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            trailingIcon = {
+              Box(
+                modifier = Modifier
+                  .size(24.dp)
+                  .clip(CircleShape)
+                  .clickable(role = Role.Button) {
+                    scope.launch {
+                      withContext(Dispatchers.IO) { container.database.deleteRecentSearch(term) }
+                      refreshRecent()
+                    }
+                  },
+                contentAlignment = Alignment.Center,
+              ) {
+                Icon(
+                  imageVector = Icons.Default.Close,
+                  contentDescription = "Remove $term",
+                  modifier = Modifier.size(InputChipDefaults.IconSize),
+                )
+              }
+            },
+          )
+        }
+        item {
+          TextButton(onClick = {
+            scope.launch {
+              withContext(Dispatchers.IO) { container.database.clearRecentSearches() }
+              refreshRecent()
+            }
+          }) { Text("Clear recent") }
+        }
       }
       LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         state.errors.forEach { (source, message) -> item(key = "error:$source") {

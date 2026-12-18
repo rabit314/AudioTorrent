@@ -37,9 +37,12 @@ class CatalogSearchUiTest {
       compose.onNodeWithText("LibriVox", substring = false).performClick()
       compose.onNodeWithText("AudiobookBay: offline fixture").assertDoesNotExist()
       compose.onNodeWithTag("audiobook-query").performTextReplacement("another title")
+      compose.onNodeWithTag("audiobook-query-clear").assertIsDisplayed()
       compose.onNodeWithText("Search", substring = false).performClick()
       compose.waitUntil(10_000) { search.state.value.query == "another title" && search.state.value.loading.isEmpty() }
       compose.onNodeWithText("Found: another title").assertIsDisplayed()
+      compose.onNodeWithTag("audiobook-query-clear").performClick()
+      compose.onNodeWithTag("audiobook-query-clear").assertDoesNotExist()
     } finally { scope.cancel() }
   }
 }
