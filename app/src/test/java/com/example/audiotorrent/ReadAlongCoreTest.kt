@@ -4,7 +4,12 @@ import androidx.compose.ui.graphics.luminance
 import com.example.audiotorrent.data.AudioFile
 import com.example.audiotorrent.data.lyrics.*
 import com.example.audiotorrent.theme.ReaderThemePreset
+import com.example.audiotorrent.theme.TextContrast
+import com.example.audiotorrent.theme.ThemeAccent
+import com.example.audiotorrent.theme.ThemeAppearance
+import com.example.audiotorrent.theme.ThemeMode
 import com.example.audiotorrent.theme.appColorSchemeFor
+import com.example.audiotorrent.theme.buildReaderPalette
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -234,7 +239,14 @@ class ReadAlongCoreTest {
   }
 
   @Test fun appColorSchemesPreservePolarityAndContrastAcrossAllPresets() {
+    assertEquals(5, ReaderThemePreset.lightPresets.size)
+    assertEquals(5, ReaderThemePreset.darkPresets.size)
     for (preset in ReaderThemePreset.entries) {
+      val paired = preset.pairedPreset()
+      assertEquals(preset.pairKey, paired.pairKey)
+      assertNotEquals(preset.isLight, paired.isLight)
+      assertEquals(preset, paired.pairedPreset())
+
       val scheme = appColorSchemeFor(preset)
       val bgLum = scheme.background.luminance()
       val fgLum = scheme.onBackground.luminance()
@@ -252,6 +264,33 @@ class ReadAlongCoreTest {
       assertNotEquals(scheme.primary, scheme.background)
       assertNotEquals(scheme.surfaceContainerLowest, scheme.primary)
     }
+  }
+
+  @Test fun themeCustomizationsApplyOledAccentContrastAndLegacyMigration() {
+    assertEquals(ReaderThemePreset.DARK_FOREST, ReaderThemePreset.SOFT_SAGE.pairedPreset())
+    assertEquals(ReaderThemePreset.DEEP_MIDNIGHT, ReaderThemePreset.fromPersisted("BLACK_BLUE"))
+    assertEquals(ReaderThemePreset.DEEP_MIDNIGHT, ReaderThemePreset.fromPersisted("OLED_MIDNIGHT"))
+
+    val systemAppearance = ThemeAppearance(
+      mode = ThemeMode.SYSTEM,
+      lightTheme = ReaderThemePreset.SOFT_SAGE,
+      darkTheme = ReaderThemePreset.DARK_FOREST,
+    )
+    assertEquals(ReaderThemePreset.SOFT_SAGE, systemAppearance.resolvePreset(systemDark = false))
+    assertEquals(ReaderThemePreset.DARK_FOREST, systemAppearance.resolvePreset(systemDark = true))
+
+    val oledScheme = appColorSchemeFor(
+      preset = ReaderThemePreset.DARK_FOREST,
+      accent = ThemeAccent.AMBER,
+      oledPureBlack = true,
+      textContrast = TextContrast.SOFT,
+    )
+    assertEquals(androidx.compose.ui.graphics.Color.Black, oledScheme.background)
+    assertEquals(ThemeAccent.AMBER.darkPrimary, oledScheme.primary)
+
+    val softPalette = buildReaderPalette(ReaderThemePreset.DARK_FOREST, textContrast = TextContrast.SOFT)
+    val crispPalette = buildReaderPalette(ReaderThemePreset.DARK_FOREST, textContrast = TextContrast.CRISP)
+    assertTrue("Crisp dark text should have higher luminance than Soft dark text", crispPalette.bodyText.luminance() > softPalette.bodyText.luminance())
   }
 
   @Test fun syncModesExposeFourTiersAndCorrectLookaheadHorizons() {

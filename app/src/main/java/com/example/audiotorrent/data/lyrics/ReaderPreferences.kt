@@ -5,6 +5,10 @@ import androidx.core.content.edit
 import com.example.audiotorrent.theme.ReaderFontFamily
 import com.example.audiotorrent.theme.ReaderLineSpacing
 import com.example.audiotorrent.theme.ReaderThemePreset
+import com.example.audiotorrent.theme.TextContrast
+import com.example.audiotorrent.theme.ThemeAccent
+import com.example.audiotorrent.theme.ThemeAppearance
+import com.example.audiotorrent.theme.ThemeMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
@@ -113,8 +117,58 @@ class ReaderPreferences(context: Context) {
   private val size = MutableStateFlow(normalize(preferences.getInt("text_size_sp", DEFAULT_SIZE)))
   val textSize = size.asStateFlow()
 
-  private val themeState = MutableStateFlow(enumOrDefault(preferences.getString("reader_theme", null), ReaderThemePreset.SOFT_SAGE))
+  private val appearanceState = MutableStateFlow(loadInitialAppearance())
+  val themeAppearance = appearanceState.asStateFlow()
+
+  private val themeState = MutableStateFlow(appearanceState.value.resolvePreset(systemDark = false))
   val readerTheme = themeState.asStateFlow()
+
+  private fun loadInitialAppearance(): ThemeAppearance {
+    val legacyRaw = preferences.getString("reader_theme", null)
+    val savedModeRaw = preferences.getString("theme_mode", null)
+    val accent = ThemeAccent.fromPersisted(preferences.getString("theme_accent", null))
+    val contrast = TextContrast.fromPersisted(preferences.getString("text_contrast", null))
+    if (savedModeRaw == null && legacyRaw != null) {
+      val migrated = ReaderThemePreset.fromPersisted(legacyRaw, ReaderThemePreset.SOFT_SAGE)
+      return ThemeAppearance(
+        mode = if (migrated.isLight) ThemeMode.LIGHT else ThemeMode.DARK,
+        lightTheme = if (migrated.isLight) migrated else migrated.pairedPreset(),
+        darkTheme = if (!migrated.isLight) migrated else migrated.pairedPreset(),
+        accent = accent,
+        oledPureBlack = legacyRaw == "OLED_MIDNIGHT" || preferences.getBoolean("oled_pure_black", false),
+        textContrast = contrast,
+      )
+    }
+    val mode = ThemeMode.fromPersisted(savedModeRaw)
+    val light = ReaderThemePreset.fromPersisted(preferences.getString("light_theme", null), ReaderThemePreset.SOFT_SAGE)
+      .let { if (it.isLight) it else ReaderThemePreset.SOFT_SAGE }
+    val dark = ReaderThemePreset.fromPersisted(preferences.getString("dark_theme", null), ReaderThemePreset.DARK_FOREST)
+      .let { if (!it.isLight) it else ReaderThemePreset.DARK_FOREST }
+    val oled = preferences.getBoolean("oled_pure_black", false)
+    return ThemeAppearance(
+      mode = mode,
+      lightTheme = light,
+      darkTheme = dark,
+      accent = accent,
+      oledPureBlack = oled,
+      textContrast = contrast,
+    )
+  }
+
+  private fun persistAppearance(next: ThemeAppearance) {
+    appearanceState.value = next
+    val resolved = next.resolvePreset(systemDark = false)
+    themeState.value = resolved
+    preferences.edit {
+      putString("theme_mode", next.mode.name)
+      putString("light_theme", next.lightTheme.name)
+      putString("dark_theme", next.darkTheme.name)
+      putString("theme_accent", next.accent.name)
+      putBoolean("oled_pure_black", next.oledPureBlack)
+      putString("text_contrast", next.textContrast.name)
+      putString("reader_theme", resolved.name)
+    }
+  }
 
   private val fontState = MutableStateFlow(enumOrDefault(preferences.getString("reader_font", null), ReaderFontFamily.SANS))
   val fontFamily = fontState.asStateFlow()
@@ -138,8 +192,61 @@ class ReaderPreferences(context: Context) {
   }
 
   fun setReaderTheme(preset: ReaderThemePreset) {
-    themeState.value = preset
-    preferences.edit { putString("reader_theme", preset.name) }
+    val cur = appearanceState.value
+    val next = if (preset.isLight) {
+      cur.copy(mode = ThemeMode.LIGHT, lightTheme = preset)
+    } else {
+      cur.copy(mode = ThemeMode.DARK, darkTheme = preset)
+    }
+    persistAppearance(next)
+  }
+
+  fun setThemeMode(mode: ThemeMode) {
+    persistAppearance(appearanceState.value.copy(mode = mode))
+  }
+
+  fun setLightTheme(preset: ReaderThemePreset) {
+    if (!preset.isLight) return
+    val cur = appearanceState.value
+    val next = if (cur.mode == ThemeMode.DARK) {
+      cur.copy(mode = ThemeMode.LIGHT, lightTheme = preset)
+    } else {
+      cur.copy(lightTheme = preset)
+    }
+    persistAppearance(next)
+  }
+
+  fun setDarkTheme(preset: ReaderThemePreset) {
+    if (preset.isLight) return
+    val cur = appearanceState.value
+    val next = if (cur.mode == ThemeMode.LIGHT) {
+      cur.copy(mode = ThemeMode.DARK, darkTheme = preset)
+    } else {
+      cur.copy(darkTheme = preset)
+    }
+    persistAppearance(next)
+  }
+
+  fun setThemeAccent(accent: ThemeAccent) {
+    persistAppearance(appearanceState.value.copy(accent = accent))
+  }
+
+  fun setOledPureBlack(enabled: Boolean) {
+    persistAppearance(appearanceState.value.copy(oledPureBlack = enabled))
+  }
+
+  fun setTextContrast(contrast: TextContrast) {
+    persistAppearance(appearanceState.value.copy(textContrast = contrast))
+  }
+
+  fun resetThemeCustomizations() {
+    persistAppearance(
+      appearanceState.value.copy(
+        accent = ThemeAccent.DEFAULT,
+        oledPureBlack = false,
+        textContrast = TextContrast.BALANCED,
+      )
+    )
   }
 
   fun setFontFamily(family: ReaderFontFamily) {

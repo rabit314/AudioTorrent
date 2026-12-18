@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -53,6 +54,11 @@ import com.example.audiotorrent.theme.ReaderFontFamily
 import com.example.audiotorrent.theme.ReaderLineSpacing
 import com.example.audiotorrent.theme.ReaderPalette
 import com.example.audiotorrent.theme.ReaderThemePreset
+import com.example.audiotorrent.theme.TextContrast
+import com.example.audiotorrent.theme.ThemeAccent
+import com.example.audiotorrent.theme.ThemeAppearance
+import com.example.audiotorrent.theme.ThemeCustomizationSection
+import com.example.audiotorrent.theme.ThemeMode
 import com.example.audiotorrent.theme.readerPaletteFor
 import com.example.audiotorrent.ui.formatDuration
 import kotlin.math.PI
@@ -82,7 +88,8 @@ fun LyricsView(
 ) {
   val state by repository.state.collectAsStateWithLifecycle()
   val textSize by repository.readerPreferences.textSize.collectAsStateWithLifecycle()
-  val readerTheme by repository.readerPreferences.readerTheme.collectAsStateWithLifecycle()
+  val themeAppearance by repository.readerPreferences.themeAppearance.collectAsStateWithLifecycle()
+  val activeTheme = themeAppearance.resolvePreset(isSystemInDarkTheme())
   val fontPref by repository.readerPreferences.fontFamily.collectAsStateWithLifecycle()
   val spacingPref by repository.readerPreferences.lineSpacing.collectAsStateWithLifecycle()
   val keepScreenOn by repository.readerPreferences.keepScreenOn.collectAsStateWithLifecycle()
@@ -91,7 +98,7 @@ fun LyricsView(
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
 
-  val palette = readerPaletteFor(readerTheme, MaterialTheme.colorScheme)
+  val palette = readerPaletteFor(activeTheme, MaterialTheme.colorScheme, themeAppearance)
   val composeFont = if (fontPref == ReaderFontFamily.SERIF) FontFamily.Serif else FontFamily.SansSerif
   val view = LocalView.current
   DisposableEffect(view, keepScreenOn, isVisible) {
@@ -591,12 +598,18 @@ fun LyricsView(
   )
   if (showThemeSheet && isVisible) {
     ReaderAppearanceDialog(
-      readerTheme = readerTheme,
+      appearance = themeAppearance,
       fontFamily = fontPref,
       lineSpacing = spacingPref,
       textSize = textSize,
       keepScreenOn = keepScreenOn,
-      onThemeChange = repository.readerPreferences::setReaderTheme,
+      onModeChange = repository.readerPreferences::setThemeMode,
+      onSelectLightTheme = repository.readerPreferences::setLightTheme,
+      onSelectDarkTheme = repository.readerPreferences::setDarkTheme,
+      onAccentChange = repository.readerPreferences::setThemeAccent,
+      onOledChange = repository.readerPreferences::setOledPureBlack,
+      onContrastChange = repository.readerPreferences::setTextContrast,
+      onResetCustomizations = repository.readerPreferences::resetThemeCustomizations,
       onFontChange = repository.readerPreferences::setFontFamily,
       onSpacingChange = repository.readerPreferences::setLineSpacing,
       onSizeChange = repository.readerPreferences::setTextSize,
@@ -712,19 +725,26 @@ private fun syncBadgeLabel(state: ReadAlongState): String? {
 
 @Composable
 private fun ReaderAppearanceDialog(
-  readerTheme: ReaderThemePreset,
+  appearance: ThemeAppearance,
   fontFamily: ReaderFontFamily,
   lineSpacing: ReaderLineSpacing,
   textSize: Int,
   keepScreenOn: Boolean,
-  onThemeChange: (ReaderThemePreset) -> Unit,
+  onModeChange: (ThemeMode) -> Unit,
+  onSelectLightTheme: (ReaderThemePreset) -> Unit,
+  onSelectDarkTheme: (ReaderThemePreset) -> Unit,
+  onAccentChange: (ThemeAccent) -> Unit,
+  onOledChange: (Boolean) -> Unit,
+  onContrastChange: (TextContrast) -> Unit,
+  onResetCustomizations: () -> Unit,
   onFontChange: (ReaderFontFamily) -> Unit,
   onSpacingChange: (ReaderLineSpacing) -> Unit,
   onSizeChange: (Int) -> Unit,
   onKeepScreenChange: (Boolean) -> Unit,
   onDismiss: () -> Unit,
 ) {
-  val previewPalette = readerPaletteFor(readerTheme, MaterialTheme.colorScheme)
+  val activePreset = appearance.resolvePreset(isSystemInDarkTheme())
+  val previewPalette = readerPaletteFor(activePreset, MaterialTheme.colorScheme, appearance)
   val previewFont = if (fontFamily == ReaderFontFamily.SERIF) FontFamily.Serif else FontFamily.SansSerif
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -760,34 +780,17 @@ private fun ReaderAppearanceDialog(
           }
         }
 
-        Text("Theme", style = MaterialTheme.typography.labelLarge)
-        Text(
-          "Applies across the whole app and reading view.",
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        ThemeCustomizationSection(
+          appearance = appearance,
+          onModeChange = onModeChange,
+          onSelectLightTheme = onSelectLightTheme,
+          onSelectDarkTheme = onSelectDarkTheme,
+          onAccentChange = onAccentChange,
+          onOledChange = onOledChange,
+          onContrastChange = onContrastChange,
+          onResetCustomizations = onResetCustomizations,
+          compactPresets = true,
         )
-        Row(
-          modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          ReaderThemePreset.entries.forEach { preset ->
-            val p = readerPaletteFor(preset, MaterialTheme.colorScheme)
-            FilterChip(
-              selected = readerTheme == preset,
-              onClick = { onThemeChange(preset) },
-              leadingIcon = {
-                Box(
-                  Modifier
-                    .size(14.dp)
-                    .clip(CircleShape)
-                    .background(p.background)
-                    .border(1.2.dp, p.accent, CircleShape)
-                )
-              },
-              label = { Text(preset.label) },
-            )
-          }
-        }
 
         Text("Text size · $textSize sp", style = MaterialTheme.typography.labelLarge)
         Slider(

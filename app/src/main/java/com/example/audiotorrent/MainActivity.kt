@@ -3,6 +3,7 @@ package com.example.audiotorrent
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -10,6 +11,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -36,7 +38,8 @@ class MainActivity : ComponentActivity() {
       }
     }
 
-    val initialLight = container.playback.readAlong.readerPreferences.readerTheme.value.isLight
+    val initialSystemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    val initialLight = container.playback.readAlong.readerPreferences.themeAppearance.value.resolvePreset(initialSystemDark).isLight
     enableEdgeToEdge(
       statusBarStyle = if (initialLight) {
         SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
@@ -51,8 +54,10 @@ class MainActivity : ComponentActivity() {
     )
     val startInPlayer = intent?.getBooleanExtra("openPlayer", false) ?: false
     setContent {
-      val readerTheme by container.playback.readAlong.readerPreferences.readerTheme.collectAsStateWithLifecycle()
-      val isLight = readerTheme.isLight
+      val appearance by container.playback.readAlong.readerPreferences.themeAppearance.collectAsStateWithLifecycle()
+      val systemDark = isSystemInDarkTheme()
+      val activePreset = appearance.resolvePreset(systemDark)
+      val isLight = activePreset.isLight
       DisposableEffect(isLight) {
         enableEdgeToEdge(
           statusBarStyle = if (isLight) {
@@ -72,7 +77,7 @@ class MainActivity : ComponentActivity() {
         }
         onDispose {}
       }
-      AudioTorrentTheme(preset = readerTheme) {
+      AudioTorrentTheme(appearance = appearance, systemDark = systemDark) {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
           MainNavigation(container, startInPlayer = startInPlayer)
         }

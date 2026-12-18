@@ -112,7 +112,7 @@ class ReaderPreferencesUiTest {
     val prevSync = prefs.syncMode.value
     try {
       compose.runOnUiThread {
-        prefs.setReaderTheme(ReaderThemePreset.BLACK_BLUE)
+        prefs.setReaderTheme(ReaderThemePreset.DARK_FOREST)
         prefs.setFontFamily(ReaderFontFamily.SANS)
         prefs.setLineSpacing(ReaderLineSpacing.COMFORTABLE)
         prefs.setSyncMode(SyncMode.BALANCED)
@@ -172,7 +172,7 @@ class ReaderPreferencesUiTest {
     val hadSavedTheme = rawPrefs.contains("reader_theme")
     val previousTheme = ReaderPreferences(activity).readerTheme.value
     try {
-      rawPrefs.edit().remove("reader_theme").commit()
+      rawPrefs.edit().remove("reader_theme").remove("theme_mode").remove("light_theme").remove("dark_theme").commit()
       assertEquals(ReaderThemePreset.SOFT_SAGE, ReaderPreferences(activity).readerTheme.value)
     } finally {
       if (hadSavedTheme) rawPrefs.edit().putString("reader_theme", previousTheme.name).commit()

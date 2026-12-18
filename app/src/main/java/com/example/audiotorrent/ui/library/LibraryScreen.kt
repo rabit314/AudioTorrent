@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -103,7 +104,11 @@ import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.WishlistBook
 import com.example.audiotorrent.data.audiobookbay.AudioBookItem
 import com.example.audiotorrent.theme.ReaderThemePreset
-import com.example.audiotorrent.theme.appColorSchemeFor
+import com.example.audiotorrent.theme.TextContrast
+import com.example.audiotorrent.theme.ThemeAccent
+import com.example.audiotorrent.theme.ThemeAppearance
+import com.example.audiotorrent.theme.ThemeCustomizationSection
+import com.example.audiotorrent.theme.ThemeMode
 import com.example.audiotorrent.ui.formatBytes
 import com.example.audiotorrent.ui.formatDuration
 import com.example.audiotorrent.ui.formatRate
@@ -126,7 +131,8 @@ fun LibraryScreen(
 ) {
   val torrents by container.engine.torrents.collectAsStateWithLifecycle()
   val playbackState by container.playback.state.collectAsStateWithLifecycle()
-  val readerTheme by container.playback.readAlong.readerPreferences.readerTheme.collectAsStateWithLifecycle()
+  val themeAppearance by container.playback.readAlong.readerPreferences.themeAppearance.collectAsStateWithLifecycle()
+  val activeTheme = themeAppearance.resolvePreset(isSystemInDarkTheme())
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
 
@@ -227,7 +233,7 @@ fun LibraryScreen(
     gesturesEnabled = drawerState.isOpen,
     drawerContent = {
       AppDrawerSheet(
-        currentTheme = readerTheme,
+        currentTheme = activeTheme,
         onOpenTheme = {
           scope.launch { drawerState.close() }
           showThemeDialog = true
@@ -727,8 +733,14 @@ fun LibraryScreen(
 
   if (showThemeDialog) {
     AppThemeDialog(
-      current = readerTheme,
-      onSelect = container.playback.readAlong.readerPreferences::setReaderTheme,
+      appearance = themeAppearance,
+      onModeChange = container.playback.readAlong.readerPreferences::setThemeMode,
+      onSelectLightTheme = container.playback.readAlong.readerPreferences::setLightTheme,
+      onSelectDarkTheme = container.playback.readAlong.readerPreferences::setDarkTheme,
+      onAccentChange = container.playback.readAlong.readerPreferences::setThemeAccent,
+      onOledChange = container.playback.readAlong.readerPreferences::setOledPureBlack,
+      onContrastChange = container.playback.readAlong.readerPreferences::setTextContrast,
+      onResetCustomizations = container.playback.readAlong.readerPreferences::resetThemeCustomizations,
       onDismiss = { showThemeDialog = false },
     )
   }
@@ -960,70 +972,42 @@ private fun AppDrawerSheet(
 
 @Composable
 private fun AppThemeDialog(
-  current: ReaderThemePreset,
-  onSelect: (ReaderThemePreset) -> Unit,
+  appearance: ThemeAppearance,
+  onModeChange: (ThemeMode) -> Unit,
+  onSelectLightTheme: (ReaderThemePreset) -> Unit,
+  onSelectDarkTheme: (ReaderThemePreset) -> Unit,
+  onAccentChange: (ThemeAccent) -> Unit,
+  onOledChange: (Boolean) -> Unit,
+  onContrastChange: (TextContrast) -> Unit,
+  onResetCustomizations: () -> Unit,
   onDismiss: () -> Unit,
 ) {
   AlertDialog(
     onDismissRequest = onDismiss,
     title = { Text("App theme") },
     text = {
-      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
         Text(
           "Applies seamlessly across the library, player, and reading pages.",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Spacer(Modifier.height(4.dp))
-        ReaderThemePreset.entries.forEach { preset ->
-          val previewScheme = appColorSchemeFor(preset)
-          val selected = preset == current
-          Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(
-              if (selected) 1.25.dp else 0.75.dp,
-              if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-            ),
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { onSelect(preset) },
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Box(
-                modifier = Modifier
-                  .size(28.dp)
-                  .clip(CircleShape)
-                  .background(previewScheme.background)
-                  .border(2.dp, previewScheme.primary, CircleShape),
-                contentAlignment = Alignment.Center,
-              ) {
-                Box(
-                  Modifier
-                    .size(10.dp)
-                    .clip(CircleShape)
-                    .background(previewScheme.primary)
-                )
-              }
-              Spacer(Modifier.width(12.dp))
-              Column(Modifier.weight(1f)) {
-                Text(
-                  preset.label,
-                  style = MaterialTheme.typography.bodyMedium,
-                  fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                  color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                  preset.tagline,
-                  style = MaterialTheme.typography.labelSmall,
-                  color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f) else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-              }
-              RadioButton(selected = selected, onClick = { onSelect(preset) })
-            }
-          }
-        }
+        ThemeCustomizationSection(
+          appearance = appearance,
+          onModeChange = onModeChange,
+          onSelectLightTheme = onSelectLightTheme,
+          onSelectDarkTheme = onSelectDarkTheme,
+          onAccentChange = onAccentChange,
+          onOledChange = onOledChange,
+          onContrastChange = onContrastChange,
+          onResetCustomizations = onResetCustomizations,
+          compactPresets = false,
+        )
       }
     },
     confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
