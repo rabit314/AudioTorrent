@@ -27,7 +27,7 @@ fun PlayerScreen(container: AppContainer, onBack: () -> Unit, modifier: Modifier
   val queueTracks by container.playback.currentQueue.collectAsStateWithLifecycle()
   val currentQueueIndex by container.playback.currentQueueIndex.collectAsStateWithLifecycle()
   val bookmarks by container.playback.bookmarks.collectAsStateWithLifecycle()
-  val torrents by container.engine.torrents.collectAsStateWithLifecycle()
+  val torrents by container.library.collectAsStateWithLifecycle()
   val readAlongState by container.playback.readAlong.state.collectAsStateWithLifecycle()
   var showSpeedDialog by remember { mutableStateOf(false) }
   var showChaptersSheet by remember { mutableStateOf(false) }

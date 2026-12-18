@@ -129,7 +129,7 @@ fun LibraryScreen(
   onOpenHistory: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
-  val torrents by container.engine.torrents.collectAsStateWithLifecycle()
+  val torrents by container.library.collectAsStateWithLifecycle()
   val playbackState by container.playback.state.collectAsStateWithLifecycle()
   val themeAppearance by container.playback.readAlong.readerPreferences.themeAppearance.collectAsStateWithLifecycle()
   val activeTheme = themeAppearance.resolvePreset(isSystemInDarkTheme())
@@ -624,7 +624,7 @@ fun LibraryScreen(
             val candidate = deleteCandidate ?: return@TextButton
             deleteCandidate = null
             scope.launch {
-              container.engine.removeTorrent(candidate.infoHash, deleteDiskFiles)
+              container.removeBook(candidate.infoHash, deleteDiskFiles)
               refreshHistory()
             }
           },
@@ -1258,7 +1258,11 @@ private fun TorrentCard(
 
       val status = buildString {
         append(torrent.state)
-        append(" · ${formatBytes(torrent.doneBytes)} / ${formatBytes(torrent.totalBytes)}")
+        if (!torrent.isDirectHttp || torrent.totalBytes > 0L) {
+          append(" · ${formatBytes(torrent.doneBytes)} / ${formatBytes(torrent.totalBytes)}")
+        } else if (torrent.doneBytes > 0L) {
+          append(" · ${formatBytes(torrent.doneBytes)} offline")
+        }
         if (torrent.peers > 0) append(" · ${torrent.peers} peers")
         if (torrent.downloadRate > 0) append(" · ↓ ${formatRate(torrent.downloadRate)}")
       }

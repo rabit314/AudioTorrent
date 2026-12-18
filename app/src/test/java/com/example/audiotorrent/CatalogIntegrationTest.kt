@@ -31,8 +31,11 @@ class CatalogIntegrationTest {
   @Test fun librivoxPublishesWithoutWaitingForBayAndSurvivesItsFailure() = runTest {
     val gate = CompletableDeferred<Unit>()
     val search = AudioCatalogSearch(this) { source, _, _ ->
-      if (source == AudioBookSource.AUDIOBOOKBAY) { gate.await(); throw IOException("offline") }
-      AudioCatalogPage(listOf(audio(source)), false)
+      when (source) {
+        AudioBookSource.AUDIOBOOKBAY -> { gate.await(); throw IOException("offline") }
+        AudioBookSource.LIBRIVOX -> AudioCatalogPage(listOf(audio(source)), false)
+        AudioBookSource.HDAUDIOBOOKS -> AudioCatalogPage(emptyList(), false)
+      }
     }
     search.search("Public Book"); runCurrent()
     assertEquals(AudioBookSource.LIBRIVOX, search.state.value.books.single().source)
@@ -45,8 +48,10 @@ class CatalogIntegrationTest {
     val calls = mutableListOf<Pair<AudioBookSource, Int>>()
     val search = AudioCatalogSearch(this) { source, _, page ->
       calls += source to page
-      if (source == AudioBookSource.AUDIOBOOKBAY) AudioCatalogPage(emptyList(), false)
-      else AudioCatalogPage(listOf(audio(source, page.toString())), page == 1)
+      when (source) {
+        AudioBookSource.LIBRIVOX -> AudioCatalogPage(listOf(audio(source, page.toString())), page == 1)
+        else -> AudioCatalogPage(emptyList(), false)
+      }
     }
     search.search("Public Book"); runCurrent(); search.more(); runCurrent()
     assertEquals(2, search.state.value.books.size)
@@ -73,7 +78,7 @@ class CatalogIntegrationTest {
     }
     search.search("book"); runCurrent(); search.retry(AudioBookSource.LIBRIVOX); runCurrent()
     assertEquals(2, calls)
-    assertEquals(2, search.state.value.books.size)
+    assertEquals(AudioBookSource.entries.size, search.state.value.books.size)
     assertTrue(search.state.value.errors.isEmpty())
   }
   @Test fun providerIdsDoNotCollapseDifferentRecordingsOrSources() {

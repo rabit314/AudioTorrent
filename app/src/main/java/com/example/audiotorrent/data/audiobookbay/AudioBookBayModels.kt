@@ -2,7 +2,18 @@ package com.example.audiotorrent.data.audiobookbay
 
 import com.example.audiotorrent.data.CatalogBook
 
-enum class AudioBookSource(val label: String) { AUDIOBOOKBAY("AudiobookBay"), LIBRIVOX("LibriVox") }
+enum class AudioBookSource(val label: String) {
+  AUDIOBOOKBAY("AudiobookBay"),
+  LIBRIVOX("LibriVox"),
+  HDAUDIOBOOKS("HDAudiobooks"),
+}
+
+data class DirectAudioTrack(
+  val index: Int,
+  val title: String,
+  val url: String,
+  val sizeBytes: Long = 0L,
+)
 
 data class AudioBookItem(
   val title: String,
@@ -28,4 +39,5 @@ data class AudioBookDetail(
   val source: AudioBookSource = AudioBookSource.AUDIOBOOKBAY,
   val torrentUrl: String? = null,
   val catalogBook: CatalogBook? = null,
+  val directTracks: List<DirectAudioTrack> = emptyList(),
 )

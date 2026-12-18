@@ -158,6 +158,7 @@ class TorrentEngine(
   private suspend fun restoreSavedTorrents() {
     val saved = database.getAllTorrents()
     for (st in saved) {
+      if (st.infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) continue
       st.coverUrl?.let { coverCache[st.infoHash] = it }
       try {
         if (st.torrentBytes != null) {

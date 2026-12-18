@@ -3,52 +3,119 @@ package com.example.audiotorrent
 import android.app.Application
 import android.content.Context
 import com.example.audiotorrent.data.TorrentDatabase
+import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.audiobookbay.AudioBookBayClient
+import com.example.audiotorrent.data.audiobookbay.AudioBookDetail
+import com.example.audiotorrent.data.audiobookbay.AudioBookSource
+import com.example.audiotorrent.data.catalog.AudioCatalogSearch
+import com.example.audiotorrent.data.catalog.AudiobookCatalog
+import com.example.audiotorrent.data.catalog.HdAudiobooksClient
+import com.example.audiotorrent.data.catalog.LibriVoxClient
+import com.example.audiotorrent.direct.DirectAudioEngine
 import com.example.audiotorrent.playback.PlaybackController
 import com.example.audiotorrent.playback.PreparedPlayback
+import com.example.audiotorrent.playback.QueueTrack
 import com.example.audiotorrent.stream.StreamServer
 import com.example.audiotorrent.torrent.TorrentEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 
 class AppContainer(context: Context) {
+  private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
   val database = TorrentDatabase(context)
   val engine = TorrentEngine(context, database)
+  val directEngine = DirectAudioEngine(context, database)
   val streamServer = StreamServer(engine)
   val playback = PlaybackController(context, database)
   val audiobookbay = AudioBookBayClient()
-  val librivox = com.example.audiotorrent.data.catalog.LibriVoxClient()
-  val catalog = com.example.audiotorrent.data.catalog.AudiobookCatalog(audiobookbay, librivox)
-  val catalogSearch = com.example.audiotorrent.data.catalog.AudioCatalogSearch(loader = catalog::page)
+  val librivox = LibriVoxClient()
+  val hdaudiobooks = HdAudiobooksClient()
+  val catalog = AudiobookCatalog(audiobookbay, librivox, hdaudiobooks)
+  val catalogSearch = AudioCatalogSearch(loader = catalog::page)
 
-  suspend fun addAudiobook(detail: com.example.audiotorrent.data.audiobookbay.AudioBookDetail): Result<String> = try {
+  /** Unified library combining BitTorrent books and direct-HTTP streaming books. */
+  val library: StateFlow<List<TorrentUi>> = combine(engine.torrents, directEngine.books) { torrents, direct ->
+    (torrents + direct).sortedBy { it.name.lowercase() }
+  }.stateIn(appScope, SharingStarted.Eagerly, emptyList())
+
+  suspend fun addAudiobook(detail: AudioBookDetail): Result<String> = try {
     when (detail.source) {
-      com.example.audiotorrent.data.audiobookbay.AudioBookSource.AUDIOBOOKBAY -> engine.addMagnet(detail.magnetUri, detail.coverUrl, detail.title)
-      com.example.audiotorrent.data.audiobookbay.AudioBookSource.LIBRIVOX -> engine.addTorrentFile(librivox.torrent(detail), detail.title, detail.coverUrl, detail.catalogBook)
+      AudioBookSource.AUDIOBOOKBAY -> engine.addMagnet(detail.magnetUri, detail.coverUrl, detail.title)
+      AudioBookSource.LIBRIVOX -> engine.addTorrentFile(librivox.torrent(detail), detail.title, detail.coverUrl, detail.catalogBook)
+      AudioBookSource.HDAUDIOBOOKS -> directEngine.addBook(detail)
     }
-  } catch (error: kotlinx.coroutines.CancellationException) { throw error }
-    catch (error: Exception) { Result.failure(error) }
+  } catch (error: kotlinx.coroutines.CancellationException) {
+    throw error
+  } catch (error: Exception) {
+    Result.failure(error)
+  }
+
+  suspend fun removeBook(id: String, deleteFiles: Boolean) {
+    if (id.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+      directEngine.removeBook(id, deleteFiles)
+    } else {
+      engine.removeTorrent(id, deleteFiles)
+    }
+  }
+
+  fun setFileDownloadWanted(id: String, fileIndex: Int, wanted: Boolean) {
+    if (id.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+      directEngine.setFileDownloadWanted(id, fileIndex, wanted)
+    } else {
+      engine.setFileDownloadWanted(id, fileIndex, wanted)
+    }
+  }
+
+  fun setBookDownloadWanted(id: String, wanted: Boolean) {
+    if (id.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+      directEngine.setBookDownloadWanted(id, wanted)
+    } else {
+      engine.setTorrentDownloadWanted(id, wanted)
+    }
+  }
 
   /** Set when a torrent is added from an external intent; consumed by the library screen. */
   val pendingTorrent = MutableStateFlow<String?>(null)
 
   init {
-    playback.analysisDataSource = { track -> engine.analysisDataSource(track.infoHash, track.fileIndex) }
+    playback.analysisDataSource = { track ->
+      if (track.infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+        directEngine.analysisDataSource(track.infoHash, track.fileIndex)
+      } else {
+        engine.analysisDataSource(track.infoHash, track.fileIndex)
+      }
+    }
     streamServer.start()
     playback.trackPreparer = { infoHash, fileIndex ->
-      val stream = engine.prepareStream(infoHash, fileIndex)
-      // The HTTP reader waits for verified ranges. Open Player/Text while audio buffers.
-      PreparedPlayback(streamServer.streamUrl(infoHash, fileIndex)) { engine.abandonPreparation(stream) }
+      if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+        directEngine.preparePlayback(infoHash, fileIndex)
+      } else {
+        val stream = engine.prepareStream(infoHash, fileIndex)
+        // The HTTP reader waits for verified ranges. Open Player/Text while audio buffers.
+        PreparedPlayback(streamServer.streamUrl(infoHash, fileIndex)) { engine.abandonPreparation(stream) }
+      }
     }
     playback.queueProvider = { infoHash ->
-      val torrent = engine.torrents.value.firstOrNull { it.infoHash == infoHash }
-      torrent?.audioFiles?.map {
+      val book = if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+        directEngine.find(infoHash)
+      } else {
+        engine.torrents.value.firstOrNull { it.infoHash == infoHash }
+      }
+      book?.audioFiles?.map {
         val titleText = it.chapterTitle ?: if (it.directory.isNotBlank()) "${it.directory} - ${it.name}" else it.name
-        com.example.audiotorrent.playback.QueueTrack(
-          infoHash = torrent.infoHash,
+        QueueTrack(
+          infoHash = book.infoHash,
           fileIndex = it.index,
           title = titleText,
-          subtitle = torrent.name,
-          coverUrl = torrent.coverUrl,
+          subtitle = book.name,
+          coverUrl = book.coverUrl,
         )
       } ?: emptyList()
     }

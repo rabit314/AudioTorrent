@@ -68,8 +68,15 @@ data class TorrentUi(
   val isReady: Boolean
     get() = hasMetadata && audioFiles.isNotEmpty()
 
+  val isDirectHttp: Boolean
+    get() = infoHash.startsWith(DIRECT_HTTP_PREFIX)
+
   val isFullyDownloaded: Boolean
     get() = isReady && audioFiles.isNotEmpty() && audioFiles.all { it.isDownloaded }
+
+  companion object {
+    const val DIRECT_HTTP_PREFIX = "http:"
+  }
 }
 
 private val NATURAL_TOKEN_REGEX = Regex("(\\d+)|(\\D+)")

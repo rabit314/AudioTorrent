@@ -1,20 +1,24 @@
 package com.example.audiotorrent.ui.catalog
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -114,11 +118,23 @@ fun AudiobookSearchScreen(container: AppContainer, onBack: () -> Unit, onOpenTor
             modifier = Modifier.fillMaxWidth().testTag("audiobook-result"),
           ) {
             Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-              AsyncImage(book.coverUrl, "Cover of ${book.title}", Modifier.size(64.dp, 88.dp), contentScale = ContentScale.Fit)
+              if (!book.coverUrl.isNullOrBlank()) {
+                AsyncImage(book.coverUrl, "Cover of ${book.title}", Modifier.size(64.dp, 88.dp).clip(RoundedCornerShape(6.dp)), contentScale = ContentScale.Crop)
+              } else {
+                Box(
+                  Modifier
+                    .size(64.dp, 88.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+              }
               Column(Modifier.weight(1f)) {
                 Text(book.title, style = MaterialTheme.typography.titleMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 if (book.author.isNotBlank()) Text(book.author, style = MaterialTheme.typography.bodyMedium)
-                Text(listOf(book.source.label, book.language).filter(String::isNotBlank).joinToString(" · "), style = MaterialTheme.typography.labelMedium)
+                Text(listOf(book.source.label, book.language, book.format.takeIf { book.source == AudioBookSource.HDAUDIOBOOKS }.orEmpty()).filter(String::isNotBlank).joinToString(" · "), style = MaterialTheme.typography.labelMedium)
               }
             }
           }
@@ -143,6 +159,31 @@ fun AudiobookSearchScreen(container: AppContainer, onBack: () -> Unit, onOpenTor
         val loaded = detail
         if (loaded == null && detailError == null) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (loaded != null) {
+          val detailCover = loaded.coverUrl ?: item.coverUrl
+          if (!detailCover.isNullOrBlank() || loaded.directTracks.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+              if (!detailCover.isNullOrBlank()) {
+                AsyncImage(
+                  model = detailCover,
+                  contentDescription = "Cover of ${loaded.title}",
+                  modifier = Modifier.size(64.dp, 92.dp).clip(RoundedCornerShape(6.dp)),
+                  contentScale = ContentScale.Crop,
+                )
+              }
+              Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (item.author.isNotBlank()) {
+                  Text(item.author, style = MaterialTheme.typography.bodyMedium)
+                }
+                if (loaded.directTracks.isNotEmpty()) {
+                  Text(
+                    "${loaded.directTracks.size} chapter${if (loaded.directTracks.size == 1) "" else "s"} · Direct HTTP stream",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                  )
+                }
+              }
+            }
+          }
           Text(loaded.description.take(700), maxLines = 10, overflow = TextOverflow.Ellipsis)
           Button(onClick = {
             adding = true; detailError = null

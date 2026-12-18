@@ -85,6 +85,16 @@ data class WishlistBook(
   val addedAt: Long = System.currentTimeMillis(),
 )
 
+data class SavedDirectTrack(
+  val bookId: String,
+  val trackIndex: Int,
+  val title: String,
+  val url: String,
+  val sizeBytes: Long,
+  val downloadedBytes: Long,
+  val wanted: Boolean,
+)
+
 class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
   SQLiteOpenHelper(context.applicationContext, databaseName, null, DATABASE_VERSION) {
 
@@ -225,6 +235,20 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
     db.execSQL("CREATE INDEX IF NOT EXISTS idx_history_hash_file ON playback_history(info_hash, file_index)")
     db.execSQL("CREATE INDEX IF NOT EXISTS idx_recent_searches_time ON recent_searches(searched_at DESC)")
     db.execSQL("CREATE INDEX IF NOT EXISTS idx_bookmarks_hash ON bookmarks(info_hash, file_index)")
+    db.execSQL(
+      """
+      CREATE TABLE IF NOT EXISTS direct_audio_tracks (
+        book_id TEXT NOT NULL,
+        track_index INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        audio_url TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+        wanted INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (book_id, track_index)
+      )
+      """.trimIndent()
+    )
     ReadAlongStore.createSchema(db)
   }
 
@@ -351,6 +375,24 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
       }
     }
     if (oldVersion < 8) ReadAlongStore.migrateLegacy(db)
+    if (oldVersion < 9) {
+      runCatching {
+        db.execSQL(
+          """
+          CREATE TABLE IF NOT EXISTS direct_audio_tracks (
+            book_id TEXT NOT NULL,
+            track_index INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            audio_url TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+            wanted INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (book_id, track_index)
+          )
+          """.trimIndent()
+        )
+      }
+    }
   }
 
   fun saveTorrent(torrent: SavedTorrent) {
@@ -400,6 +442,7 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
       db.delete("wishlist_books", "info_hash = ?", arrayOf(infoHash))
       db.delete("companion_books", "info_hash = ?", arrayOf(infoHash))
       db.delete("companion_chapters", "info_hash = ?", arrayOf(infoHash))
+      db.delete("direct_audio_tracks", "book_id = ?", arrayOf(infoHash))
       ReadAlongStore.deleteTorrent(db, infoHash)
       db.setTransactionSuccessful()
     } catch (t: Throwable) {
@@ -938,9 +981,115 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
     }
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Direct HTTP Audio Tracks
+  // ---------------------------------------------------------------------------------------------
+
+  fun saveDirectTracks(bookId: String, tracks: List<SavedDirectTrack>) {
+    val db = writableDatabase
+    db.beginTransaction()
+    try {
+      db.delete("direct_audio_tracks", "book_id = ?", arrayOf(bookId))
+      for (track in tracks) {
+        val cv = ContentValues().apply {
+          put("book_id", bookId)
+          put("track_index", track.trackIndex)
+          put("title", track.title)
+          put("audio_url", track.url)
+          put("size_bytes", track.sizeBytes)
+          put("downloaded_bytes", track.downloadedBytes)
+          put("wanted", if (track.wanted) 1 else 0)
+        }
+        db.insertWithOnConflict("direct_audio_tracks", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+      }
+      db.setTransactionSuccessful()
+    } catch (t: Throwable) {
+      Log.e(TAG, "Error saving direct tracks for $bookId", t)
+    } finally {
+      db.endTransaction()
+    }
+  }
+
+  fun getDirectTracks(bookId: String): List<SavedDirectTrack> {
+    val list = ArrayList<SavedDirectTrack>()
+    try {
+      readableDatabase.query(
+        "direct_audio_tracks",
+        arrayOf("book_id", "track_index", "title", "audio_url", "size_bytes", "downloaded_bytes", "wanted"),
+        "book_id = ?",
+        arrayOf(bookId),
+        null,
+        null,
+        "track_index ASC",
+      ).use { cursor ->
+        while (cursor.moveToNext()) {
+          list.add(
+            SavedDirectTrack(
+              bookId = cursor.getString(0),
+              trackIndex = cursor.getInt(1),
+              title = cursor.getString(2),
+              url = cursor.getString(3),
+              sizeBytes = cursor.getLong(4),
+              downloadedBytes = cursor.getLong(5),
+              wanted = cursor.getInt(6) != 0,
+            )
+          )
+        }
+      }
+    } catch (t: Throwable) {
+      Log.e(TAG, "Error reading direct tracks for $bookId", t)
+    }
+    return list
+  }
+
+  fun updateDirectTrackSize(bookId: String, trackIndex: Int, sizeBytes: Long) {
+    try {
+      val cv = ContentValues().apply { put("size_bytes", sizeBytes) }
+      writableDatabase.update(
+        "direct_audio_tracks",
+        cv,
+        "book_id = ? AND track_index = ?",
+        arrayOf(bookId, trackIndex.toString()),
+      )
+    } catch (t: Throwable) {
+      Log.e(TAG, "Error updating direct track size for $bookId/$trackIndex", t)
+    }
+  }
+
+  fun updateDirectTrackProgress(bookId: String, trackIndex: Int, sizeBytes: Long, downloadedBytes: Long) {
+    try {
+      val cv = ContentValues().apply {
+        if (sizeBytes > 0L) put("size_bytes", sizeBytes)
+        put("downloaded_bytes", downloadedBytes)
+      }
+      writableDatabase.update(
+        "direct_audio_tracks",
+        cv,
+        "book_id = ? AND track_index = ?",
+        arrayOf(bookId, trackIndex.toString()),
+      )
+    } catch (t: Throwable) {
+      Log.e(TAG, "Error updating direct track progress for $bookId/$trackIndex", t)
+    }
+  }
+
+  fun saveDirectTrackWanted(bookId: String, trackIndex: Int, wanted: Boolean) {
+    try {
+      val cv = ContentValues().apply { put("wanted", if (wanted) 1 else 0) }
+      writableDatabase.update(
+        "direct_audio_tracks",
+        cv,
+        "book_id = ? AND track_index = ?",
+        arrayOf(bookId, trackIndex.toString()),
+      )
+    } catch (t: Throwable) {
+      Log.e(TAG, "Error updating direct track wanted for $bookId/$trackIndex", t)
+    }
+  }
+
   companion object {
     private const val TAG = "AudioTorrentDB"
     private const val DATABASE_NAME = "audiotorrent.db"
-    private const val DATABASE_VERSION = 8
+    private const val DATABASE_VERSION = 9
   }
 }

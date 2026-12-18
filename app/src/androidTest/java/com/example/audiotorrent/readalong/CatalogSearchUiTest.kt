@@ -19,9 +19,12 @@ class CatalogSearchUiTest {
   @Test fun librivoxOnlyResultRemainsVisibleWhenBayFailsAndSourceFiltersWork() {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val search = AudioCatalogSearch(scope) { source, query, _ ->
-      if (source == AudioBookSource.AUDIOBOOKBAY) throw IOException("offline fixture")
-      AudioCatalogPage(listOf(AudioBookItem(if (query.isBlank()) "Public LibriVox-only book" else "Found: $query", "Test Author", "https://librivox.org/fixture",
-        source = source, providerId = "fixture")), false)
+      when (source) {
+        AudioBookSource.AUDIOBOOKBAY -> throw IOException("offline fixture")
+        AudioBookSource.HDAUDIOBOOKS -> AudioCatalogPage(emptyList(), false)
+        AudioBookSource.LIBRIVOX -> AudioCatalogPage(listOf(AudioBookItem(if (query.isBlank()) "Public LibriVox-only book" else "Found: $query", "Test Author", "https://librivox.org/fixture",
+          source = source, providerId = "fixture")), false)
+      }
     }
     try {
       compose.setContent { MaterialTheme {

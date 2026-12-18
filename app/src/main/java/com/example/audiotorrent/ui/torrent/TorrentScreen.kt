@@ -43,6 +43,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,9 +76,17 @@ fun TorrentScreen(
   onPlay: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val torrents by container.engine.torrents.collectAsStateWithLifecycle()
+  val torrents by container.library.collectAsStateWithLifecycle()
   val torrent = torrents.firstOrNull { it.infoHash == infoHash }
   val scope = rememberCoroutineScope()
+
+  LaunchedEffect(infoHash) {
+    if (infoHash.startsWith(com.example.audiotorrent.data.TorrentUi.DIRECT_HTTP_PREFIX)) {
+      kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        container.directEngine.refresh()
+      }
+    }
+  }
 
   var preparing by remember { mutableStateOf<Int?>(null) }
   var showDeleteDialog by remember { mutableStateOf(false) }
@@ -150,7 +159,11 @@ fun TorrentScreen(
         Spacer(Modifier.height(10.dp))
         val status = buildString {
           append(torrent.state)
-          append(" · ${formatBytes(torrent.doneBytes)} / ${formatBytes(torrent.totalBytes)}")
+          if (!torrent.isDirectHttp || torrent.totalBytes > 0L) {
+            append(" · ${formatBytes(torrent.doneBytes)} / ${formatBytes(torrent.totalBytes)}")
+          } else if (torrent.doneBytes > 0L) {
+            append(" · ${formatBytes(torrent.doneBytes)} offline")
+          }
           if (torrent.peers > 0) append(" · ${torrent.peers} peers")
           if (torrent.seeds > 0) append(" · ${torrent.seeds} seeds")
           if (torrent.downloadRate > 0) append(" · ↓ ${formatRate(torrent.downloadRate)}")
@@ -232,7 +245,7 @@ fun TorrentScreen(
             }
             OutlinedButton(
               onClick = {
-                container.engine.setTorrentDownloadWanted(infoHash, !allWanted)
+                container.setBookDownloadWanted(infoHash, !allWanted)
               },
             ) {
               Text(if (allWanted) "Stop downloading all" else "Download all for offline")
@@ -284,9 +297,10 @@ fun TorrentScreen(
         items(sortedFiles, key = { it.index }) { file ->
           FileRow(
             file = file,
+            isDirectHttp = torrent.isDirectHttp,
             preparing = preparing == file.index,
             onToggleDownload = { wanted ->
-              container.engine.setFileDownloadWanted(infoHash, file.index, wanted)
+              container.setFileDownloadWanted(infoHash, file.index, wanted)
             },
             onPlay = {
               scope.launch {
@@ -320,7 +334,7 @@ fun TorrentScreen(
   if (showDeleteDialog && torrent != null) {
     AlertDialog(
       onDismissRequest = { showDeleteDialog = false },
-      title = { Text("Delete torrent") },
+      title = { Text(if (torrent.isDirectHttp) "Remove audiobook" else "Delete torrent") },
       text = {
         Column {
           Text("Remove \"${torrent.name}\" from your library?")
@@ -341,12 +355,12 @@ fun TorrentScreen(
             val delFiles = deleteDiskFiles
             showDeleteDialog = false
             scope.launch {
-              container.engine.removeTorrent(infoHash, delFiles)
+              container.removeBook(infoHash, delFiles)
               onBack()
             }
           }
         ) {
-          Text("Delete", color = MaterialTheme.colorScheme.error)
+          Text(if (torrent.isDirectHttp) "Remove" else "Delete", color = MaterialTheme.colorScheme.error)
         }
       },
       dismissButton = {
@@ -368,6 +382,7 @@ fun TorrentScreen(
 @Composable
 private fun FileRow(
   file: AudioFile,
+  isDirectHttp: Boolean = false,
   preparing: Boolean,
   onToggleDownload: (Boolean) -> Unit,
   onPlay: () -> Unit,
@@ -406,9 +421,17 @@ private fun FileRow(
         )
         Spacer(Modifier.height(4.dp))
         val statusText = buildString {
-          append("#${file.index + 1} · ")
-          append(formatBytes(file.size))
-          append(" · ${(file.progress * 100).toInt()}%")
+          append("#${file.index + 1}")
+          if (file.size > 0L) {
+            append(" · ${formatBytes(file.size)}")
+            if (!isDirectHttp || file.downloadedBytes > 0L) {
+              append(" · ${(file.progress * 100).toInt()}%")
+            }
+          } else if (isDirectHttp) {
+            append(" · Direct stream")
+          } else {
+            append(" · ${formatBytes(file.size)} · ${(file.progress * 100).toInt()}%")
+          }
           if (file.isDownloaded) {
             append(" · Downloaded")
           } else if (file.isWanted) {

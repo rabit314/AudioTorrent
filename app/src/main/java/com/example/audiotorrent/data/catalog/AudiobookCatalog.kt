@@ -5,8 +5,12 @@ import kotlinx.coroutines.*
 
 data class AudioCatalogPage(val books: List<AudioBookItem>, val hasMore: Boolean)
 
-/** Sources are independent: an empty or failed ABB response never gates LibriVox. */
-class AudiobookCatalog(private val bay: AudioBookBayClient, private val librivox: LibriVoxClient) {
+/** Sources are independent: an empty or failed source response never gates others. */
+class AudiobookCatalog(
+  private val bay: AudioBookBayClient,
+  private val librivox: LibriVoxClient,
+  private val hdaudiobooks: HdAudiobooksClient = HdAudiobooksClient(),
+) {
   suspend fun page(source: AudioBookSource, query: String, page: Int): AudioCatalogPage {
     return when (source) {
       AudioBookSource.AUDIOBOOKBAY -> {
@@ -14,14 +18,16 @@ class AudiobookCatalog(private val bay: AudioBookBayClient, private val librivox
         AudioCatalogPage(books, books.isNotEmpty())
       }
       AudioBookSource.LIBRIVOX -> librivox.page(query, page)
+      AudioBookSource.HDAUDIOBOOKS -> hdaudiobooks.page(query, page)
     }
   }
   suspend fun detail(item: AudioBookItem): AudioBookDetail = when (item.source) {
     AudioBookSource.AUDIOBOOKBAY -> {
-      bay.login() // Preserve the old screen's access step without delaying the independent public catalog.
+      bay.login() // Preserve the old screen's access step without delaying independent catalogs.
       bay.getDetailAndMagnet(item).getOrThrow()
     }
     AudioBookSource.LIBRIVOX -> librivox.detail(item)
+    AudioBookSource.HDAUDIOBOOKS -> hdaudiobooks.detail(item)
   }
   companion object {
     fun rank(books: List<AudioBookItem>, query: String): List<AudioBookItem> {
@@ -31,7 +37,13 @@ class AudiobookCatalog(private val bay: AudioBookBayClient, private val librivox
         val author = book.author.lowercase().split(Regex("\\W+")).filter(String::isNotBlank).toSet()
         words.intersect(title).size * 10 + words.intersect(author).size * 5 +
           (if (title == words && words.isNotEmpty()) 100 else 0) + (if (author == words && words.isNotEmpty()) 150 else 0)
-      }.thenBy { if (it.source == AudioBookSource.LIBRIVOX) 0 else 1 })
+      }.thenBy {
+        when (it.source) {
+          AudioBookSource.LIBRIVOX -> 0
+          AudioBookSource.HDAUDIOBOOKS -> 1
+          AudioBookSource.AUDIOBOOKBAY -> 2
+        }
+      })
     }
   }
 }

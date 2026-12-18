@@ -12,6 +12,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -80,10 +81,17 @@ class PlaybackController(
     ExoPlayer.Builder(context.applicationContext)
       .setMediaSourceFactory(
         DefaultMediaSourceFactory(
-          DefaultHttpDataSource.Factory()
-            .setConnectTimeoutMs(30_000)
-            .setReadTimeoutMs(120_000)
-            .setUserAgent("AudioTorrent/0.3.0")
+          DefaultDataSource.Factory(
+            context.applicationContext,
+            DefaultHttpDataSource.Factory()
+              .setConnectTimeoutMs(30_000)
+              .setReadTimeoutMs(120_000)
+              .setAllowCrossProtocolRedirects(true)
+              .setUserAgent(com.example.audiotorrent.data.catalog.HdAudiobooksClient.USER_AGENT)
+              .setDefaultRequestProperties(
+                mapOf("Referer" to "${com.example.audiotorrent.data.catalog.HdAudiobooksClient.BASE_URL}/")
+              ),
+          )
         )
       )
       .setSeekBackIncrementMs(15_000)
