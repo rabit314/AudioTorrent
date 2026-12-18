@@ -21,11 +21,14 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.audiotorrent.data.lyrics.CatalogDownloadBridge
 import com.example.audiotorrent.data.lyrics.CatalogHttpHelpers
 import com.example.audiotorrent.data.lyrics.LibGenClient
+import com.example.audiotorrent.data.lyrics.WeLibClient
+import com.example.audiotorrent.data.lyrics.ZLibraryClient
 import kotlinx.coroutines.delay
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
 /**
- * Visible user-interactive in-app browser for solving CAPTCHAs or browser challenges on LibGen.
+ * Visible user-interactive in-app browser for solving CAPTCHAs, browser checks,
+ * or site logins across LibGen, WeLib, and Z-Library.
  * Has no JS bridge and never handles or stores site account credentials.
  */
 @SuppressLint("SetJavaScriptEnabled")
@@ -61,14 +64,31 @@ fun SiteAccessDialog(
     if (completed) return
     val currentUrl = view.url ?: return
     val currentHost = runCatching { currentUrl.toHttpUrl().host }.getOrDefault("")
+    val isWeLib = WeLibClient.isAllowedHost(currentHost)
+    val isZLib = ZLibraryClient.isAllowedHost(currentHost)
     val isLibGen = LibGenClient.isAllowedHost(currentHost)
 
     val js = """
       JSON.stringify([
         document.title || '',
         Boolean(document.querySelector('input[type=password]')),
-        Boolean(document.querySelector('#tablelibgen a[href*="ads.php"], a[href*="get.php"]')),
-        Boolean(/no (books|matches|results)|nothing found/i.test((document.body && document.body.innerText) || ''))
+        Boolean(document.querySelector('z-bookcard, .resItemBox, .bookRow, a[href*="/dl/"], a[href*="/download/"], #tablelibgen a[href*="ads.php"], a[href*="get.php"], #aarecord-list .book-card a[href*="/md5/"], .book-list .book-card a[href*="/md5/"]')),
+        Boolean(/no (books|matches|results)|nothing found/i.test((document.body && document.body.innerText) || '')),
+        Boolean(document.querySelector('#md5-panel-downloads, a[href*="/slow_download/"], a[href*="/fast_download/"]')),
+        (function() {
+          var docs = [document];
+          var bf = document.querySelector('iframe#bookIframe');
+          try { if (bf && bf.contentDocument) docs.push(bf.contentDocument); } catch (e) {}
+          for (var i = 0; i < docs.length; i++) {
+            var d = docs[i];
+            var f = d.querySelector('iframe#foliate-iframe');
+            if (f && f.src) return f.src;
+            var a = d.querySelector('a[href*="/fast_view"]');
+            if (a && a.href) return a.href;
+          }
+          if (bf && bf.src && bf.src.indexOf('url=') !== -1) return bf.src;
+          return '';
+        })()
       ])
     """.trimIndent()
 
@@ -76,20 +96,38 @@ fun SiteAccessDialog(
       if (completed) return@evaluateJavascript
       val probe = runCatching {
         val unquoted = org.json.JSONArray("[$raw]")
-        if (unquoted.isNull(0)) return@runCatching SiteProbe("", false, false, false)
+        if (unquoted.isNull(0)) return@runCatching SiteProbe("", false, false, false, false, "")
         val arr = org.json.JSONArray(unquoted.getString(0))
         SiteProbe(
           title = arr.optString(0, ""),
           hasPassword = arr.optBoolean(1, false),
           hasContent = arr.optBoolean(2, false),
           hasNoResults = arr.optBoolean(3, false),
+          isDetailDownloadPage = arr.optBoolean(4, false),
+          viewerSrc = arr.optString(5, ""),
         )
-      }.getOrDefault(SiteProbe("", false, false, false))
+      }.getOrDefault(SiteProbe("", false, false, false, false, ""))
 
       val inChallenge = CatalogHttpHelpers.isChallengeTitle(probe.title)
       loading = inChallenge
       canGoBack = view.canGoBack()
       if (inChallenge || probe.hasPassword) return@evaluateJavascript
+
+      // When tapping "Read" on WeLib, intercept the Foliate/fast_view CDN book URL directly into AudioTorrent.
+      if (isWeLib && probe.viewerSrc.isNotBlank()) {
+        val previewBookUrl = WeLibClient.extractFileUrlFromViewerSrc(probe.viewerSrc)
+        if (previewBookUrl != null) {
+          CookieManager.getInstance().flush()
+          completed = true
+          val encoded = CatalogDownloadBridge.encode(
+            downloadUrl = previewBookUrl,
+            referer = currentUrl,
+            userAgent = CatalogHttpHelpers.DEFAULT_USER_AGENT,
+          )
+          ready(encoded, currentUrl)
+          return@evaluateJavascript
+        }
+      }
 
       val parsedCurrent = runCatching { currentUrl.toHttpUrl() }.getOrNull()
       val parsedTarget = runCatching { url.toHttpUrl() }.getOrNull()
@@ -111,11 +149,17 @@ fun SiteAccessDialog(
         return@evaluateJavascript
       }
 
-      val isSearchUrl = currentUrl.contains("index.php") || currentUrl.contains("/search")
-      val searchResultsReady = if (isLibGen) {
-        probe.hasContent || (isSearchUrl && probe.hasNoResults)
-      } else {
-        probe.hasContent
+      // On WeLib detail/slow_download pages, stay interactive so the user can tap Read or Slow download.
+      if (isWeLib && (probe.isDetailDownloadPage || currentUrl.contains("/md5/") || currentUrl.contains("_download/"))) {
+        return@evaluateJavascript
+      }
+
+      val isSearchUrl = currentUrl.contains("/s/") || currentUrl.contains("/search") || currentUrl.contains("index.php")
+      val searchResultsReady = when {
+        isWeLib -> isSearchUrl && (probe.hasContent || probe.hasNoResults)
+        isZLib -> probe.hasContent || (isSearchUrl && probe.hasNoResults)
+        isLibGen -> probe.hasContent || (isSearchUrl && probe.hasNoResults)
+        else -> probe.hasContent || (probe.hasNoResults && currentUrl.contains("/s/"))
       }
       if (searchResultsReady) {
         finish(view)
@@ -240,4 +284,6 @@ private data class SiteProbe(
   val hasPassword: Boolean,
   val hasContent: Boolean,
   val hasNoResults: Boolean,
+  val isDetailDownloadPage: Boolean = false,
+  val viewerSrc: String = "",
 )

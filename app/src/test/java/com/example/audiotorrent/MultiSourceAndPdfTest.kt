@@ -227,4 +227,153 @@ class MultiSourceAndPdfTest {
     assertNull(auto.accessUrl)
     assertTrue(auto.complete)
   }
+
+  @Test fun welibParsesCardsPreviewUrlsDownloadLinksAndCaptchaDetection() {
+    val html = """
+      <div id="aarecord-list">
+        <div class="book-card">
+          <div class="book-cover">
+            <img data-src="/covers/dune.jpg" data-title="Dune" data-author="Frank Herbert">
+          </div>
+          <a href="/md5/3ae38c27d442b465abab58796dc4f4fb"><h3>Dune</h3></a>
+          <a href="/search?q=Frank+Herbert">Frank Herbert</a>
+          <div class="mb-1">
+            <span>English</span>
+            <span>1965</span>
+            <span class="uppercase">PDF · EPUB</span>
+            <span>2.4 MB</span>
+          </div>
+          <span>ISBN 9780441013593</span>
+        </div>
+        <div class="book-card">
+          <a href="/md5/e9bfb5559cb2390d797f1cdde9db26cf"><h3>Dune Comic</h3></a>
+          <div class="mb-1"><span class="uppercase">CBR</span><span>10 MB</span></div>
+        </div>
+        <div class="book-card">
+          <a href="/md5/745363af2d7c7c226cdb266b05b0c1fb"><h3>Huge Scan</h3></a>
+          <div class="mb-1"><span class="uppercase">PDF</span><span>150 MB</span></div>
+        </div>
+      </div>
+    """.trimIndent()
+
+    val results = WeLibClient.parseResults(html, "https://welib.gl/search?q=dune")
+    assertEquals(1, results.size)
+    val book = results.single()
+    assertEquals(TextProvider.WELIB, book.provider)
+    assertEquals("Dune", book.title)
+    assertEquals("Frank Herbert", book.author)
+    assertEquals("English", book.language)
+    assertEquals("EPUB", book.format)
+    assertEquals("978-0-44101-359-3", book.isbn)
+    assertEquals("3ae38c27d442b465abab58796dc4f4fb", book.providerId)
+    assertEquals("https://welib.gl/md5/3ae38c27d442b465abab58796dc4f4fb", book.url)
+    assertEquals("https://welib.gl/covers/dune.jpg", book.coverUrl)
+
+    val detailHtml = """
+      <span class="preview" data-book-url="/fast_preview/3ae38c27d442b465abab58796dc4f4fb/0/0?viewer=1">Read</span>
+      <div id="md5-panel-downloads">
+        <a href="/slow_download/convert/3ae38c27d442b465abab58796dc4f4fb">Convert</a>
+        <a href="/slow_download/3ae38c27d442b465abab58796dc4f4fb/0/0">Slow download</a>
+      </div>
+    """.trimIndent()
+    assertEquals(
+      "https://welib.gl/fast_preview/3ae38c27d442b465abab58796dc4f4fb/0/0?viewer=1",
+      WeLibClient.extractFastPreviewUrl(detailHtml, "https://welib.gl/md5/3ae38c27d442b465abab58796dc4f4fb"),
+    )
+    assertEquals(
+      "https://welib.gl/slow_download/3ae38c27d442b465abab58796dc4f4fb/0/0",
+      WeLibClient.extractDownloadLink(detailHtml, "https://welib.gl/md5/3ae38c27d442b465abab58796dc4f4fb"),
+    )
+
+    val viewerHtml = """<iframe id="foliate-iframe" src="/fast_view?url=https%3A%2F%2Fcdn.example.com%2Fbooks%2Fdune.epub"></iframe>"""
+    assertEquals(
+      "https://cdn.example.com/books/dune.epub",
+      WeLibClient.extractPreviewFileUrl(viewerHtml, "https://welib.gl/fast_preview/3ae38c27d442b465abab58796dc4f4fb/0/0?viewer=1"),
+    )
+    assertNull(WeLibClient.extractFileUrlFromViewerSrc("https://welib.gl/fast_view?url=https%3A%2F%2Fcdn.example.com%2Fcovers%2Fdune.jpg"))
+    assertTrue(WeLibClient.needsAccess(200, "<html><title>Verify you are human by completing the action below. - WeLib</title></html>"))
+  }
+
+  @Test fun zlibraryParsesZLibGdCardsAndDetectsBrowserCheckAndLoginWall() {
+    val html = """
+      <div class="search-results">
+        <z-bookcard href="/book/12345/abc123/dune.html" title="Dune" author="Frank Herbert" language="english" extension="epub" filesize="1.8 MB" isbn="9780441013593" download="/dl/12345/token">
+          <img data-src="https://s3proxy.cdn-zlib.sk/covers/dune.jpg">
+        </z-bookcard>
+        <z-bookcard deleted="1" href="/book/999/del.html" title="Deleted Book" extension="epub"></z-bookcard>
+        <z-bookcard href="/book/222/mobi.html" title="Unsupported Mobi" extension="mobi"></z-bookcard>
+        <div class="resItemBox" hidden>
+          <a href="/book/333/hidden.html">Hidden Book</a>
+        </div>
+      </div>
+    """.trimIndent()
+
+    val results = ZLibraryClient.parseResults(html, "https://z-lib.gd/s/dune")
+    assertEquals(1, results.size)
+    val book = results.single()
+    assertEquals(TextProvider.ZLIBRARY, book.provider)
+    assertEquals("Dune", book.title)
+    assertEquals("Frank Herbert", book.author)
+    assertEquals("english", book.language)
+    assertEquals("EPUB", book.format)
+    assertEquals("978-0-44101-359-3", book.isbn)
+    assertEquals("https://z-lib.gd/book/12345/abc123/dune.html", book.url)
+    assertEquals("https://z-lib.gd/dl/12345/token", book.downloadUrl)
+    assertEquals("https://s3proxy.cdn-zlib.sk/covers/dune.jpg", book.coverUrl)
+
+    assertTrue(ZLibraryClient.needsAccess(503, "<html><title>Checking your browser ...</title></html>"))
+    assertTrue(ZLibraryClient.needsAccess(200, "<html><form action='/login'><input type='password'/></form></html>"))
+    assertFalse(ZLibraryClient.needsAccess(200, html))
+  }
+
+  @Test fun optionBAllSourcesMergesUnlockedWeLibAndZLibAndIgnoresGatedWhenResultsExist() {
+    val pg = object : BookCatalog {
+      override fun search(query: String): List<BookEdition> = emptyList()
+      override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
+    }
+    val libgenEd = BookEdition("Dune", "Frank Herbert", "English", "EPUB", null, "https://libgen.li/ads.php?md5=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", provider = TextProvider.LIBGEN, providerId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    val welibEd = BookEdition("Dune Messiah", "Frank Herbert", "English", "EPUB", null, "https://welib.gl/md5/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", provider = TextProvider.WELIB, providerId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    val zlibEd = BookEdition("Children of Dune", "Frank Herbert", "English", "PDF", null, "https://z-lib.gd/book/1/children.html", provider = TextProvider.ZLIBRARY)
+
+    val libgen = object : BookCatalog {
+      override fun search(query: String) = listOf(libgenEd)
+      override fun download(edition: BookEdition, renderedHtml: String?) = Triple("lg".toByteArray(), "lg.epub", "application/epub+zip")
+    }
+    val gatedWeLib = object : BookCatalog {
+      override fun search(query: String): List<BookEdition> = throw SiteAccessRequired("https://welib.gl/search?q=$query")
+      override fun download(edition: BookEdition, renderedHtml: String?) = Triple("wl".toByteArray(), "wl.epub", "application/epub+zip")
+    }
+    val unlockedZLib = object : BookCatalog {
+      override fun search(query: String) = listOf(zlibEd)
+      override fun download(edition: BookEdition, renderedHtml: String?) = Triple("zl".toByteArray(), "zl.pdf", "application/pdf")
+    }
+
+    // 1. ALL merges LibGen + unlocked Z-Library while quietly ignoring gated WeLib.
+    val mixed = GutenbergFirstCatalog(pg, libgen, welib = gatedWeLib, zlibrary = unlockedZLib)
+    val allOutcome = mixed.lookup(BookLookupRequest("Dune", "Dune", "Frank Herbert", provider = TextProvider.ALL))
+    assertEquals(setOf(TextProvider.LIBGEN, TextProvider.ZLIBRARY), allOutcome.editions.map { it.provider }.toSet())
+    assertNull(allOutcome.accessUrl)
+    assertTrue(allOutcome.complete)
+
+    // 2. Direct provider routing + download dispatch.
+    assertEquals(listOf(zlibEd), mixed.lookup(BookLookupRequest("Dune", provider = TextProvider.ZLIBRARY)).editions)
+    assertThrows(SiteAccessRequired::class.java) { mixed.lookup(BookLookupRequest("Dune", provider = TextProvider.WELIB)) }
+    assertEquals("wl", mixed.download(welibEd).first.toString(Charsets.UTF_8))
+    assertEquals("zl", mixed.download(zlibEd).first.toString(Charsets.UTF_8))
+
+    // 3. When Gutenberg + LibGen return empty and WeLib/Z-Library are gated, ALL surfaces site access.
+    val emptyLibgen = object : BookCatalog {
+      override fun search(query: String) = emptyList<BookEdition>()
+      override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
+    }
+    val gatedZLib = object : BookCatalog {
+      override fun search(query: String): List<BookEdition> = throw SiteAccessRequired("https://z-lib.gd/s/$query")
+      override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
+    }
+    val allGated = GutenbergFirstCatalog(pg, emptyLibgen, welib = gatedWeLib, zlibrary = gatedZLib)
+    val gatedOutcome = allGated.lookup(BookLookupRequest("Obscure Book", provider = TextProvider.ALL))
+    assertTrue(gatedOutcome.editions.isEmpty())
+    assertEquals("https://welib.gl/search?q=Obscure Book", gatedOutcome.accessUrl)
+    assertFalse(gatedOutcome.complete)
+  }
 }

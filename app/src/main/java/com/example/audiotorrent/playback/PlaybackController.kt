@@ -151,6 +151,8 @@ class PlaybackController(
     library = com.example.audiotorrent.data.lyrics.GutenbergFirstCatalog(
       gutenberg = com.example.audiotorrent.data.lyrics.GutenbergClient(),
       libgen = com.example.audiotorrent.data.lyrics.LibGenClient(),
+      welib = com.example.audiotorrent.data.lyrics.WeLibClient(),
+      zlibrary = com.example.audiotorrent.data.lyrics.ZLibraryClient(),
     ),
   )
 

@@ -6,6 +6,8 @@ enum class TextProvider(val label: String) {
   ALL("All Sources"),
   LIBGEN("LibGen"),
   GUTENBERG("Public Domain (Gutenberg)"),
+  WELIB("WeLib"),
+  ZLIBRARY("Z-Library"),
 }
 
 data class BookEdition(

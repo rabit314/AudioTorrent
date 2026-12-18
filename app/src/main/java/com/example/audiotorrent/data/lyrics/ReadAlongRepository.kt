@@ -444,7 +444,15 @@ class ReadAlongRepository(
         if (error is CancellationException) throw error
         if (lookupCurrent(search)) {
           val accessUrl = (error as? SiteAccessRequired)?.url
-          mutable.update { it.copy(searching = false, accessUrl = accessUrl, lookupMessage = error.message) }
+          val autoPrompt = accessUrl != null && search.provider in setOf(TextProvider.WELIB, TextProvider.ZLIBRARY)
+          mutable.update {
+            it.copy(
+              searching = false,
+              accessUrl = accessUrl,
+              interactiveAccessNonce = if (autoPrompt) it.interactiveAccessNonce + 1 else it.interactiveAccessNonce,
+              lookupMessage = error.message,
+            )
+          }
           if (error !is SiteAccessRequired) {
             offerRecovery(search.track, search.version, "Retry search") {
               searchBooks(search.query, force = true, title = search.title, author = search.author, provider = search.provider)
@@ -589,7 +597,16 @@ class ReadAlongRepository(
       } catch (error: Exception) {
         if (error is CancellationException) throw error
         if (current(track, version) && request == lookupSequence) {
-          mutable.update { it.copy(searching = false, accessUrl = (error as? SiteAccessRequired)?.url, lookupMessage = error.message) }
+          val accessUrl = (error as? SiteAccessRequired)?.url
+          val autoPrompt = accessUrl != null && edition.provider in setOf(TextProvider.WELIB, TextProvider.ZLIBRARY)
+          mutable.update {
+            it.copy(
+              searching = false,
+              accessUrl = accessUrl,
+              interactiveAccessNonce = if (autoPrompt) it.interactiveAccessNonce + 1 else it.interactiveAccessNonce,
+              lookupMessage = error.message,
+            )
+          }
           if (error !is SiteAccessRequired) {
             offerRecovery(track, version, "Retry ebook download") { downloadEdition(edition, selectedTracks, renderedHtml) }
           }
@@ -604,16 +621,29 @@ class ReadAlongRepository(
     if (download != null && current(download.track, download.version)) {
       val editionPage = CatalogDownloadBridge.isDownloadCapture(html) ||
         url.substringBefore('?').trimEnd('/') == download.edition.url.substringBefore('?').trimEnd('/') ||
-        html.contains("get.php", ignoreCase = true)
+        html.contains("get.php", ignoreCase = true) ||
+        html.contains("/slow_download/", ignoreCase = true) ||
+        html.contains("/fast_download/", ignoreCase = true) ||
+        html.contains("/fast_preview/", ignoreCase = true) ||
+        html.contains("/fast_view", ignoreCase = true) ||
+        html.contains("foliate-iframe", ignoreCase = true) ||
+        html.contains("/dl/", ignoreCase = true) ||
+        html.contains("/download/", ignoreCase = true) ||
+        html.contains("dlButton", ignoreCase = true)
       downloadEdition(download.edition, download.indices, html.takeIf { editionPage })
     } else {
       val search = lookup ?: return
       if (!lookupCurrent(search)) return
-      val hasCards = html.contains("tablelibgen", ignoreCase = true)
-      val isSearchPage = url.contains("index.php") || url.contains("/search")
+      val hasCards = html.contains("tablelibgen", ignoreCase = true) ||
+        html.contains("aarecord-list", ignoreCase = true) ||
+        html.contains("book-card", ignoreCase = true) ||
+        html.contains("z-bookcard", ignoreCase = true) ||
+        html.contains("resItemBox", ignoreCase = true) ||
+        html.contains("bookRow", ignoreCase = true)
+      val isSearchPage = url.contains("index.php") || url.contains("/search") || url.contains("/s/")
       if (isSearchPage || hasCards) {
         acceptRenderedSearch(html, url, expectedTrack)
-      } else if (needsBrowserChallenge(html)) {
+      } else if (needsBrowserChallenge(html, url, search.provider)) {
         mutable.update { it.copy(accessUrl = url, searching = false, lookupMessage = "Complete the browser verification or sign in to continue.") }
       } else {
         mutable.update { it.copy(accessUrl = null, searching = true) }
@@ -622,14 +652,34 @@ class ReadAlongRepository(
     }
   }
 
-  private fun needsBrowserChallenge(html: String): Boolean = CatalogHttpHelpers.isChallengeHtml(200, html)
+  private fun providerForUrl(url: String, fallback: TextProvider): TextProvider {
+    val host = runCatching { okhttp3.HttpUrl.Companion.run { url.toHttpUrl().host } }.getOrNull().orEmpty()
+    return when {
+      WeLibClient.isAllowedHost(host) -> TextProvider.WELIB
+      ZLibraryClient.isAllowedHost(host) -> TextProvider.ZLIBRARY
+      LibGenClient.isAllowedHost(host) -> TextProvider.LIBGEN
+      else -> fallback
+    }
+  }
+
+  private fun needsBrowserChallenge(html: String, url: String, provider: TextProvider): Boolean =
+    when (providerForUrl(url, provider)) {
+      TextProvider.WELIB -> WeLibClient.needsAccess(200, html)
+      TextProvider.ZLIBRARY -> ZLibraryClient.needsAccess(200, html)
+      else -> CatalogHttpHelpers.isChallengeHtml(200, html)
+    }
 
   fun acceptRenderedSearch(html: String, url: String, expectedTrack: ReadAlongTrack? = mutable.value.track) {
     if (expectedTrack != mutable.value.track) return
     val search = lookup ?: return
     if (!lookupCurrent(search)) return
-    val renderedResults = LibGenClient.parseResults(html, url)
-    if (renderedResults.isEmpty() && needsBrowserChallenge(html)) {
+    val resolvedProvider = providerForUrl(url, search.provider)
+    val renderedResults = when (resolvedProvider) {
+      TextProvider.WELIB -> WeLibClient.parseResults(html, url)
+      TextProvider.ZLIBRARY -> ZLibraryClient.parseResults(html, url)
+      else -> LibGenClient.parseResults(html, url)
+    }
+    if (renderedResults.isEmpty() && needsBrowserChallenge(html, url, resolvedProvider)) {
       mutable.update {
         it.copy(
           searching = false,
@@ -640,7 +690,7 @@ class ReadAlongRepository(
       return
     }
     val retained = if (search.provider == TextProvider.ALL) {
-      searchResults.filter { it.provider == TextProvider.GUTENBERG }
+      searchResults.filter { it.provider != resolvedProvider }
     } else emptyList()
     val parsed = retained + renderedResults
     if (shouldBroaden(search, parsed)) {

@@ -164,7 +164,7 @@ class ReadAlongCoreTest {
     assertEquals(listOf(2L), matcher.align(timedWords(text), hintSentence = 1).map { it.id })
   }
 
-  @Test fun siteChallengeDetectionAndLibGenHostValidation() {
+  @Test fun siteChallengeDetectionAndHostValidation() {
     assertTrue(CatalogHttpHelpers.isChallengeHtml(503, "<title>Checking your browser ...</title>"))
     assertTrue(CatalogHttpHelpers.isChallengeHtml(403, "<title>Just a moment...</title>"))
     assertTrue(CatalogHttpHelpers.isChallengeHtml(200, "<form id='captcha'><div class='h-captcha'></div></form>"))
@@ -172,13 +172,26 @@ class ReadAlongCoreTest {
     assertTrue(LibGenClient.isAllowedHost("libgen.li"))
     assertFalse(LibGenClient.isAllowedHost("evillibgen.li"))
     assertThrows(IllegalArgumentException::class.java) { LibGenClient.validateUrl("http://libgen.li/index.php") }
+    assertTrue(WeLibClient.isAllowedHost("welib.gl"))
+    assertTrue(WeLibClient.isAllowedHost("welib.org"))
+    assertFalse(WeLibClient.isAllowedHost("evilwelib.gl"))
+    assertThrows(IllegalArgumentException::class.java) { WeLibClient.validateUrl("http://welib.gl/search?q=dune") }
+    assertTrue(ZLibraryClient.isAllowedHost("z-lib.gd"))
+    assertTrue(ZLibraryClient.isAllowedHost("1lib.sk"))
+    assertFalse(ZLibraryClient.isAllowedHost("evilz-lib.gd"))
+    assertThrows(IllegalArgumentException::class.java) { ZLibraryClient.validateUrl("http://z-lib.gd/s/dune") }
   }
 
-  @Test fun textProviderLabelsExposeOnlyAllLibGenAndGutenberg() {
-    assertEquals(listOf(TextProvider.ALL, TextProvider.LIBGEN, TextProvider.GUTENBERG), TextProvider.entries)
+  @Test fun textProviderLabelsExposeAllFiveSources() {
+    assertEquals(
+      listOf(TextProvider.ALL, TextProvider.LIBGEN, TextProvider.GUTENBERG, TextProvider.WELIB, TextProvider.ZLIBRARY),
+      TextProvider.entries,
+    )
     assertEquals("All Sources", TextProvider.ALL.label)
     assertEquals("LibGen", TextProvider.LIBGEN.label)
     assertEquals("Public Domain (Gutenberg)", TextProvider.GUTENBERG.label)
+    assertEquals("WeLib", TextProvider.WELIB.label)
+    assertEquals("Z-Library", TextProvider.ZLIBRARY.label)
   }
 
   @Test fun binarySearchStickyTrackingKeepsSentenceActiveDuringPauses() {

@@ -73,11 +73,13 @@ class GutenbergClient : GutenbergCatalog {
 }
 
 /**
- * Multi-source coordinator supporting Project Gutenberg and LibGen.
+ * Multi-source coordinator supporting Project Gutenberg, LibGen, WeLib, and Z-Library.
  */
 class GutenbergFirstCatalog(
   private val gutenberg: BookCatalog = GutenbergClient(),
   private val libgen: BookCatalog = LibGenClient(),
+  private val welib: BookCatalog? = null,
+  private val zlibrary: BookCatalog? = null,
 ) : BookCatalog {
 
   override fun search(query: String): List<BookEdition> = lookup(BookLookupRequest(query)).editions
@@ -85,6 +87,8 @@ class GutenbergFirstCatalog(
   override fun lookup(request: BookLookupRequest): BookLookupResult {
     when (request.provider) {
       TextProvider.LIBGEN -> return libgen.lookup(request)
+      TextProvider.WELIB -> return (welib ?: throw IOException("WeLib is unavailable.")).lookup(request)
+      TextProvider.ZLIBRARY -> return (zlibrary ?: throw IOException("Z-Library is unavailable.")).lookup(request)
       TextProvider.GUTENBERG, TextProvider.ALL -> Unit
     }
 
@@ -121,34 +125,142 @@ class GutenbergFirstCatalog(
       }
     }
 
-    return try {
-      val libgenResult = libgen.lookup(request)
-      val merged = BookSearch.rank(publicBooks + libgenResult.editions, request.query, request.title, request.author)
-      val combinedMessage = if (merged.isEmpty()) {
-        listOfNotNull(warning, libgenResult.message).distinct().joinToString(" ").ifBlank { null }
-      } else {
-        libgenResult.message
+    // Fast path when only Gutenberg + LibGen are configured (preserves single-threaded hermetic tests).
+    if (welib == null && zlibrary == null) {
+      return try {
+        val libgenResult = libgen.lookup(request)
+        val merged = BookSearch.rank(publicBooks + libgenResult.editions, request.query, request.title, request.author)
+        val combinedMessage = if (merged.isEmpty()) {
+          listOfNotNull(warning, libgenResult.message).distinct().joinToString(" ").ifBlank { null }
+        } else {
+          libgenResult.message
+        }
+        libgenResult.copy(editions = merged, message = combinedMessage)
+      } catch (access: SiteAccessRequired) {
+        val combinedSoFar = BookSearch.rank(publicBooks, request.query, request.title, request.author)
+        val combined = listOfNotNull(warning, access.message).distinct().joinToString(" ").ifBlank { null }
+        BookLookupResult(combinedSoFar, combined, access.url, complete = false)
+      } catch (error: Exception) {
+        if (error is java.util.concurrent.CancellationException) throw error
+        val combinedSoFar = BookSearch.rank(publicBooks, request.query, request.title, request.author)
+        if (combinedSoFar.isEmpty()) {
+          val pgPrefix = warning?.let { "$it " }.orEmpty()
+          throw IOException("${pgPrefix}Book lookup failed: ${error.message ?: "unavailable."}", error)
+        }
+        val statusNote = "LibGen is unavailable. Showing Gutenberg results."
+        BookLookupResult(combinedSoFar, listOfNotNull(warning, statusNote).joinToString(" ").ifBlank { null }, complete = false)
       }
-      libgenResult.copy(editions = merged, message = combinedMessage)
-    } catch (access: SiteAccessRequired) {
-      val combinedSoFar = BookSearch.rank(publicBooks, request.query, request.title, request.author)
-      val combined = listOfNotNull(warning, access.message).distinct().joinToString(" ").ifBlank { null }
-      BookLookupResult(combinedSoFar, combined, access.url, complete = false)
-    } catch (error: Exception) {
-      if (error is java.util.concurrent.CancellationException) throw error
-      val combinedSoFar = BookSearch.rank(publicBooks, request.query, request.title, request.author)
-      if (combinedSoFar.isEmpty()) {
-        val pgPrefix = warning?.let { "$it " }.orEmpty()
-        throw IOException("${pgPrefix}Book lookup failed: ${error.message ?: "unavailable."}", error)
-      }
-      val statusNote = "LibGen is unavailable. Showing Gutenberg results."
-      BookLookupResult(combinedSoFar, listOfNotNull(warning, statusNote).joinToString(" ").ifBlank { null }, complete = false)
     }
+
+    // Option B: Query LibGen alongside unlocked WeLib / Z-Library sessions concurrently.
+    val libgenFuture = lookupPool.submit<ProviderOutcome> { queryProvider(libgen, request) }
+    val welibFuture = welib?.let { catalog -> lookupPool.submit<ProviderOutcome> { queryProvider(catalog, request) } }
+    val zlibraryFuture = zlibrary?.let { catalog -> lookupPool.submit<ProviderOutcome> { queryProvider(catalog, request) } }
+    val libgenOut: ProviderOutcome
+    val welibOut: ProviderOutcome?
+    val zlibraryOut: ProviderOutcome?
+    try {
+      libgenOut = awaitOutcome(libgenFuture)
+      welibOut = welibFuture?.let(::awaitOutcome)
+      zlibraryOut = zlibraryFuture?.let(::awaitOutcome)
+    } finally {
+      libgenFuture.cancel(true)
+      welibFuture?.cancel(true)
+      zlibraryFuture?.cancel(true)
+    }
+
+    val extraOutcomes = listOfNotNull(welibOut, zlibraryOut)
+    val allEditions = buildList {
+      addAll(publicBooks)
+      libgenOut.result?.editions?.let(::addAll)
+      extraOutcomes.forEach { outcome -> outcome.result?.editions?.let(::addAll) }
+    }
+    val merged = BookSearch.rank(allEditions, request.query, request.title, request.author)
+
+    // Preserve LibGen access recovery even when Gutenberg returned partial results.
+    val libgenAccess = libgenOut.access ?: libgenOut.result?.accessUrl?.let { SiteAccessRequired(it, libgenOut.result.message ?: "This site needs a browser check or login.") }
+    if (libgenAccess != null && extraOutcomes.all { it.result?.editions.isNullOrEmpty() }) {
+      val combined = listOfNotNull(warning, libgenAccess.message).distinct().joinToString(" ").ifBlank { null }
+      return BookLookupResult(merged, combined, libgenAccess.url, complete = false)
+    }
+
+    if (merged.isNotEmpty()) {
+      // Unlocked WeLib/Z-Library results are merged; ignore gated WeLib/Z-Library challenges so results stay clean.
+      val libgenFailed = libgenOut.error != null
+      val note = if (libgenFailed && libgenOut.result == null) {
+        val sources = merged.map { it.provider.label }.distinct().joinToString(" / ")
+        "LibGen is unavailable. Showing $sources results."
+      } else {
+        libgenOut.result?.message
+      }
+      return BookLookupResult(
+        editions = merged,
+        message = listOfNotNull(if (libgenFailed) warning else null, note).distinct().joinToString(" ").ifBlank { null },
+        accessUrl = null,
+        complete = !libgenFailed && (libgenOut.result?.complete != false),
+      )
+    }
+
+    // No editions found anywhere: surface first verification gate (WeLib / Z-Library / LibGen) if available.
+    val firstAccess = libgenAccess ?: extraOutcomes.firstNotNullOfOrNull { outcome ->
+      outcome.access ?: outcome.result?.accessUrl?.let { SiteAccessRequired(it, outcome.result.message ?: "This site needs a browser check or login.") }
+    }
+    if (firstAccess != null) {
+      val combined = listOfNotNull(
+        warning,
+        "No results on Gutenberg/LibGen. ${firstAccess.message}",
+      ).distinct().joinToString(" ").ifBlank { null }
+      return BookLookupResult(emptyList(), combined, firstAccess.url, complete = false)
+    }
+
+    val primaryError = libgenOut.error ?: extraOutcomes.firstNotNullOfOrNull { it.error }
+    if (primaryError != null) {
+      val pgPrefix = warning?.let { "$it " }.orEmpty()
+      throw IOException("${pgPrefix}Book lookup failed: ${primaryError.message ?: "unavailable."}", primaryError)
+    }
+
+    val combinedMessage = listOfNotNull(warning, libgenOut.result?.message).distinct().joinToString(" ").ifBlank { null }
+    return BookLookupResult(emptyList(), combinedMessage, complete = true)
   }
 
   override fun download(edition: BookEdition, renderedHtml: String?): Triple<ByteArray, String, String> = when (edition.provider) {
     TextProvider.GUTENBERG -> gutenberg.download(edition, null)
     TextProvider.LIBGEN -> libgen.download(edition, renderedHtml)
+    TextProvider.WELIB -> (welib ?: throw IOException("WeLib is unavailable.")).download(edition, renderedHtml)
+    TextProvider.ZLIBRARY -> (zlibrary ?: throw IOException("Z-Library is unavailable.")).download(edition, renderedHtml)
     TextProvider.ALL -> error("Choose a text edition first.")
+  }
+
+  private data class ProviderOutcome(
+    val result: BookLookupResult? = null,
+    val access: SiteAccessRequired? = null,
+    val error: Exception? = null,
+  )
+
+  private fun queryProvider(catalog: BookCatalog, request: BookLookupRequest): ProviderOutcome = try {
+    ProviderOutcome(result = catalog.lookup(request))
+  } catch (access: SiteAccessRequired) {
+    ProviderOutcome(access = access)
+  } catch (error: Exception) {
+    if (error is java.util.concurrent.CancellationException) throw error
+    ProviderOutcome(error = error)
+  }
+
+  private fun awaitOutcome(future: java.util.concurrent.Future<ProviderOutcome>): ProviderOutcome = try {
+    future.get()
+  } catch (interrupted: InterruptedException) {
+    Thread.currentThread().interrupt()
+    throw java.util.concurrent.CancellationException("Book lookup cancelled.")
+  } catch (exec: java.util.concurrent.ExecutionException) {
+    val cause = exec.cause
+    if (cause is java.util.concurrent.CancellationException) throw cause
+    if (cause is SiteAccessRequired) ProviderOutcome(access = cause)
+    else ProviderOutcome(error = cause as? Exception ?: IOException(cause?.message ?: "Lookup failed.", cause))
+  }
+
+  private companion object {
+    val lookupPool: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newCachedThreadPool { task ->
+      Thread(task, "book-catalog-lookup").apply { isDaemon = true }
+    }
   }
 }

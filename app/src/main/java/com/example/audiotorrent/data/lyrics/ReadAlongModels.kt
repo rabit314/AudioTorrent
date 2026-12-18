@@ -130,6 +130,7 @@ data class ReadAlongState(
   val searching: Boolean = false,
   val editions: List<BookEdition> = emptyList(),
   val accessUrl: String? = null,
+  val interactiveAccessNonce: Long = 0L,
   val lookupMessage: String? = null,
   val trackIndices: Set<Int> = emptySet(),
   val recoveryLabel: String? = null,

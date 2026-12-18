@@ -134,6 +134,7 @@ fun LyricsView(
   var showSyncSheet by rememberSaveable { mutableStateOf(false) }
   var showBookNav by rememberSaveable { mutableStateOf(false) }
   var showAccess by remember(state.track) { mutableStateOf(false) }
+  var handledAccessNonce by remember(state.track) { mutableLongStateOf(state.interactiveAccessNonce) }
   var showReplaceScriptConfirm by remember(state.track) { mutableStateOf(false) }
   var exportFullBookMode by remember { mutableStateOf(false) }
   var hasMultiChapterScripts by remember { mutableStateOf(false) }
@@ -232,6 +233,12 @@ fun LyricsView(
   }
   LaunchedEffect(state.bookId, state.phase, state.searching) {
     if (state.bookId != null && state.phase != ReadAlongPhase.LOADING && !state.searching) showSearch = false
+  }
+  LaunchedEffect(state.interactiveAccessNonce, state.accessUrl, isVisible) {
+    if (isVisible && state.accessUrl != null && state.interactiveAccessNonce > handledAccessNonce) {
+      handledAccessNonce = state.interactiveAccessNonce
+      showAccess = true
+    }
   }
   LaunchedEffect(isVisible, bookIdentityReady, state.track, state.bookId, state.source, state.phase) {
     if (isVisible && bookIdentityReady && state.bookId != null &&

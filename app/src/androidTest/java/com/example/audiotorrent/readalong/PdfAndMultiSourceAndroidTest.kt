@@ -59,13 +59,15 @@ class PdfAndMultiSourceAndroidTest {
     }
   }
 
-  @Test fun renderedLibGenPagePopulatesEditionsCleanly() = runBlocking {
+  @Test fun renderedLibGenWeLibAndZLibraryPagesPopulateEditionsCleanly() = runBlocking {
     val dbName = "rendered-sources-${UUID.randomUUID()}.db"
     val db = TorrentDatabase(context, dbName)
     val accessCatalog = object : BookCatalog {
       override fun search(query: String): List<BookEdition> = emptyList()
       override fun lookup(request: BookLookupRequest): BookLookupResult = when (request.provider) {
         TextProvider.LIBGEN -> throw SiteAccessRequired("https://libgen.li/index.php?req=${request.query}")
+        TextProvider.WELIB -> throw SiteAccessRequired("https://welib.gl/search?q=${request.query}")
+        TextProvider.ZLIBRARY -> throw SiteAccessRequired("https://z-lib.gd/s/${request.query}")
         else -> BookLookupResult(emptyList())
       }
       override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
@@ -78,6 +80,7 @@ class PdfAndMultiSourceAndroidTest {
         repo.searchBooks("Moby Dick", provider = TextProvider.LIBGEN)
       }
       withTimeout(5000) { repo.state.first { it.accessUrl?.contains("libgen.li") == true } }
+      assertEquals(0L, repo.state.value.interactiveAccessNonce)
 
       val libGenHtml = """
         <table id="tablelibgen"><tbody><tr>
@@ -89,6 +92,34 @@ class PdfAndMultiSourceAndroidTest {
       withContext(Dispatchers.Main) { repo.resumeSiteAccess(libGenHtml, "https://libgen.li/index.php?req=Moby+Dick", track) }
       assertEquals(TextProvider.LIBGEN, repo.state.value.editions.single().provider)
       assertEquals("EPUB", repo.state.value.editions.single().format)
+      assertNull(repo.state.value.accessUrl)
+
+      withContext(Dispatchers.Main) { repo.searchBooks("Dune", provider = TextProvider.WELIB) }
+      withTimeout(5000) { repo.state.first { it.accessUrl?.contains("welib.gl") == true } }
+      assertEquals(1L, repo.state.value.interactiveAccessNonce)
+
+      val welibHtml = """
+        <div id="aarecord-list"><div class="book-card">
+          <a href="/md5/3ae38c27d442b465abab58796dc4f4fb"><h3>Dune</h3></a>
+          <a href="/search?q=Frank+Herbert">Frank Herbert</a>
+          <div class="mb-1"><span>English</span><span class="uppercase">EPUB</span><span>2 MB</span></div>
+        </div></div>
+      """.trimIndent()
+      withContext(Dispatchers.Main) { repo.resumeSiteAccess(welibHtml, "https://welib.gl/search?q=Dune", track) }
+      assertEquals(TextProvider.WELIB, repo.state.value.editions.single().provider)
+      assertEquals("Dune", repo.state.value.editions.single().title)
+      assertNull(repo.state.value.accessUrl)
+
+      withContext(Dispatchers.Main) { repo.searchBooks("Dune", provider = TextProvider.ZLIBRARY) }
+      withTimeout(5000) { repo.state.first { it.accessUrl?.contains("z-lib.gd") == true } }
+      assertEquals(2L, repo.state.value.interactiveAccessNonce)
+
+      val zLibHtml = """
+        <z-bookcard href="/book/123/abc/dune.html" title="Dune" author="Frank Herbert" language="English" extension="epub" filesize="1.8 MB"></z-bookcard>
+      """.trimIndent()
+      withContext(Dispatchers.Main) { repo.resumeSiteAccess(zLibHtml, "https://z-lib.gd/s/Dune", track) }
+      assertEquals(TextProvider.ZLIBRARY, repo.state.value.editions.single().provider)
+      assertEquals("https://z-lib.gd/book/123/abc/dune.html", repo.state.value.editions.single().url)
       assertNull(repo.state.value.accessUrl)
     } finally {
       withContext(Dispatchers.Main) { repo.close() }
