@@ -568,6 +568,90 @@ class TorrentEngine(
     return null
   }
 
+  /**
+   * Deletes local downloaded data for specific files inside a torrent while keeping the torrent
+   * entry, metadata, sibling files, resume positions, and read-along sync data intact.
+   *
+   * Sets target files to [Priority.IGNORE] before flushing, unlinking, and triggering
+   * [TorrentHandle.forceRecheck] so libtorrent's piece bitfield and progress stay accurate
+   * and any shared boundary pieces for wanted sibling files are stored in `.parts` safely.
+   */
+  suspend fun deleteLocalFiles(hash: String, fileIndices: Set<Int>): Result<Long> = withContext(Dispatchers.IO) {
+    addLock.withLock {
+      runCatching {
+        require(fileIndices.isNotEmpty()) { "Select at least one file to delete." }
+        val (savePath, relPaths) = streamLock.withLock {
+          val active = activeStream
+          if (active != null && active.infoHash == hash && active.fileIndex in fileIndices) {
+            streamIdleJob?.cancel()
+            streamIdleJob = null
+            activeStream = null
+            if (selectedStreamKey?.first == hash && selectedStreamKey?.second in fileIndices) {
+              selectedStreamKey = null
+            }
+            active.close(Priority.IGNORE)
+          }
+          synchronized(metadataLock) {
+            val handle = getLiveHandle(hash) ?: error("Torrent not found.")
+            val info = handle.torrentFile() ?: error("Metadata is not available yet.")
+            val storage = info.files()
+            val numFiles = storage.numFiles()
+            val validIndices = fileIndices.filter { it in 0 until numFiles }
+            require(validIndices.isNotEmpty()) { "Selected file was not found in this torrent." }
+            for (idx in validIndices) {
+              handle.filePriority(idx, Priority.IGNORE)
+              database.saveFileWanted(hash, idx, false)
+            }
+            runCatching { handle.pause() }
+            runCatching { handle.flushCache() }
+            val path = runCatching { handle.savePath() }.getOrNull()
+              ?: error("Torrent storage path is unavailable.")
+            val targets = validIndices.map { storage.filePath(it) }
+            path to targets
+          }
+        }
+
+        // Allow libtorrent's disk I/O thread to finish flushing and release file descriptors.
+        delay(150L)
+
+        var freedBytes = 0L
+        val root = File(savePath).canonicalFile
+        val rootPrefix = root.path + File.separator
+        for (relPath in relPaths) {
+          val target = File(root, relPath).canonicalFile
+          if (!target.path.startsWith(rootPrefix)) continue
+          if (target.isFile) {
+            val len = target.length().coerceAtLeast(0L)
+            if (target.delete()) {
+              freedBytes += len
+            } else if (target.exists()) {
+              error("Could not delete ${target.name} from storage.")
+            }
+          }
+          var parent = target.parentFile
+          while (parent != null && parent != root && parent.path.startsWith(rootPrefix) &&
+            parent.isDirectory && (parent.listFiles()?.isEmpty() == true)
+          ) {
+            if (!parent.delete()) break
+            parent = parent.parentFile
+          }
+        }
+
+        synchronized(metadataLock) {
+          val handle = getLiveHandle(hash)
+          if (handle != null && handle.isValid) {
+            errors.remove(hash)
+            runCatching { handle.forceRecheck() }
+            runCatching { handle.resume() }
+          }
+        }
+        stateDirty.set(true)
+        refresh(logStats = true)
+        freedBytes
+      }
+    }
+  }
+
   suspend fun removeTorrent(hash: String, deleteFiles: Boolean) = withContext(Dispatchers.IO) {
     addLock.withLock {
       val (savePath, paths) = streamLock.withLock {
@@ -745,6 +829,7 @@ class TorrentEngine(
       AlertType.ADD_TORRENT.swig(),
       AlertType.METADATA_RECEIVED.swig(),
       AlertType.METADATA_FAILED.swig(),
+      AlertType.TORRENT_CHECKED.swig(),
       AlertType.TORRENT_ERROR.swig(),
       AlertType.FILE_ERROR.swig(),
       AlertType.TORRENT_FINISHED.swig(),
@@ -786,6 +871,10 @@ class TorrentEngine(
           AlertType.METADATA_FAILED -> {
             val handle = (alert as? TorrentAlert<*>)?.handle()
             if (handle != null) errors[handle.infoHash().toHex()] = "Metadata download failed."
+          }
+          AlertType.TORRENT_CHECKED -> {
+            val handle = (alert as? TorrentAlert<*>)?.handle()
+            if (handle != null) errors.remove(handle.infoHash().toHex())
           }
           AlertType.TORRENT_ERROR,
           AlertType.FILE_ERROR -> {

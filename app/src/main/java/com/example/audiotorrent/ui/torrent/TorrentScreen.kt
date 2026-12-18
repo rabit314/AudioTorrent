@@ -18,10 +18,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -36,6 +42,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -48,12 +55,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -61,13 +71,16 @@ import coil.compose.AsyncImage
 import com.example.audiotorrent.AppContainer
 import com.example.audiotorrent.data.AudioFile
 import com.example.audiotorrent.data.NATURAL_PATH_COMPARATOR
+import com.example.audiotorrent.data.TorrentUi
+import com.example.audiotorrent.data.filterTorrentFiles
 import com.example.audiotorrent.playback.QueueTrack
 import com.example.audiotorrent.ui.formatBytes
 import com.example.audiotorrent.ui.formatDuration
 import com.example.audiotorrent.ui.formatRate
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TorrentScreen(
   container: AppContainer,
@@ -77,22 +90,102 @@ fun TorrentScreen(
   modifier: Modifier = Modifier,
 ) {
   val torrents by container.library.collectAsStateWithLifecycle()
+  val playbackState by container.playback.state.collectAsStateWithLifecycle()
   val torrent = torrents.firstOrNull { it.infoHash == infoHash }
   val scope = rememberCoroutineScope()
 
   LaunchedEffect(infoHash) {
-    if (infoHash.startsWith(com.example.audiotorrent.data.TorrentUi.DIRECT_HTTP_PREFIX)) {
-      kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+      withContext(Dispatchers.IO) {
         container.directEngine.refresh()
       }
     }
   }
 
   var preparing by remember { mutableStateOf<Int?>(null) }
-  var showDeleteDialog by remember { mutableStateOf(false) }
-  var deleteDiskFiles by remember { mutableStateOf(false) }
+  var deletingFileIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
   var error by remember { mutableStateOf<String?>(null) }
-  var sortOrder by remember { mutableStateOf(FileSortOrder.TORRENT_ORDER) }
+
+  TorrentDetailContent(
+    infoHash = infoHash,
+    torrent = torrent,
+    activePlaybackHash = playbackState.infoHash,
+    activePlaybackFileIndex = playbackState.fileIndex,
+    preparingFileIndex = preparing,
+    deletingFileIndices = deletingFileIndices,
+    errorMessage = error,
+    onDismissError = { error = null },
+    onBack = onBack,
+    onToggleBookDownload = { wanted -> container.setBookDownloadWanted(infoHash, wanted) },
+    onToggleFileDownload = { fileIndex, wanted -> container.setFileDownloadWanted(infoHash, fileIndex, wanted) },
+    onPlayFile = { file, fullSortedQueue ->
+      val currentTorrent = torrent ?: return@TorrentDetailContent
+      scope.launch {
+        preparing = file.index
+        val queueTracks = fullSortedQueue.map {
+          val titleText = it.chapterTitle ?: if (it.directory.isNotBlank()) "${it.directory} - ${it.name}" else it.name
+          QueueTrack(
+            infoHash = infoHash,
+            fileIndex = it.index,
+            title = titleText,
+            subtitle = currentTorrent.name,
+            coverUrl = currentTorrent.coverUrl,
+          )
+        }
+        container.playback.requestPlayback(
+          infoHash = infoHash,
+          fileIndex = file.index,
+          queueOverride = queueTracks,
+        )
+          .onSuccess { onPlay() }
+          .onFailure { error = it.message ?: "Couldn't start playback." }
+        preparing = null
+      }
+    },
+    onDeleteLocalFiles = { indices ->
+      scope.launch {
+        deletingFileIndices = indices
+        container.deleteLocalFiles(infoHash, indices)
+          .onFailure { error = it.message ?: "Couldn't delete downloaded file." }
+        deletingFileIndices = emptySet()
+      }
+    },
+    onRemoveBook = { deleteDiskFiles ->
+      scope.launch {
+        container.removeBook(infoHash, deleteDiskFiles)
+        onBack()
+      }
+    },
+    modifier = modifier,
+  )
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+internal fun TorrentDetailContent(
+  infoHash: String,
+  torrent: TorrentUi?,
+  activePlaybackHash: String?,
+  activePlaybackFileIndex: Int,
+  preparingFileIndex: Int?,
+  deletingFileIndices: Set<Int>,
+  errorMessage: String?,
+  onDismissError: () -> Unit,
+  onBack: () -> Unit,
+  onToggleBookDownload: (Boolean) -> Unit,
+  onToggleFileDownload: (Int, Boolean) -> Unit,
+  onPlayFile: (AudioFile, List<AudioFile>) -> Unit,
+  onDeleteLocalFiles: (Set<Int>) -> Unit,
+  onRemoveBook: (Boolean) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val focusManager = LocalFocusManager.current
+  var showRemoveBookDialog by remember(infoHash) { mutableStateOf(false) }
+  var deleteDiskFilesOnRemove by remember(infoHash) { mutableStateOf(false) }
+  var pendingDeleteFile by remember(infoHash) { mutableStateOf<AudioFile?>(null) }
+  var showClearAllOfflineDialog by remember(infoHash) { mutableStateOf(false) }
+  var sortOrder by remember(infoHash) { mutableStateOf(FileSortOrder.TORRENT_ORDER) }
+  var fileQuery by rememberSaveable(infoHash) { mutableStateOf("") }
 
   val sortedFiles = remember(torrent?.audioFiles, sortOrder) {
     val list = torrent?.audioFiles ?: emptyList()
@@ -102,6 +195,17 @@ fun TorrentScreen(
       FileSortOrder.SIZE_DESC -> list.sortedByDescending { it.size }
     }
   }
+
+  val filteredFiles = remember(sortedFiles, fileQuery) {
+    filterTorrentFiles(sortedFiles, fileQuery)
+  }
+
+  val downloadedFiles = remember(torrent?.audioFiles) {
+    torrent?.audioFiles?.filter { it.downloadedBytes > 0L }.orEmpty()
+  }
+
+  val isCheckingFiles = torrent?.state == "Checking files"
+  val isDeletingAny = deletingFileIndices.isNotEmpty()
 
   Scaffold(
     modifier = modifier.safeDrawingPadding(),
@@ -116,13 +220,19 @@ fun TorrentScreen(
         },
         navigationIcon = {
           IconButton(onClick = onBack) {
-            Icon(Icons.Default.ArrowBack, contentDescription = "Back")
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
           }
         },
         actions = {
           if (torrent != null) {
-            IconButton(onClick = { showDeleteDialog = true }) {
-              Icon(Icons.Default.Delete, contentDescription = "Delete torrent")
+            IconButton(
+              onClick = { showRemoveBookDialog = true },
+              modifier = Modifier.testTag("remove-torrent-button"),
+            ) {
+              Icon(
+                Icons.Default.Delete,
+                contentDescription = if (torrent.isDirectHttp) "Remove audiobook from library" else "Remove torrent from library",
+              )
             }
           }
         },
@@ -152,31 +262,30 @@ fun TorrentScreen(
           Spacer(Modifier.width(16.dp))
         }
         Column(Modifier.weight(1f)) {
-        LinearProgressIndicator(
-          progress = { torrent.progress },
-          modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(10.dp))
-        val status = buildString {
-          append(torrent.state)
-          if (!torrent.isDirectHttp || torrent.totalBytes > 0L) {
-            append(" · ${formatBytes(torrent.doneBytes)} / ${formatBytes(torrent.totalBytes)}")
-          } else if (torrent.doneBytes > 0L) {
-            append(" · ${formatBytes(torrent.doneBytes)} offline")
+          LinearProgressIndicator(
+            progress = { torrent.progress },
+            modifier = Modifier.fillMaxWidth(),
+          )
+          Spacer(Modifier.height(10.dp))
+          val status = buildString {
+            append(torrent.state)
+            if (!torrent.isDirectHttp || torrent.totalBytes > 0L) {
+              append(" · ${formatBytes(torrent.doneBytes)} / ${formatBytes(torrent.totalBytes)}")
+            } else if (torrent.doneBytes > 0L) {
+              append(" · ${formatBytes(torrent.doneBytes)} offline")
+            }
+            if (torrent.peers > 0) append(" · ${torrent.peers} peers")
+            if (torrent.seeds > 0) append(" · ${torrent.seeds} seeds")
+            if (torrent.downloadRate > 0) append(" · ↓ ${formatRate(torrent.downloadRate)}")
           }
-          if (torrent.peers > 0) append(" · ${torrent.peers} peers")
-          if (torrent.seeds > 0) append(" · ${torrent.seeds} seeds")
-          if (torrent.downloadRate > 0) append(" · ↓ ${formatRate(torrent.downloadRate)}")
+          Text(
+            status,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
         }
-        Text(
-          status,
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
       }
-    }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-
+      Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         if (!torrent.hasMetadata) {
           Spacer(Modifier.height(8.dp))
           Text(
@@ -191,7 +300,7 @@ fun TorrentScreen(
           Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
 
-        if (preparing != null) {
+        if (preparingFileIndex != null) {
           Spacer(Modifier.height(8.dp))
           Row(verticalAlignment = Alignment.CenterVertically) {
             CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
@@ -208,33 +317,15 @@ fun TorrentScreen(
           Spacer(Modifier.height(12.dp))
           val allWanted = torrent.audioFiles.all { it.isWanted || it.isDownloaded }
           val resumeFile = sortedFiles.firstOrNull { it.savedPositionMs > 3000L } ?: sortedFiles.firstOrNull()
-          FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(bottom = 12.dp),
+          ) {
             if (resumeFile != null) {
               FilledTonalButton(
-                enabled = preparing == null,
-                onClick = {
-                  scope.launch {
-                    preparing = resumeFile.index
-                    val queueTracks = sortedFiles.map {
-                      val titleText = it.chapterTitle ?: if (it.directory.isNotBlank()) "${it.directory} - ${it.name}" else it.name
-                      QueueTrack(
-                        infoHash = infoHash,
-                        fileIndex = it.index,
-                        title = titleText,
-                        subtitle = torrent.name,
-                        coverUrl = torrent.coverUrl,
-                      )
-                    }
-                    container.playback.requestPlayback(
-                      infoHash = infoHash,
-                      fileIndex = resumeFile.index,
-                      queueOverride = queueTracks,
-                    )
-                      .onSuccess { onPlay() }
-                      .onFailure { error = it.message ?: "Couldn't start playback." }
-                    preparing = null
-                  }
-                },
+                enabled = preparingFileIndex == null && !isDeletingAny,
+                onClick = { onPlayFile(resumeFile, sortedFiles) },
               ) {
                 Text(
                   if (resumeFile.savedPositionMs > 3000L) "Resume #${resumeFile.index + 1} · ${formatDuration(resumeFile.savedPositionMs)}"
@@ -244,11 +335,19 @@ fun TorrentScreen(
               }
             }
             OutlinedButton(
-              onClick = {
-                container.setBookDownloadWanted(infoHash, !allWanted)
-              },
+              enabled = !isDeletingAny && !isCheckingFiles,
+              onClick = { onToggleBookDownload(!allWanted) },
             ) {
               Text(if (allWanted) "Stop downloading all" else "Download all for offline")
+            }
+            if (downloadedFiles.isNotEmpty()) {
+              OutlinedButton(
+                enabled = !isDeletingAny && !isCheckingFiles,
+                onClick = { showClearAllOfflineDialog = true },
+                modifier = Modifier.testTag("clear-offline-files"),
+              ) {
+                Text("Delete local files")
+              }
             }
           }
         }
@@ -261,15 +360,21 @@ fun TorrentScreen(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxSize(),
       ) {
-        item {
+        item(key = "file-header") {
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
           ) {
+            val countText = if (fileQuery.isNotBlank()) {
+              "Audio files (${filteredFiles.size} of ${sortedFiles.size})"
+            } else {
+              "Audio files (${sortedFiles.size})"
+            }
             Text(
-              "Audio files (${sortedFiles.size})",
+              countText,
               style = MaterialTheme.typography.titleMedium,
+              modifier = Modifier.testTag("torrent-file-count"),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
               FilterChip(
@@ -285,96 +390,221 @@ fun TorrentScreen(
             }
           }
         }
+
+        if (sortedFiles.isNotEmpty()) {
+          item(key = "file-search") {
+            OutlinedTextField(
+              value = fileQuery,
+              onValueChange = { fileQuery = it },
+              placeholder = {
+                Text(
+                  if (torrent.isDirectHttp) "Filter chapters in this book…"
+                  else "Filter files in this torrent…",
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              },
+              leadingIcon = {
+                Icon(Icons.Default.Search, contentDescription = null)
+              },
+              trailingIcon = {
+                if (fileQuery.isNotEmpty()) {
+                  IconButton(
+                    onClick = { fileQuery = "" },
+                    modifier = Modifier.testTag("torrent-file-search-clear"),
+                  ) {
+                    Icon(Icons.Default.Close, contentDescription = "Clear file filter")
+                  }
+                }
+              },
+              singleLine = true,
+              keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+              keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
+              modifier = Modifier.fillMaxWidth().testTag("torrent-file-search"),
+            )
+          }
+        }
+
         if (sortedFiles.isEmpty()) {
-          item {
+          item(key = "no-audio") {
             Text(
               "This torrent has no playable audio files.",
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
+        } else if (filteredFiles.isEmpty()) {
+          item(key = "no-filter-matches") {
+            Column(
+              modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Text(
+                "No files match \"${fileQuery.trim()}\".",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              TextButton(
+                onClick = { fileQuery = "" },
+                modifier = Modifier.testTag("torrent-file-search-reset"),
+              ) {
+                Text("Clear filter")
+              }
+            }
+          }
         }
-        items(sortedFiles, key = { it.index }) { file ->
+
+        items(filteredFiles, key = { it.index }) { file ->
           FileRow(
             file = file,
             isDirectHttp = torrent.isDirectHttp,
-            preparing = preparing == file.index,
-            onToggleDownload = { wanted ->
-              container.setFileDownloadWanted(infoHash, file.index, wanted)
-            },
-            onPlay = {
-              scope.launch {
-                preparing = file.index
-                val queueTracks = sortedFiles.map {
-                  val titleText = it.chapterTitle ?: if (it.directory.isNotBlank()) "${it.directory} - ${it.name}" else it.name
-                  QueueTrack(
-                    infoHash = infoHash,
-                    fileIndex = it.index,
-                    title = titleText,
-                    subtitle = torrent.name,
-                    coverUrl = torrent.coverUrl,
-                  )
-                }
-                container.playback.requestPlayback(
-                  infoHash = infoHash,
-                  fileIndex = file.index,
-                  queueOverride = queueTracks,
-                )
-                  .onSuccess { onPlay() }
-                  .onFailure { error = it.message ?: "Couldn't start playback." }
-                preparing = null
-              }
-            },
+            preparing = preparingFileIndex == file.index,
+            deleting = file.index in deletingFileIndices,
+            actionsEnabled = !isDeletingAny && !isCheckingFiles,
+            onToggleDownload = { wanted -> onToggleFileDownload(file.index, wanted) },
+            onDeleteLocal = { pendingDeleteFile = file },
+            onPlay = { onPlayFile(file, sortedFiles) },
           )
         }
       }
     }
   }
 
-  if (showDeleteDialog && torrent != null) {
+  pendingDeleteFile?.let { file ->
+    val isCurrentlyActive = activePlaybackHash == infoHash && activePlaybackFileIndex == file.index
     AlertDialog(
-      onDismissRequest = { showDeleteDialog = false },
-      title = { Text(if (torrent.isDirectHttp) "Remove audiobook" else "Delete torrent") },
+      onDismissRequest = { pendingDeleteFile = null },
+      title = { Text("Delete local file?") },
       text = {
-        Column {
-          Text("Remove \"${torrent.name}\" from your library?")
-          Spacer(Modifier.height(12.dp))
-          Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(
-              checked = deleteDiskFiles,
-              onCheckedChange = { deleteDiskFiles = it },
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            "Delete the downloaded copy of \"${file.displayTitle}\" (${formatBytes(file.downloadedBytes)}) from storage?",
+          )
+          Text(
+            if (torrent?.isDirectHttp == true) {
+              "The audiobook stays in your library and other chapters are untouched. Your resume position and read-along sync stay saved so you can stream or re-download anytime."
+            } else {
+              "The torrent stays in your library and other files are untouched. Your resume position and read-along sync stay saved so you can stream or re-download anytime."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          if (isCurrentlyActive) {
+            Text(
+              "This chapter is currently loaded — playback will stop before deleting the local file.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.error,
             )
-            Spacer(Modifier.width(8.dp))
-            Text("Delete downloaded files from storage")
           }
         }
       },
       confirmButton = {
         TextButton(
           onClick = {
-            val delFiles = deleteDiskFiles
-            showDeleteDialog = false
-            scope.launch {
-              container.removeBook(infoHash, delFiles)
-              onBack()
-            }
-          }
+            val targetIndex = file.index
+            pendingDeleteFile = null
+            onDeleteLocalFiles(setOf(targetIndex))
+          },
+          modifier = Modifier.testTag("confirm-delete-local-file"),
         ) {
-          Text(if (torrent.isDirectHttp) "Remove" else "Delete", color = MaterialTheme.colorScheme.error)
+          Text("Delete file", color = MaterialTheme.colorScheme.error)
         }
       },
       dismissButton = {
-        TextButton(onClick = { showDeleteDialog = false }) { Text("Cancel") }
+        TextButton(onClick = { pendingDeleteFile = null }) { Text("Cancel") }
       },
     )
   }
 
-  error?.let { message ->
+  if (showClearAllOfflineDialog && torrent != null && downloadedFiles.isNotEmpty()) {
+    val totalReclaimable = downloadedFiles.sumOf { it.downloadedBytes }
+    val affectsActive = activePlaybackHash == infoHash && downloadedFiles.any { it.index == activePlaybackFileIndex }
     AlertDialog(
-      onDismissRequest = { error = null },
-      title = { Text("Playback error") },
+      onDismissRequest = { showClearAllOfflineDialog = false },
+      title = { Text("Delete all local files?") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            "Delete ${downloadedFiles.size} downloaded ${if (downloadedFiles.size == 1) "file" else "files"} (${formatBytes(totalReclaimable)}) from storage?",
+          )
+          Text(
+            if (torrent.isDirectHttp) {
+              "\"${torrent.name}\" stays in your library with its resume position and read-along sync preserved. You can stream or re-download chapters anytime."
+            } else {
+              "\"${torrent.name}\" stays in your library with its torrent entry, resume positions, and read-along sync preserved. You can stream or re-download files anytime."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          if (affectsActive) {
+            Text(
+              "A chapter from this book is currently loaded — playback will stop first.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.error,
+            )
+          }
+        }
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            val indices = downloadedFiles.map { it.index }.toSet()
+            showClearAllOfflineDialog = false
+            onDeleteLocalFiles(indices)
+          },
+          modifier = Modifier.testTag("confirm-clear-offline-files"),
+        ) {
+          Text("Delete local files", color = MaterialTheme.colorScheme.error)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showClearAllOfflineDialog = false }) { Text("Cancel") }
+      },
+    )
+  }
+
+  if (showRemoveBookDialog && torrent != null) {
+    AlertDialog(
+      onDismissRequest = { showRemoveBookDialog = false },
+      title = { Text(if (torrent.isDirectHttp) "Remove audiobook from library" else "Remove torrent from library") },
+      text = {
+        Column {
+          Text("Remove \"${torrent.name}\" from your library?")
+          Spacer(Modifier.height(12.dp))
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(
+              checked = deleteDiskFilesOnRemove,
+              onCheckedChange = { deleteDiskFilesOnRemove = it },
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("Also delete all downloaded files from storage")
+          }
+        }
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            val delFiles = deleteDiskFilesOnRemove
+            showRemoveBookDialog = false
+            onRemoveBook(delFiles)
+          }
+        ) {
+          Text(if (torrent.isDirectHttp) "Remove" else "Remove torrent", color = MaterialTheme.colorScheme.error)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showRemoveBookDialog = false }) { Text("Cancel") }
+      },
+    )
+  }
+
+  errorMessage?.let { message ->
+    AlertDialog(
+      onDismissRequest = onDismissError,
+      title = { Text("Error") },
       text = { Text(message) },
-      confirmButton = { TextButton(onClick = { error = null }) { Text("OK") } },
+      confirmButton = { TextButton(onClick = onDismissError) { Text("OK") } },
     )
   }
 }
@@ -384,11 +614,14 @@ private fun FileRow(
   file: AudioFile,
   isDirectHttp: Boolean = false,
   preparing: Boolean,
+  deleting: Boolean,
+  actionsEnabled: Boolean,
   onToggleDownload: (Boolean) -> Unit,
+  onDeleteLocal: () -> Unit,
   onPlay: () -> Unit,
 ) {
   Card(
-    modifier = Modifier.fillMaxWidth(),
+    modifier = Modifier.fillMaxWidth().testTag("torrent-file-row-${file.index}"),
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
   ) {
@@ -455,19 +688,41 @@ private fun FileRow(
         }
       }
 
-      Spacer(Modifier.size(8.dp))
+      Spacer(Modifier.size(4.dp))
 
-      // Offline download toggle
-      if (!file.isDownloaded) {
-        TextButton(onClick = { onToggleDownload(!file.isWanted) }) {
-          Text(if (file.isWanted) "Stop" else "Get")
+      if (deleting) {
+        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+      } else {
+        // Per-file local data deletion (retains torrent/book entry and sibling files)
+        if (file.downloadedBytes > 0L) {
+          IconButton(
+            onClick = onDeleteLocal,
+            enabled = actionsEnabled,
+            modifier = Modifier.testTag("delete-file-${file.index}"),
+          ) {
+            Icon(
+              Icons.Default.DeleteOutline,
+              contentDescription = "Delete local file ${file.name}",
+              tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+
+        // Offline download toggle
+        if (!file.isDownloaded) {
+          TextButton(
+            onClick = { onToggleDownload(!file.isWanted) },
+            enabled = actionsEnabled,
+          ) {
+            Text(if (file.isWanted) "Stop" else "Get")
+          }
         }
       }
 
       if (preparing) {
         CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
       } else {
-        IconButton(onClick = onPlay) {
+        IconButton(onClick = onPlay, enabled = actionsEnabled) {
           Icon(Icons.Default.PlayArrow, contentDescription = "Play ${file.name}")
         }
       }

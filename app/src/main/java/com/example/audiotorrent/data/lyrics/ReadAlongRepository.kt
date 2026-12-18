@@ -1822,6 +1822,35 @@ class ReadAlongRepository(
     if (error is CancellationException) throw error
     if (current(track, version)) mutable.update { it.copy(phase = ReadAlongPhase.ERROR, message = error.message ?: "Unable to load companion text.") }
   }
+  fun releaseAudioDecoder() {
+    analysisJob?.cancel()
+    analysisJob = null
+    analysisSequence++
+    bufferRetryJob?.cancel()
+    bufferRetryJob = null
+    playbackReady = false
+    decoder.release()
+    publishCoverageOnly(isSyncingNow = false)
+  }
+
+  fun clearBook(infoHash: String) {
+    if (mutable.value.track?.infoHash != infoHash) return
+    invalidateCorrection()
+    generation++
+    loadJob?.cancel(); importJob?.cancel(); analysisJob?.cancel(); lookupJob?.cancel(); bufferRetryJob?.cancel()
+    loadJob = null; importJob = null; analysisJob = null; lookupJob = null; bufferRetryJob = null
+    decoder.release()
+    pendingDownload = null
+    source = null; sentences = emptyList(); sentenceTokenCounts = IntArray(0); cachedParagraphs = emptyList()
+    cachedWindows.clear(); matcher = null; timings.clear(); estimated = false
+    measuredSyncSpeedRatio = null
+    transcribeFullTrack = false; inFlightWindowStartMs = null; inFlightWindowEndMs = null; inFlightWindowLines = emptyList()
+    searchKey = null; searchSucceeded = false; searchResults = emptyList(); lookupSequence++; lookup = null; recoveryAction = null
+    positionMs = 0L; durationMs = 0L; playbackReady = false
+    selectedHint = null; chapterHint = null; lastMatchedSentenceHint = null; restingAtHorizon = false
+    mutable.value = ReadAlongState()
+  }
+
   fun close() {
     scope.cancel()
     context.applicationContext.unregisterComponentCallbacks(memoryCallbacks)

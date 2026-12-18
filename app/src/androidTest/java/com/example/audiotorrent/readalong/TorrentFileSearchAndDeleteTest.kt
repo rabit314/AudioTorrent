@@ -1,0 +1,233 @@
+package com.example.audiotorrent.readalong
+
+import android.content.Context
+import androidx.activity.ComponentActivity
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
+import androidx.test.core.app.ApplicationProvider
+import com.example.audiotorrent.data.AudioFile
+import com.example.audiotorrent.data.TorrentDatabase
+import com.example.audiotorrent.data.TorrentUi
+import com.example.audiotorrent.data.audiobookbay.AudioBookDetail
+import com.example.audiotorrent.data.audiobookbay.AudioBookSource
+import com.example.audiotorrent.data.audiobookbay.DirectAudioTrack
+import com.example.audiotorrent.data.lyrics.EpubBook
+import com.example.audiotorrent.data.lyrics.EpubChapter
+import com.example.audiotorrent.data.lyrics.ReadAlongStore
+import com.example.audiotorrent.data.lyrics.ReadAlongTrack
+import com.example.audiotorrent.data.lyrics.StoredReadAlongBook
+import com.example.audiotorrent.data.lyrics.TimedLine
+import com.example.audiotorrent.direct.DirectAudioEngine
+import com.example.audiotorrent.ui.torrent.TorrentDetailContent
+import java.io.File
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+class TorrentFileSearchAndDeleteTest {
+
+  @get:Rule
+  val compose = createAndroidComposeRule<ComponentActivity>()
+
+  private fun sampleTorrent(): TorrentUi {
+    val files = listOf(
+      AudioFile(0, "Book/Disc 1/01 - Prologue.mp3", "01 - Prologue.mp3", 100_000L, 100_000L, true),
+      AudioFile(1, "Book/Disc 1/02 - Departure.mp3", "02 - Departure.mp3", 100_000L, 40_000L, true),
+      AudioFile(2, "Book/Disc 2/03 - The Siege.mp3", "03 - The Siege.mp3", 100_000L, 0L, true),
+      AudioFile(3, "Book/Disc 2/04 - Epilogue.mp3", "04 - Epilogue.mp3", 100_000L, 100_000L, true),
+    )
+    return TorrentUi(
+      infoHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      name = "Helsreach Collection",
+      state = "Downloading",
+      progress = 0.6f,
+      downloadRate = 0L,
+      uploadRate = 0L,
+      peers = 2,
+      seeds = 1,
+      totalBytes = 400_000L,
+      doneBytes = 240_000L,
+      hasMetadata = true,
+      files = files,
+    )
+  }
+
+  @Test
+  fun fileSearchFiltersScopedListAndKeepsFullQueueOnPlay() {
+    val torrent = sampleTorrent()
+    var playedIndex = -1
+    var playedQueueSize = -1
+
+    compose.setContent {
+      MaterialTheme {
+        TorrentDetailContent(
+          infoHash = torrent.infoHash,
+          torrent = torrent,
+          activePlaybackHash = null,
+          activePlaybackFileIndex = -1,
+          preparingFileIndex = null,
+          deletingFileIndices = emptySet(),
+          errorMessage = null,
+          onDismissError = {},
+          onBack = {},
+          onToggleBookDownload = {},
+          onToggleFileDownload = { _, _ -> },
+          onPlayFile = { file, fullQueue ->
+            playedIndex = file.index
+            playedQueueSize = fullQueue.size
+          },
+          onDeleteLocalFiles = {},
+          onRemoveBook = {},
+        )
+      }
+    }
+
+    compose.onNodeWithText("Audio files (4)").assertIsDisplayed()
+    compose.onNodeWithTag("torrent-file-search").performTextInput("disc 2 siege")
+    compose.onNodeWithText("Audio files (1 of 4)").assertIsDisplayed()
+    compose.onNodeWithTag("torrent-file-row-2").assertIsDisplayed()
+    compose.onNodeWithTag("torrent-file-row-0").assertDoesNotExist()
+
+    // Playing from a filtered list must still pass the full sorted queue for chapter auto-advance.
+    compose.onNodeWithContentDescription("Play 03 - The Siege.mp3").performClick()
+    assertEquals(2, playedIndex)
+    assertEquals(4, playedQueueSize)
+
+    // Clear filter restores all 4 rows.
+    compose.onNodeWithTag("torrent-file-search-clear").performClick()
+    compose.onNodeWithText("Audio files (4)").assertIsDisplayed()
+    compose.onNodeWithTag("torrent-file-row-0").assertIsDisplayed()
+  }
+
+  @Test
+  fun perFileDeleteDialogIsExplicitAndDistinctFromRemovingTorrent() {
+    val torrent = sampleTorrent()
+    var deletedIndices: Set<Int>? = null
+    var removedWholeBook = false
+
+    compose.setContent {
+      MaterialTheme {
+        TorrentDetailContent(
+          infoHash = torrent.infoHash,
+          torrent = torrent,
+          activePlaybackHash = torrent.infoHash,
+          activePlaybackFileIndex = 0,
+          preparingFileIndex = null,
+          deletingFileIndices = emptySet(),
+          errorMessage = null,
+          onDismissError = {},
+          onBack = {},
+          onToggleBookDownload = {},
+          onToggleFileDownload = { _, _ -> },
+          onPlayFile = { _, _ -> },
+          onDeleteLocalFiles = { deletedIndices = it },
+          onRemoveBook = { removedWholeBook = true },
+        )
+      }
+    }
+
+    // Downloaded and partially downloaded files show per-file delete; 0-byte file does not.
+    compose.onNodeWithTag("delete-file-0").assertIsDisplayed()
+    compose.onNodeWithTag("delete-file-1").assertIsDisplayed()
+    compose.onNodeWithTag("delete-file-2").assertDoesNotExist()
+    compose.onNodeWithTag("clear-offline-files").assertIsDisplayed()
+
+    compose.onNodeWithTag("delete-file-0").performClick()
+    compose.onNodeWithText("Delete local file?").assertIsDisplayed()
+    compose.onNodeWithText("This chapter is currently loaded — playback will stop before deleting the local file.")
+      .assertIsDisplayed()
+    compose.onNodeWithTag("confirm-delete-local-file").performClick()
+
+    assertEquals(setOf(0), deletedIndices)
+    assertFalse(removedWholeBook)
+  }
+
+  @Test
+  fun directAudioPerFileDeleteRemovesOnlyTargetFileAndPreservesBookAndReadAlong() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val dbName = "test_per_file_delete_${System.currentTimeMillis()}.db"
+    val db = TorrentDatabase(context, dbName)
+    val engine = DirectAudioEngine(context, db)
+    val bookId = "${TorrentUi.DIRECT_HTTP_PREFIX}perfiletest_${System.currentTimeMillis()}"
+    val bookDir = File(File(context.filesDir, "direct_audio"), bookId.removePrefix(TorrentUi.DIRECT_HTTP_PREFIX))
+
+    try {
+      val detail = AudioBookDetail(
+        title = "Helsreach Direct Test",
+        infoHash = bookId,
+        magnetUri = "",
+        source = AudioBookSource.HDAUDIOBOOKS,
+        directTracks = listOf(
+          DirectAudioTrack(0, "Chapter 1", "https://example.com/ch1.mp3", 16L),
+          DirectAudioTrack(1, "Chapter 2", "https://example.com/ch2.mp3", 16L),
+        ),
+      )
+      assertTrue(engine.addBook(detail).isSuccess)
+
+      // Seed local downloaded files for both chapters on disk.
+      bookDir.mkdirs()
+      val file0 = File(bookDir, "0000.mp3").apply { writeBytes(ByteArray(16) { 1 }) }
+      val part0 = File(bookDir, "0000.mp3.part").apply { writeBytes(ByteArray(4) { 2 }) }
+      val file1 = File(bookDir, "0001.mp3").apply { writeBytes(ByteArray(16) { 3 }) }
+      db.saveDirectTrackWanted(bookId, 0, true)
+      db.saveDirectTrackWanted(bookId, 1, true)
+      db.updateDirectTrackProgress(bookId, 0, 16L, 16L)
+      db.updateDirectTrackProgress(bookId, 1, 16L, 16L)
+      db.savePlaybackPosition(bookId, 0, 42_000L, 120_000L)
+
+      // Attach read-along book & synced timing to verify retention across local audio deletion.
+      val readAlongStore = ReadAlongStore(db)
+      val track0 = ReadAlongTrack(bookId, 0)
+      val storedBook = StoredReadAlongBook(
+        id = "$bookId:book",
+        book = EpubBook("Helsreach", "Aaron Dembski-Bowden", listOf(EpubChapter(1, "c1", "c1.xhtml", "Ch 1", "In the grim darkness.", 4))),
+        fileName = "helsreach.epub",
+      )
+      readAlongStore.attach(track0, storedBook, setOf(0, 1))
+      readAlongStore.saveWindow(track0, storedBook.id, 0L, 20_000L, listOf(TimedLine(101L, 1_000L, 3_000L, "")))
+
+      // Delete only chapter 0 locally.
+      val deleteResult = engine.deleteLocalFiles(bookId, setOf(0))
+      assertTrue(deleteResult.isSuccess)
+      assertEquals(20L, deleteResult.getOrThrow())
+
+      // Chapter 0 removed from disk; sibling chapter 1 completely untouched.
+      assertFalse(file0.exists())
+      assertFalse(part0.exists())
+      assertTrue(file1.exists())
+      assertEquals(16L, file1.length())
+
+      // Book remains in DB & engine state with chapter 0 reset and chapter 1 still downloaded.
+      assertNotNull(db.getTorrent(bookId))
+      val uiBook = engine.find(bookId)
+      assertNotNull(uiBook)
+      val ch0 = uiBook!!.audioFiles.first { it.index == 0 }
+      val ch1 = uiBook.audioFiles.first { it.index == 1 }
+      assertEquals(0L, ch0.downloadedBytes)
+      assertFalse(ch0.isWanted)
+      assertEquals(16L, ch0.size)
+      assertTrue(ch1.isDownloaded)
+      assertTrue(ch1.isWanted)
+
+      // Playback resume position and read-along book/timings are preserved!
+      assertEquals(42_000L, db.getPlaybackPosition(bookId, 0))
+      assertNotNull(readAlongStore.book(track0))
+      assertEquals(1, readAlongStore.timings(track0, storedBook.id).size)
+    } finally {
+      engine.shutdown()
+      bookDir.deleteRecursively()
+      db.close()
+      context.deleteDatabase(dbName)
+    }
+  }
+}

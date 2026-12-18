@@ -659,14 +659,59 @@ class PlaybackController(
 
   fun stop() {
     requestOwner?.cancel(); requestOwner = null; requestSequence++
+    activePlaybackJob?.cancel(); activePlaybackJob = null
     saveCurrentPosition()
     player.stop()
     player.clearMediaItems()
     currentTitle = ""
     currentSubtitle = ""
+    currentCoverUrl = null
     currentInfoHash = null
     currentFileIndex = -1
+    queue = emptyList()
+    queueIndex = -1
+    currentQueue.value = emptyList()
+    currentQueueIndex.value = -1
+    bookmarks.value = emptyList()
     lastError = null
+    publish()
+    updateTickState()
+  }
+
+  /**
+   * Stops active playback and releases audio analysis if the currently loaded track matches
+   * [infoHash] (and [fileIndices], when non-null).
+   *
+   * - When [fileIndices] is null (whole book removed), clears player and read-along state completely.
+   * - When [fileIndices] is specified (local audio file deleted while keeping the book), saves the
+   *   resume position and stops ExoPlayer cleanly while preserving track identity and resume metadata.
+   */
+  suspend fun stopIfMatching(infoHash: String, fileIndices: Set<Int>? = null) = withContext(Dispatchers.Main.immediate) {
+    if (currentInfoHash != infoHash) return@withContext
+    if (fileIndices == null) {
+      readAlong.clearBook(infoHash)
+      stop()
+      return@withContext
+    }
+    if (currentFileIndex !in fileIndices) return@withContext
+    requestOwner?.cancel(); requestOwner = null; requestSequence++
+    activePlaybackJob?.cancel(); activePlaybackJob = null
+    saveCurrentPosition()
+    val savedPos = player.currentPosition.coerceAtLeast(0L).takeIf { it > 0L } ?: _state.value.positionMs
+    val rawDur = player.duration
+    val savedDur = if (rawDur > 0L && rawDur != C.TIME_UNSET) rawDur else _state.value.durationMs
+    player.stop()
+    player.clearMediaItems()
+    readAlong.releaseAudioDecoder()
+    lastError = null
+    _state.value = _state.value.copy(
+      isPlaying = false,
+      isBuffering = false,
+      positionMs = savedPos,
+      durationMs = savedDur,
+      bufferedMs = 0L,
+      error = null,
+    )
     publish()
     updateTickState()
   }

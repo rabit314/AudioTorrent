@@ -222,6 +222,41 @@ class DirectAudioEngine(
     }
   }
 
+  suspend fun deleteLocalFiles(bookId: String, trackIndices: Set<Int>): Result<Long> = withContext(Dispatchers.IO) {
+    runCatching {
+      require(trackIndices.isNotEmpty()) { "Select at least one file to delete." }
+      var freedBytes = 0L
+      stateMutex.withLock {
+        val tracksByIndex = database.getDirectTracks(bookId).associateBy { it.trackIndex }
+        for (trackIndex in trackIndices) {
+          val key = bookId to trackIndex
+          downloadJobs.remove(key)?.cancel()
+          liveRates.remove(key)
+          database.saveDirectTrackWanted(bookId, trackIndex, false)
+          val local = trackFile(bookId, trackIndex)
+          if (local.exists()) {
+            val len = local.length().coerceAtLeast(0L)
+            if (local.delete()) freedBytes += len
+          }
+          val part = partFile(bookId, trackIndex)
+          if (part.exists()) {
+            val len = part.length().coerceAtLeast(0L)
+            if (part.delete()) freedBytes += len
+          }
+          val existingSize = tracksByIndex[trackIndex]?.sizeBytes ?: 0L
+          database.updateDirectTrackProgress(bookId, trackIndex, existingSize, 0L)
+        }
+        val dir = bookDir(bookId)
+        if (dir.isDirectory && dir.listFiles()?.isEmpty() == true) {
+          runCatching { dir.delete() }
+        }
+        errors.remove(bookId)
+      }
+      refresh()
+      freedBytes
+    }
+  }
+
   suspend fun removeBook(bookId: String, deleteFiles: Boolean) = withContext(Dispatchers.IO) {
     stateMutex.withLock {
       val keys = downloadJobs.keys.filter { it.first == bookId }

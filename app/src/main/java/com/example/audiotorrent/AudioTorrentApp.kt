@@ -65,10 +65,21 @@ class AppContainer(context: Context) {
   }
 
   suspend fun removeBook(id: String, deleteFiles: Boolean) {
+    playback.stopIfMatching(id, fileIndices = null)
     if (id.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
       directEngine.removeBook(id, deleteFiles)
     } else {
       engine.removeTorrent(id, deleteFiles)
+    }
+  }
+
+  suspend fun deleteLocalFiles(id: String, fileIndices: Set<Int>): Result<Long> {
+    if (fileIndices.isEmpty()) return Result.success(0L)
+    playback.stopIfMatching(id, fileIndices = fileIndices)
+    return if (id.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+      directEngine.deleteLocalFiles(id, fileIndices)
+    } else {
+      engine.deleteLocalFiles(id, fileIndices)
     }
   }
 

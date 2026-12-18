@@ -135,3 +135,52 @@ fun isAudioFile(name: String): Boolean {
   val ext = name.substringAfterLast('.', "").lowercase()
   return ext in AUDIO_EXTENSIONS
 }
+
+private val FILE_QUERY_WS_REGEX = Regex("\\s+")
+private val FILE_SEP_NORMALIZE_REGEX = Regex("[_\\-/\\\\]+")
+
+private fun normalizeForPhraseMatch(text: String): String =
+  FILE_SEP_NORMALIZE_REGEX.replace(text.lowercase(), " ").replace(FILE_QUERY_WS_REGEX, " ").trim()
+
+/**
+ * Filters a book/torrent's audio files case-insensitively across filename, directory, full path,
+ * chapter title, and `#trackNumber`, preserving the caller's existing sort order.
+ *
+ * When a multi-word query matches one or more files as a contiguous normalized phrase (e.g.
+ * `"disc 2"` matching `Disc 2/`), returns those exact phrase matches first so `"Disc 1/02..."`
+ * does not pollute results; otherwise falls back to whitespace-separated multi-token AND matching.
+ */
+fun filterTorrentFiles(files: List<AudioFile>, rawQuery: String): List<AudioFile> {
+  val trimmed = rawQuery.trim()
+  if (trimmed.isEmpty()) return files
+  val tokens = trimmed.lowercase().split(FILE_QUERY_WS_REGEX).filter { it.isNotEmpty() }
+  if (tokens.isEmpty()) return files
+
+  if (tokens.size > 1) {
+    val phrase = normalizeForPhraseMatch(trimmed)
+    if (phrase.isNotEmpty()) {
+      val phraseMatches = files.filter { file ->
+        phrase in normalizeForPhraseMatch(file.path) ||
+          phrase in normalizeForPhraseMatch(file.name) ||
+          (file.chapterTitle != null && phrase in normalizeForPhraseMatch(file.chapterTitle))
+      }
+      if (phraseMatches.isNotEmpty()) return phraseMatches
+    }
+  }
+
+  return files.filter { file ->
+    val trackTag = "#${file.index + 1}"
+    val nameLower = file.name.lowercase()
+    val dirLower = file.directory.lowercase()
+    val pathLower = file.path.lowercase()
+    val chapterLower = file.chapterTitle?.lowercase().orEmpty()
+    tokens.all { token ->
+      token in nameLower ||
+        token in dirLower ||
+        token in pathLower ||
+        (chapterLower.isNotEmpty() && token in chapterLower) ||
+        token == trackTag ||
+        (token.startsWith("#") && trackTag.startsWith(token))
+    }
+  }
+}
