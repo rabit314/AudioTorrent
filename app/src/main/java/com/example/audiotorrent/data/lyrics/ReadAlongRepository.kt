@@ -598,7 +598,7 @@ class ReadAlongRepository(
         if (error is CancellationException) throw error
         if (current(track, version) && request == lookupSequence) {
           val accessUrl = (error as? SiteAccessRequired)?.url
-          val autoPrompt = accessUrl != null && edition.provider in setOf(TextProvider.WELIB, TextProvider.ZLIBRARY)
+          val autoPrompt = renderedHtml == null && accessUrl != null && edition.provider in setOf(TextProvider.WELIB, TextProvider.ZLIBRARY)
           mutable.update {
             it.copy(
               searching = false,

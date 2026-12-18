@@ -115,6 +115,13 @@ class WeLibClient(
         ?: throw SiteAccessRequired(resolvedUrl, "Complete WeLib verification to download this edition.")
     }
 
+    if (downloadTarget.contains("/slow_download/", ignoreCase = true) ||
+      downloadTarget.contains("/fast_download/", ignoreCase = true) ||
+      downloadTarget.contains("/auto_download/", ignoreCase = true)
+    ) {
+      return downloadInterstitialOrBinary(downloadTarget, edition)
+    }
+
     return CatalogHttpHelpers.downloadBinaryFile(
       client = client,
       url = downloadTarget,
@@ -122,8 +129,47 @@ class WeLibClient(
       referer = edition.url,
       siteName = "WeLib",
       isAccessRequired = ::needsAccess,
-      accessFallbackUrl = downloadTarget.takeIf { it.contains("/slow_download/") } ?: edition.url,
+      accessFallbackUrl = edition.url,
     )
+  }
+
+  private fun downloadInterstitialOrBinary(targetUrl: String, edition: BookEdition): Triple<ByteArray, String, String> {
+    validateUrl(targetUrl)
+    client.newCall(CatalogHttpHelpers.browserRequest(targetUrl, referer = edition.url)).execute().use { response ->
+      val contentType = response.header("Content-Type").orEmpty()
+      val contentDisposition = response.header("Content-Disposition").orEmpty()
+      val finalUrl = response.request.url.toString()
+      val body = response.body ?: throw IOException("WeLib returned an empty download.")
+      if (contentType.contains("html", true)) {
+        val pageHtml = body.byteStream().use { BookImport.read(it, 2 * 1024 * 1024) }.toString(Charsets.UTF_8)
+        extractDirectFileLink(pageHtml, finalUrl)?.let { directUrl ->
+          return CatalogHttpHelpers.downloadBinaryFile(
+            client = client,
+            url = directUrl,
+            edition = edition,
+            referer = finalUrl,
+            siteName = "WeLib",
+            isAccessRequired = ::needsAccess,
+            accessFallbackUrl = edition.url,
+          )
+        }
+        throw SiteAccessRequired(edition.url, "Tap Read or Slow download in the WeLib browser to download.")
+      }
+      if (response.code in setOf(401, 403, 513)) throw SiteAccessRequired(edition.url)
+      if (!response.isSuccessful) {
+        throw IOException("Ebook download failed (${response.code}) from WeLib ($finalUrl).")
+      }
+      val bytes = body.byteStream().use { BookImport.read(it) }
+      return CatalogHttpHelpers.detectDownloadedBook(
+        bytes = bytes,
+        title = edition.title,
+        claimedFormat = edition.format,
+        contentType = contentType,
+        contentDisposition = contentDisposition,
+        siteName = "WeLib",
+        accessFallbackUrl = edition.url,
+      )
+    }
   }
 
   private fun page(url: String, referer: String? = null): Pair<String, String> {
@@ -217,6 +263,27 @@ class WeLibClient(
       val chosen = slow ?: auto ?: fast ?: return null
       val resolved = chosen.absUrl("href")
       return resolved.takeIf { runCatching { validateUrl(it) }.isSuccess }
+    }
+
+    fun extractDirectFileLink(html: String, baseUrl: String): String? {
+      val doc = Jsoup.parse(html, baseUrl)
+      val links = doc.select("a[href]")
+      for (el in links) {
+        val resolved = el.absUrl("href").trim()
+        if (resolved.isBlank()) continue
+        val parsed = runCatching { CatalogHttpHelpers.validateHttpsUrl(resolved) }.getOrNull() ?: continue
+        val path = parsed.encodedPath.lowercase(Locale.ROOT)
+        if (path.contains("/convert/") || path.contains("/slow_download/") || path.contains("/fast_download/") ||
+          path.contains("/auto_download/") || path.contains("/md5/") || path.contains("/verify_captcha")
+        ) continue
+        val text = el.text().trim().lowercase(Locale.ROOT)
+        val hasFileExt = path.endsWith(".epub") || path.endsWith(".pdf") || path.endsWith(".fb2") ||
+          path.endsWith(".fb2.zip") || path.endsWith(".txt")
+        val isDownloadNow = el.hasAttr("download") ||
+          (text.contains("download now") && !isAllowedHost(parsed.host))
+        if (hasFileExt || isDownloadNow) return resolved
+      }
+      return null
     }
 
     fun parseResults(html: String, baseUrl: String): List<BookEdition> {

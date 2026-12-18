@@ -376,4 +376,41 @@ class MultiSourceAndPdfTest {
     assertEquals("https://welib.gl/search?q=Obscure Book", gatedOutcome.accessUrl)
     assertFalse(gatedOutcome.complete)
   }
+
+  @Test fun htmlDownloadFallbackThrowsSiteAccessRequiredAndWeLibExtractsDirectFileLink() {
+    val fallbackUrl = "https://welib.gl/md5/3ae38c27d442b465abab58796dc4f4fb"
+    val thrown = assertThrows(SiteAccessRequired::class.java) {
+      CatalogHttpHelpers.detectDownloadedBook(
+        bytes = "<!doctype html><html><body>Please wait 30 seconds</body></html>".toByteArray(),
+        title = "Helsreach",
+        claimedFormat = "EPUB",
+        contentType = "text/html",
+        contentDisposition = "",
+        siteName = "WeLib",
+        accessFallbackUrl = fallbackUrl,
+      )
+    }
+    assertEquals(fallbackUrl, thrown.url)
+
+    val readyPage = """
+      <html><body>
+        <a href="/slow_download/3ae38c27d442b465abab58796dc4f4fb/0/1">Other mirror</a>
+        <a href="https://cdn.example.net/books/helsreach.epub">Download now</a>
+      </body></html>
+    """.trimIndent()
+    assertEquals(
+      "https://cdn.example.net/books/helsreach.epub",
+      WeLibClient.extractDirectFileLink(readyPage, "https://welib.gl/slow_download/3ae38c27d442b465abab58796dc4f4fb/0/0"),
+    )
+
+    val countdownPage = """
+      <html><body>
+        <p>Please wait 45 seconds before downloading.</p>
+        <a href="/md5/3ae38c27d442b465abab58796dc4f4fb">Back</a>
+      </body></html>
+    """.trimIndent()
+    assertNull(
+      WeLibClient.extractDirectFileLink(countdownPage, "https://welib.gl/slow_download/3ae38c27d442b465abab58796dc4f4fb/0/0"),
+    )
+  }
 }

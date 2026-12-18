@@ -215,7 +215,7 @@ object CatalogHttpHelpers {
         if (isAccessRequired(response.code, page)) {
           throw SiteAccessRequired(accessFallbackUrl, "$siteName blocked direct app download. Try site access, or open in Browser and Import.")
         }
-        throw IOException("$siteName returned a web page instead of an ebook. Open site access or Browser and Import.")
+        throw SiteAccessRequired(accessFallbackUrl, "$siteName returned a web page instead of an ebook. Tap Read or Download in site access.")
       }
       if (response.code in setOf(401, 403, 513)) throw SiteAccessRequired(accessFallbackUrl)
       if (!response.isSuccessful) {
@@ -244,7 +244,7 @@ object CatalogHttpHelpers {
       if (isChallengeHtml(200, bytes.take(8192).toByteArray().toString(Charsets.UTF_8))) {
         throw SiteAccessRequired(accessFallbackUrl)
       }
-      throw IOException("$siteName returned an HTML page instead of a book file.")
+      throw SiteAccessRequired(accessFallbackUrl, "$siteName returned a web page instead of an ebook. Tap Read or Download in site access.")
     }
     val safeStem = title.trim().replace(FILENAME_CLEAN_REGEX, " ").replace(Regex("\\s+"), " ").trim()
       .take(100).ifBlank { "book" }
