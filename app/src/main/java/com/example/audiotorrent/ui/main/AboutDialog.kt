@@ -68,8 +68,21 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.5.0-beta (Build 6)",
+    subtitle = "Current · Direct Streaming, Paired Themes & Expanded Book Sources",
+    highlights = listOf(
+      "New HDAudiobooks source for direct streaming and offline chapter or full-book downloads — no torrent required.",
+      "Updated homepage Discover shelf lets you switch between AudiobookBay, HDAudiobooks, and LibriVox with source-aware browsing.",
+      "10 paired Light & Dark themes (including Dark Forest), accent color choices, Pure Black (OLED) mode, and text contrast options.",
+      "WeLib and Z-Library are available alongside Project Gutenberg and LibGen when finding book text, with smoother in-app sign-in and verification prompts.",
+      "Improved read-along sync accuracy with fewer gaps, and attached book text stays linked as you move between chapters.",
+      "Delete individual downloaded files to free up storage without removing the book, plus quick search inside any book's file list.",
+      "Added a search bar clear button and tidier recent-search chips.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.4.0-beta (Build 5)",
-    subtitle = "Current · Whole-App Themes, UI Polish, Performance & Read-Along Overhaul",
+    subtitle = "Nov 27, 2026 · Whole-App Themes, UI Polish, Performance & Read-Along Overhaul",
     highlights = listOf(
       "System-wide Material 3 theme engine (Black & Blue, Kindle Paper, Warm Sepia, Soft Sage, OLED Midnight) with adaptive light/dark system bars.",
       "Swipe-first Cover/Text player, streamlined single-row reader header with T-settings menu, and unified Correct sync tools.",

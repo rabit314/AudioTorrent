@@ -190,7 +190,7 @@ class ReaderPreferencesUiTest {
     compose.onNodeWithText("v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})").assertIsDisplayed()
     compose.onNodeWithText("GitHub").assertIsDisplayed()
     compose.onNodeWithText("Changelog").performClick()
-    compose.onNodeWithText("v0.4.0-beta (Build 5)").assertIsDisplayed()
+    compose.onNodeWithText("v0.5.0-beta (Build 6)").assertIsDisplayed()
     compose.onNodeWithText("GitHub Releases").assertIsDisplayed()
   }
 }
