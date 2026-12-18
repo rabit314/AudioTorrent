@@ -34,4 +34,51 @@ class NarrationCoverageTest {
     assertEquals(listOf(1L, 3L), NarrationMatcher(lines).align(words(lines[0].text + " " + lines[2].text)).map { it.id })
     assertTrue(NarrationMatcher(listOf(lines[0])).align(words("moved slowly across the quiet water")).isEmpty())
   }
+
+  @Test fun contractionsNumbersAndMinorProperNounTyposKeepSyncContinuous() {
+    val lines = listOf(
+      sentence(1, "Grimaldus didn't hesitate when 20 armoured warriors stepped forward."),
+      sentence(2, "He'd sworn to hold Helsreach against the coming storm."),
+    )
+    val spoken = words(
+      "Grimoldus did not hesitate when twenty armored warriors stepped forward " +
+        "He would sworn to hold Helsrech against the coming storm"
+    )
+    val matched = NarrationMatcher(lines).align(spoken)
+    assertEquals(listOf(1L, 2L), matched.map { it.id })
+    assertTrue(matched[0].endTimeMs < matched[1].startTimeMs)
+  }
+
+  @Test fun interiorSentencesRecoverWhenWhisperDropsBoundaryWordsInContinuousPassage() {
+    val lines = listOf(
+      sentence(1, "The iron gates shuddered beneath the heavy artillery barrage."),
+      sentence(2, "Soldiers rushed along the rain slick battlements with rifles raised."),
+      sentence(3, "Smoke drifted across the courtyard and hid the broken banners."),
+      sentence(4, "A distant horn echoed through the darkened city streets."),
+    )
+    // Sentence 2 loses its first word ("Soldiers"), Sentence 3 loses its last word ("banners").
+    val spoken = words(
+      "The iron gates shuddered beneath the heavy artillery barrage " +
+        "rushed along the rain slick battlements with rifles raised " +
+        "Smoke drifted across the courtyard and hid the broken " +
+        "A distant horn echoed through the darkened city streets"
+    )
+    val matched = NarrationMatcher(lines).align(spoken)
+    assertEquals(listOf(1L, 2L, 3L, 4L), matched.map { it.id })
+    for (i in 0 until matched.lastIndex) {
+      assertTrue("Timings must remain monotonic at $i", matched[i].endTimeMs <= matched[i + 1].startTimeMs)
+    }
+  }
+
+  @Test fun consecutiveShortDialogueLinesAnchorInsideConfidentParagraph() {
+    val lines = listOf(
+      sentence(1, "The officer peered over the crumbling parapet into the fog."),
+      sentence(2, "Wait."),
+      sentence(3, "Hold fire!"),
+      sentence(4, "Nobody moved until the shadow stepped into the lantern light."),
+    )
+    val spoken = words(lines.joinToString(" ") { it.text })
+    val matched = NarrationMatcher(lines).align(spoken)
+    assertEquals(listOf(1L, 2L, 3L, 4L), matched.map { it.id })
+  }
 }

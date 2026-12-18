@@ -71,6 +71,57 @@ class ReadAlongCoreTest {
     assertEquals(setOf(2, 5), ReadAlongText.defaultTracks(files, 2))
   }
 
+  @Test fun titledNumberedChaptersAndMultiDiscFoldersPreserveBookAcrossChapters() {
+    val titled = listOf(
+      audio(0, "Helsreach/01 - Prologue.mp3"),
+      audio(1, "Helsreach/02 - Chapter One - The Dock.mp3"),
+      audio(2, "Helsreach/03 - Epilogue.mp3"),
+    )
+    assertEquals(setOf(0, 1, 2), ReadAlongText.defaultTracks(titled, 0))
+    assertEquals(setOf(0, 1, 2), ReadAlongText.defaultTracks(titled, 1))
+
+    val prefixed = listOf(
+      audio(10, "Helsreach/Helsreach - 01.mp3"),
+      audio(11, "Helsreach/Helsreach - 02.mp3"),
+      audio(12, "Helsreach/Helsreach - 03.mp3"),
+    )
+    assertEquals(setOf(10, 11, 12), ReadAlongText.defaultTracks(prefixed, 10))
+
+    val multiDisc = listOf(
+      audio(20, "Helsreach/CD 1/01 - Intro.mp3"),
+      audio(21, "Helsreach/CD 1/02 - The Siege.mp3"),
+      audio(22, "Helsreach/CD 2/01 - The Wall.mp3"),
+      audio(23, "Other Book/01.mp3"),
+    )
+    assertEquals(setOf(20, 21, 22), ReadAlongText.defaultTracks(multiDisc, 20))
+  }
+
+  @Test fun gapInterpolationNeverMutatesRealTimingsAndChecksSpeechPace() {
+    val sentences = listOf(
+      BookSentence(1L, 1, "Ch 1", "First anchored sentence right here."),
+      BookSentence(2L, 1, "Ch 1", "Missed middle sentence with six words."),
+      BookSentence(3L, 1, "Ch 1", "Another missed sentence with six words."),
+      BookSentence(4L, 1, "Ch 1", "Final anchored sentence right after."),
+    )
+    val counts = IntArray(sentences.size) { ReadAlongText.tokens(sentences[it].text).size }
+    val real = linkedMapOf(
+      1L to TimedLine(1L, 0L, 2_000L, ""),
+      4L to TimedLine(4L, 8_000L, 10_000L, ""),
+    )
+    val derived = ReadAlongRepository.computeInterpolatedGaps(sentences, counts, real)
+    assertEquals(2, real.size) // Real acoustic timings map must never be polluted by guesses.
+    assertTrue(2L in derived && 3L in derived)
+    assertTrue(derived.getValue(2L).startTimeMs >= 2_000L)
+    assertTrue(derived.getValue(3L).endTimeMs <= 8_000L)
+
+    // Unrealistic pace (12 words squeezed into 500ms = 24 words/sec -> likely omitted text) must NOT interpolate.
+    val omittedGap = linkedMapOf(
+      1L to TimedLine(1L, 0L, 2_000L, ""),
+      4L to TimedLine(4L, 2_500L, 4_500L, ""),
+    )
+    assertTrue(ReadAlongRepository.computeInterpolatedGaps(sentences, counts, omittedGap).isEmpty())
+  }
+
   @Test fun correctionIsAppliedOnceToSelectionAndSeeking() {
     val line = TimedLine(1, 90_000, 95_000, "At a page boundary.")
     assertEquals(5_000, ReadAlongTimeline.calibration(line, 95_000))

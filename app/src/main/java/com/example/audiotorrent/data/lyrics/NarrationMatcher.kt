@@ -1,5 +1,7 @@
 package com.example.audiotorrent.data.lyrics
 
+import kotlin.math.abs
+
 /** Local sequence alignment of recognized words to the original book, never generated book text. */
 class NarrationMatcher(private val sentences: List<BookSentence>) {
   private data class Token(val value: String, val sentence: Int, val within: Int)
@@ -8,7 +10,7 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
   private val sentenceFirstToken = IntArray(sentences.size) { -1 }
   private val tokens: List<Token> = buildList {
     sentences.forEachIndexed { index, sentence ->
-      val parsed = ReadAlongText.tokens(sentence.text)
+      val parsed = normalizeTokens(ReadAlongText.tokens(sentence.text))
       sentenceTokenCounts[index] = parsed.size
       if (parsed.isNotEmpty()) sentenceFirstToken[index] = size
       parsed.forEachIndexed { within, word -> add(Token(word, index, within)) }
@@ -20,16 +22,23 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
 
   fun align(recognized: List<SpeechWord>, hintSentence: Int? = null): List<TimedLine> {
     val words = recognized.flatMap { word ->
-      val parts = ReadAlongText.tokens(word.text)
-      parts.mapIndexed { i, text -> SpeechWord(text, word.startMs + (word.endMs - word.startMs) * i / parts.size, word.startMs + (word.endMs - word.startMs) * (i + 1) / parts.size) }
-    }.filter { it.endMs > it.startMs }.take(400)
+      val parts = normalizeTokens(ReadAlongText.tokens(word.text))
+      if (parts.isEmpty()) emptyList()
+      else parts.mapIndexed { i, text ->
+        SpeechWord(
+          text,
+          word.startMs + (word.endMs - word.startMs) * i / parts.size,
+          word.startMs + (word.endMs - word.startMs) * (i + 1) / parts.size,
+        )
+      }
+    }.filter { it.endMs > it.startMs }.take(600)
     if (words.size < 6 || tokens.isEmpty()) return emptyList()
 
     val preferred = hintSentence?.takeIf { it in sentences.indices }?.let { sentenceFirstToken[it] }?.takeIf { it >= 0 }
 
     // Fast path: when anchored by an active/previous sentence, align locally first without scanning whole book trigrams.
     val localBest = preferred?.let { center ->
-      alignWindow(words, (center - 100).coerceAtLeast(0), (center + words.size + 180).coerceAtMost(tokens.size), preferred)
+      alignWindow(words, (center - 140).coerceAtLeast(0), (center + words.size + 260).coerceAtMost(tokens.size), preferred)
     }
     val best = if (localBest != null && localBest.size >= maxOf(8, words.size / 3)) {
       localBest
@@ -43,42 +52,127 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
           votes[bucket] = (votes[bucket] ?: 0) + 1
         }
       }
-      val candidates = votes.entries.sortedByDescending { it.value }.take(4).map { it.key * 20 }.toMutableList()
+      val candidates = votes.entries.sortedByDescending { it.value }.take(6).map { it.key * 20 }.toMutableList()
       preferred?.let { candidates.add(0, it) }
       if (candidates.isEmpty()) return emptyList()
       candidates.map { center ->
         if (center == preferred && localBest != null) localBest
-        else alignWindow(words, (center - 80).coerceAtLeast(0), (center + words.size + 120).coerceAtMost(tokens.size), preferred)
+        else alignWindow(words, (center - 100).coerceAtLeast(0), (center + words.size + 160).coerceAtMost(tokens.size), preferred)
       }.maxByOrNull { matches ->
-        matches.size * 10_000 - (hintSentence?.let { hint -> matches.firstOrNull()?.let { kotlin.math.abs(tokens[it.second].sentence - hint) } } ?: 0)
+        matches.size * 10_000 - (hintSentence?.let { hint -> matches.firstOrNull()?.let { abs(tokens[it.second].sentence - hint) } } ?: 0)
       } ?: return emptyList()
     }
     if (best.size < 6) return emptyList()
+
     val groups = best.groupBy { tokens[it.second].sentence }
-    fun complete(index: Int, pairs: List<Pair<Int, Int>>): Boolean {
+    fun strictComplete(index: Int, pairs: List<Pair<Int, Int>>): Boolean {
       val count = sentenceTokenCounts[index]
       val covered = pairs.map { tokens[it.second].within }.toSet()
-      return count >= 3 && 0 in covered && count - 1 in covered && covered.size.toDouble() / count >= 0.72
+      return count >= 3 && 0 in covered && count - 1 in covered && covered.size.toDouble() / count >= 0.70
     }
-    val confident = groups.filter { (index, pairs) -> complete(index, pairs) }.keys
-    return groups.mapNotNull { (sentenceIndex, pairs) ->
-      val tokenCount = sentenceTokenCounts[sentenceIndex]
+
+    val matchedSentenceOrder = groups.keys.sorted()
+    val strictConfident = groups.filter { (index, pairs) -> strictComplete(index, pairs) }.keys
+
+    // Interior-anchored recovery: when a sentence is bracketed inside a continuous aligned passage
+    // (preceding/following words in the same chapter align right next to it), recover it even if
+    // Whisper dropped or misheard the first or last boundary word.
+    val interiorRecovered = LinkedHashMap<Int, Pair<Long, Long>>()
+    for (pos in matchedSentenceOrder.indices) {
+      val sentenceIndex = matchedSentenceOrder[pos]
+      if (sentenceIndex in strictConfident) continue
+      val pairs = groups.getValue(sentenceIndex)
+      val count = sentenceTokenCounts[sentenceIndex]
+      if (count < 3) continue
       val covered = pairs.map { tokens[it.second].within }.toSet()
-      // Require the first word and most of the sentence; partial boundaries stay untimed.
-      val anchoredShort = tokenCount in 1..2 && covered.size == tokenCount && confident.any { neighbor ->
-        if (kotlin.math.abs(neighbor - sentenceIndex) != 1 || sentences[neighbor].chapterIndex != sentences[sentenceIndex].chapterIndex) false
-        else {
-          val adjacent = groups.getValue(neighbor)
-          val before = if (neighbor < sentenceIndex) adjacent.last().first else pairs.last().first
-          val after = if (neighbor < sentenceIndex) pairs.first().first else adjacent.first().first
-          after - before in 1..3 && words[after].startMs - words[before].endMs in -500L..2000L
+      val minMatched = if (count >= 5) 3 else 2
+      if (covered.size < minMatched || covered.size.toDouble() / count < 0.55) continue
+
+      val firstWithin = tokens[pairs.first().second].within
+      val lastWithin = tokens[pairs.last().second].within
+      val missedStart = firstWithin
+      val missedEnd = (count - 1 - lastWithin).coerceAtLeast(0)
+
+      val prevIdx = matchedSentenceOrder.getOrNull(pos - 1)
+      val nextIdx = matchedSentenceOrder.getOrNull(pos + 1)
+      val prevPairs = prevIdx?.takeIf {
+        sentences[it].chapterIndex == sentences[sentenceIndex].chapterIndex && sentenceIndex - it in 1..2
+      }?.let { groups[it] }
+      val nextPairs = nextIdx?.takeIf {
+        sentences[it].chapterIndex == sentences[sentenceIndex].chapterIndex && it - sentenceIndex in 1..2
+      }?.let { groups[it] }
+
+      val startAnchored = missedStart == 0 || (
+        prevPairs != null &&
+          missedStart <= 3 &&
+          (pairs.first().first - prevPairs.last().first) in 1..(missedStart + 4) &&
+          (words[pairs.first().first].startMs - words[prevPairs.last().first].endMs) in -500L..4_000L
+        )
+      val endAnchored = missedEnd == 0 || (
+        nextPairs != null &&
+          missedEnd <= 3 &&
+          (nextPairs.first().first - pairs.last().first) in 1..(missedEnd + 4) &&
+          (words[nextPairs.first().first].startMs - words[pairs.last().first].endMs) in -500L..4_000L
+        )
+
+      if (!startAnchored || !endAnchored) continue
+
+      val startMs = if (missedStart == 0) {
+        words[pairs.first().first].startMs
+      } else {
+        val prevWordIdx = prevPairs!!.last().first
+        val estWordIdx = (pairs.first().first - missedStart).coerceIn(prevWordIdx + 1, pairs.first().first)
+        maxOf(words[prevWordIdx].endMs, words[estWordIdx].startMs)
+      }
+      val endMs = if (missedEnd == 0) {
+        words[pairs.last().first].endMs
+      } else {
+        val nextWordIdx = nextPairs!!.first().first
+        val estWordIdx = (pairs.last().first + missedEnd).coerceIn(pairs.last().first, nextWordIdx - 1)
+        minOf(words[nextWordIdx].startMs, words[estWordIdx].endMs)
+      }
+      if (endMs > startMs) {
+        interiorRecovered[sentenceIndex] = startMs to endMs
+      }
+    }
+
+    val confident = HashSet<Int>(strictConfident.size + interiorRecovered.size).apply {
+      addAll(strictConfident)
+      addAll(interiorRecovered.keys)
+    }
+
+    // Iteratively anchor short 1..2-token sentences (e.g. dialogue "Wait." "No!") next to confident neighbors.
+    var addedShort = true
+    while (addedShort) {
+      addedShort = false
+      for ((sentenceIndex, pairs) in groups) {
+        if (sentenceIndex in confident) continue
+        val tokenCount = sentenceTokenCounts[sentenceIndex]
+        val covered = pairs.map { tokens[it.second].within }.toSet()
+        if (tokenCount !in 1..2 || covered.size != tokenCount) continue
+        val anchored = confident.any { neighbor ->
+          if (abs(neighbor - sentenceIndex) != 1 || sentences[neighbor].chapterIndex != sentences[sentenceIndex].chapterIndex) false
+          else {
+            val adjacent = groups.getValue(neighbor)
+            val before = if (neighbor < sentenceIndex) adjacent.last().first else pairs.last().first
+            val after = if (neighbor < sentenceIndex) pairs.first().first else adjacent.first().first
+            after - before in 1..3 && words[after].startMs - words[before].endMs in -500L..2000L
+          }
+        }
+        if (anchored) {
+          confident.add(sentenceIndex)
+          addedShort = true
         }
       }
-      if (!complete(sentenceIndex, pairs) && !anchoredShort) return@mapNotNull null
-      val first = words[pairs.first().first]
-      val last = words[pairs.last().first]
-      if (last.endMs <= first.startMs) return@mapNotNull null
-      TimedLine(sentences[sentenceIndex].id, first.startMs, last.endMs, sentences[sentenceIndex].text)
+    }
+
+    return groups.mapNotNull { (sentenceIndex, pairs) ->
+      if (sentenceIndex !in confident) return@mapNotNull null
+      val bounds = interiorRecovered[sentenceIndex]
+      val startMs = bounds?.first ?: words[pairs.first().first].startMs
+      val endMs = bounds?.second ?: words[pairs.last().first].endMs
+      if (endMs <= startMs) return@mapNotNull null
+      TimedLine(sentences[sentenceIndex].id, startMs, endMs, sentences[sentenceIndex].text)
     }.sortedBy { it.startTimeMs }
   }
 
@@ -87,18 +181,28 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
     val width = to - from + 1
     val scores = Array(words.size + 1) { IntArray(width) }
     var best = 0; var bi = 0; var bj = 0
-    for (i in 1..words.size) for (j in 1 until width) {
-      val score = maxOf(0, scores[i - 1][j - 1] + if (words[i - 1].text == tokens[from + j - 1].value) 3 else -3,
-        scores[i - 1][j] - 2, scores[i][j - 1] - 2)
-      scores[i][j] = score
-      if (score > best || (score == best && preferred != null && kotlin.math.abs(from + j - i - preferred) < kotlin.math.abs(from + bj - bi - preferred))) { best = score; bi = i; bj = j }
+    for (i in 1..words.size) {
+      val w = words[i - 1].text
+      val prevRow = scores[i - 1]
+      val curRow = scores[i]
+      for (j in 1 until width) {
+        val diag = prevRow[j - 1] + tokenScore(w, tokens[from + j - 1].value)
+        val score = maxOf(0, diag, prevRow[j] - 2, curRow[j - 1] - 2)
+        curRow[j] = score
+        if (score > best || (score == best && preferred != null && abs(from + j - i - preferred) < abs(from + bj - bi - preferred))) {
+          best = score; bi = i; bj = j
+        }
+      }
     }
     val pairs = ArrayList<Pair<Int, Int>>()
     var i = bi; var j = bj
     while (i > 0 && j > 0 && scores[i][j] > 0) {
-      val same = words[i - 1].text == tokens[from + j - 1].value
+      val matchScore = tokenScore(words[i - 1].text, tokens[from + j - 1].value)
       when (scores[i][j]) {
-        scores[i - 1][j - 1] + if (same) 3 else -3 -> { if (same) pairs += (i - 1) to (from + j - 1); i--; j-- }
+        scores[i - 1][j - 1] + matchScore -> {
+          if (matchScore > 0) pairs += (i - 1) to (from + j - 1)
+          i--; j--
+        }
         scores[i - 1][j] - 2 -> i--
         else -> j--
       }
@@ -118,4 +222,117 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
   }
 
   private fun key(a: String, b: String, c: String) = "$a\u0001$b\u0001$c"
+
+  companion object {
+    private val CONTRACTIONS = mapOf(
+      "don't" to listOf("do", "not"),
+      "doesn't" to listOf("does", "not"),
+      "didn't" to listOf("did", "not"),
+      "can't" to listOf("cannot"),
+      "won't" to listOf("will", "not"),
+      "isn't" to listOf("is", "not"),
+      "aren't" to listOf("are", "not"),
+      "wasn't" to listOf("was", "not"),
+      "weren't" to listOf("were", "not"),
+      "hasn't" to listOf("has", "not"),
+      "haven't" to listOf("have", "not"),
+      "hadn't" to listOf("had", "not"),
+      "couldn't" to listOf("could", "not"),
+      "wouldn't" to listOf("would", "not"),
+      "shouldn't" to listOf("should", "not"),
+      "mustn't" to listOf("must", "not"),
+      "i'm" to listOf("i", "am"),
+      "you're" to listOf("you", "are"),
+      "we're" to listOf("we", "are"),
+      "they're" to listOf("they", "are"),
+      "i've" to listOf("i", "have"),
+      "you've" to listOf("you", "have"),
+      "we've" to listOf("we", "have"),
+      "they've" to listOf("they", "have"),
+      "i'll" to listOf("i", "will"),
+      "you'll" to listOf("you", "will"),
+      "he'll" to listOf("he", "will"),
+      "she'll" to listOf("she", "will"),
+      "we'll" to listOf("we", "will"),
+      "they'll" to listOf("they", "will"),
+      "it'll" to listOf("it", "will"),
+      "i'd" to listOf("i", "would"),
+      "you'd" to listOf("you", "would"),
+      "he'd" to listOf("he", "would"),
+      "she'd" to listOf("she", "would"),
+      "we'd" to listOf("we", "would"),
+      "they'd" to listOf("they", "would"),
+      "it's" to listOf("it", "is"),
+      "that's" to listOf("that", "is"),
+      "there's" to listOf("there", "is"),
+      "he's" to listOf("he", "is"),
+      "she's" to listOf("she", "is"),
+      "what's" to listOf("what", "is"),
+      "who's" to listOf("who", "is"),
+      "let's" to listOf("let", "us"),
+    )
+
+    private val NUMBER_WORDS = mapOf(
+      "0" to "zero", "1" to "one", "2" to "two", "3" to "three", "4" to "four",
+      "5" to "five", "6" to "six", "7" to "seven", "8" to "eight", "9" to "nine",
+      "10" to "ten", "11" to "eleven", "12" to "twelve", "13" to "thirteen", "14" to "fourteen",
+      "15" to "fifteen", "16" to "sixteen", "17" to "seventeen", "18" to "eighteen", "19" to "nineteen",
+      "20" to "twenty", "30" to "thirty", "40" to "forty", "50" to "fifty",
+      "60" to "sixty", "70" to "seventy", "80" to "eighty", "90" to "ninety",
+      "100" to "hundred", "1000" to "thousand",
+    )
+
+    internal fun normalizeTokens(raw: List<String>): List<String> {
+      if (raw.isEmpty()) return emptyList()
+      val out = ArrayList<String>(raw.size)
+      for (tok in raw) {
+        val expanded = CONTRACTIONS[tok]
+        if (expanded != null) {
+          out.addAll(expanded)
+        } else {
+          out.add(NUMBER_WORDS[tok] ?: tok)
+        }
+      }
+      return out
+    }
+
+    internal fun tokenScore(a: String, b: String): Int {
+      if (a == b) return 3
+      val la = a.length
+      val lb = b.length
+      if (la < 5 || lb < 5) return -3
+      val maxDist = if (minOf(la, lb) >= 8) 2 else 1
+      if (abs(la - lb) > maxDist) return -3
+      if (a[0] != b[0] && a[la - 1] != b[lb - 1]) return -3
+      return if (editDistanceAtMost(a, b, maxDist)) 2 else -3
+    }
+
+    private fun editDistanceAtMost(a: String, b: String, maxDist: Int): Boolean {
+      val m = a.length
+      val n = b.length
+      var prev = IntArray(n + 1) { it }
+      var curr = IntArray(n + 1)
+      for (i in 1..m) {
+        val from = (i - maxDist).coerceAtLeast(1)
+        val to = (i + maxDist).coerceAtMost(n)
+        curr[0] = i
+        var rowMin = i
+        if (from > 1) curr[from - 1] = maxDist + 1
+        for (j in from..to) {
+          val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+          val best = minOf(
+            prev[j] + 1,
+            curr[j - 1] + 1,
+            prev[j - 1] + cost,
+          )
+          curr[j] = best
+          if (best < rowMin) rowMin = best
+        }
+        if (to < n) curr[to + 1] = maxDist + 1
+        if (rowMin > maxDist) return false
+        val tmp = prev; prev = curr; curr = tmp
+      }
+      return prev[n] <= maxDist
+    }
+  }
 }

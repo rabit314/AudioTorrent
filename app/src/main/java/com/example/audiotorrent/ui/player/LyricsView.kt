@@ -242,6 +242,15 @@ fun LyricsView(
     }
   }
   LaunchedEffect(state.bookId, state.trackIndices) { if (state.trackIndices.isNotEmpty()) selectedTracks = state.trackIndices }
+  LaunchedEffect(state.track, state.phase, state.bookId, audioFiles) {
+    val track = state.track ?: return@LaunchedEffect
+    if (state.phase == ReadAlongPhase.EMPTY && state.bookId == null && audioFiles.size > 1) {
+      val siblingTracks = ReadAlongText.defaultTracks(audioFiles, track.fileIndex)
+      if (siblingTracks.size > 1) {
+        repository.inheritSiblingBookIfNeeded(siblingTracks)
+      }
+    }
+  }
   LaunchedEffect(dragged) { if (dragged) following = false }
   LaunchedEffect(state.correction.phase, state.correction.event) {
     if (state.correction.phase == SyncCorrectionPhase.APPLIED && handledCorrectionEvent != state.correction.event) {

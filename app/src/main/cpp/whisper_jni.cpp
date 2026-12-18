@@ -153,7 +153,7 @@ jobjectArray runTranscribe(
     params.token_timestamps = true;
     params.max_len = 0;
     params.split_on_word = false;
-    params.max_tokens = 128;
+    params.max_tokens = 384;
     params.suppress_blank = true;
     params.suppress_nst = true;
     params.temperature = 0.0f;

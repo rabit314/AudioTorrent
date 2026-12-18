@@ -58,6 +58,52 @@ class ReadAlongStore(private val database: TorrentDatabase) {
     buildSet { while (c.moveToNext()) add(c.getInt(0)) }
   }
 
+  /**
+   * Finds a unique non-script companion book already attached to any of [siblingFileIndices] in
+   * the same torrent, so navigating across chapters preserves the user's added book text.
+   */
+  fun findUniqueNarrationBookForTracks(infoHash: String, siblingFileIndices: Set<Int>): StoredReadAlongBook? {
+    if (siblingFileIndices.isEmpty()) return null
+    val db = database.readableDatabase
+    val placeholders = siblingFileIndices.joinToString(",") { "?" }
+    val args = arrayOf(infoHash, TextSyncSource.WHISPER_SCRIPT.name) + siblingFileIndices.map { it.toString() }.toTypedArray()
+    val bookIds = db.rawQuery(
+      "SELECT DISTINCT b.id, b.title, b.author, b.isbn, b.file_name, b.source " +
+        "FROM readalong_books b " +
+        "JOIN readalong_tracks t ON t.book_id = b.id " +
+        "WHERE t.info_hash = ? AND b.source != ? AND t.file_index IN ($placeholders)",
+      args,
+    ).use { c ->
+      buildList {
+        while (c.moveToNext()) {
+          add(arrayOf(c.getString(0), c.getString(1), c.getString(2), c.getString(3), c.getString(4), c.getString(5)))
+        }
+      }
+    }
+    if (bookIds.size != 1) return null
+    val row = bookIds.single()
+    val chapters = db.query("readalong_chapters", null, "book_id=?", arrayOf(row[0]), null, null, "chapter_index ASC").use { c ->
+      buildList {
+        while (c.moveToNext()) add(EpubChapter(
+          c.getInt(c.getColumnIndexOrThrow("chapter_index")), c.getString(c.getColumnIndexOrThrow("chapter_id")),
+          c.getString(c.getColumnIndexOrThrow("href")), c.getString(c.getColumnIndexOrThrow("title")),
+          c.getString(c.getColumnIndexOrThrow("content")), c.getInt(c.getColumnIndexOrThrow("word_count")),
+        ))
+      }
+    }
+    return StoredReadAlongBook(row[0], EpubBook(row[1], row[2] ?: "Unknown Author", chapters, row[3]), row[4], TextSyncSource.valueOf(row[5]))
+  }
+
+  fun linkTrackToBook(track: ReadAlongTrack, bookId: String) {
+    val db = database.writableDatabase
+    db.insertWithOnConflict("readalong_tracks", null, ContentValues().apply {
+      put("info_hash", track.infoHash)
+      put("file_index", track.fileIndex)
+      put("book_id", bookId)
+      put("offset_ms", 0L)
+    }, SQLiteDatabase.CONFLICT_IGNORE)
+  }
+
   fun setTrackSelection(track: ReadAlongTrack, bookId: String, indices: Set<Int>) {
     val db = database.writableDatabase
     db.beginTransaction()

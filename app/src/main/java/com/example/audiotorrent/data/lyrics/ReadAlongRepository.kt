@@ -71,11 +71,16 @@ class ReadAlongRepository(
   private var recoveryAction: (() -> Unit)? = null
   private var source: StoredReadAlongBook? = null
   private var sentences: List<BookSentence> = emptyList()
+  private var sentenceIndexById = HashMap<Long, Int>()
   private var sentenceTokenCounts = IntArray(0)
   private var cachedParagraphs: List<ReaderParagraph> = emptyList()
   private var cachedWindows: MutableList<LongRange> = ArrayList()
   private var matcher: NarrationMatcher? = null
+  /** Strictly acoustic/persisted timings; interpolated display gaps never enter this map. */
   private var timings = LinkedHashMap<Long, TimedLine>()
+  private var lastNarrationWindowEndMs = -1L
+  private var lastNarrationTailWords: List<SpeechWord> = emptyList()
+  private val explicitlyDetachedTracks = HashSet<ReadAlongTrack>()
   private var positionMs = 0L
   private var durationMs = 0L
   private var playbackSpeed = 1.0f
@@ -126,8 +131,9 @@ class ReadAlongRepository(
     loadJob?.cancel(); importJob?.cancel(); analysisJob?.cancel(); lookupJob?.cancel(); bufferRetryJob?.cancel()
     decoder.release()
     pendingDownload = null
-    source = null; sentences = emptyList(); sentenceTokenCounts = IntArray(0); cachedParagraphs = emptyList()
+    source = null; sentences = emptyList(); sentenceIndexById.clear(); sentenceTokenCounts = IntArray(0); cachedParagraphs = emptyList()
     cachedWindows.clear(); matcher = null; timings.clear(); estimated = false
+    lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
     measuredSyncSpeedRatio = null
     transcribeFullTrack = false; inFlightWindowStartMs = null; inFlightWindowEndMs = null; inFlightWindowLines = emptyList()
     searchKey = null; searchSucceeded = false; searchResults = emptyList(); lookupSequence++; lookup = null; recoveryAction = null
@@ -190,11 +196,13 @@ class ReadAlongRepository(
           if (!current(track, version)) return@launch
           source = book
           sentences = loadedSentences
+          rebuildSentenceIndex(loadedSentences)
           sentenceTokenCounts = tokenCounts
           cachedWindows = storedWindows.toMutableList()
           matcher = null
           chapterHint = null
           selectedHint = null
+          lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
           timings = structured.associateByTo(LinkedHashMap()) { it.id }
           cachedParagraphs = initialParagraphs
           transcribeFullTrack = (readerPreferences.syncMode.value == SyncMode.FULL_TRACK)
@@ -230,19 +238,24 @@ class ReadAlongRepository(
           )
         }
         if (!current(track, version)) return@launch
-        source = book; sentences = loaded; sentenceTokenCounts = tokenCounts
+        source = book; sentences = loaded; rebuildSentenceIndex(loaded); sentenceTokenCounts = tokenCounts
         cachedWindows = storedWindows.toMutableList(); matcher = loadedMatcher
+        lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
         chapterHint = saved.third
-        selectedHint = saved.third?.let { hint -> loaded.indexOfFirst { it.chapterIndex == hint }.takeIf { it >= 0 } }
         timings = existing.associateByTo(LinkedHashMap()) { it.id }
+        // Only seed selectedHint from persisted chapter_hint when no acoustic timings exist yet;
+        // once aligned, timestamp-based anchoring tracks playback progression cleanly.
+        selectedHint = if (timings.isEmpty()) {
+          saved.third?.let { hint -> loaded.indexOfFirst { it.chapterIndex == hint }.takeIf { it >= 0 } }
+        } else null
         if (book.source == TextSyncSource.LRC || book.source == TextSyncSource.SRT) {
           timings = LrcParser.detectAndParse(book.book.chapters.joinToString("\n") { it.text }).associateByTo(LinkedHashMap()) { it.id }
           sentences = timings.values.map { BookSentence(it.id, 1, book.book.title, it.text) }
+          rebuildSentenceIndex(sentences)
           sentenceTokenCounts = IntArray(sentences.size) { i -> ReadAlongText.tokens(sentences[i].text).size.coerceAtLeast(1) }
         }
         cachedParagraphs = initialParagraphs
-        interpolateGaps()
-        val lines = sentences.map { it.withTiming(timings[it.id]) }
+        val lines = buildDisplayLines()
         val matched = lines.count { it.isTimed }
         val coverage = buildCoverageStats(matched, isSyncingNow = false)
         val syncProg = coverage.trackTimedRatio.takeIf { it > 0f }
@@ -524,8 +537,9 @@ class ReadAlongRepository(
     transcribeFullTrack = false
     inFlightWindowStartMs = null; inFlightWindowEndMs = null; inFlightWindowLines = emptyList()
     catalogMetadata.setScriptModeEnabled(track.infoHash, false)
-    source = null; sentences = emptyList(); sentenceTokenCounts = IntArray(0); cachedParagraphs = emptyList()
+    source = null; sentences = emptyList(); sentenceIndexById.clear(); sentenceTokenCounts = IntArray(0); cachedParagraphs = emptyList()
     cachedWindows.clear(); matcher = null; timings.clear(); estimated = false; restingAtHorizon = false
+    lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
     scope.launch {
       withContext(Dispatchers.IO) { store.clearScriptBook(track, book.id) }
       if (current(track, version)) mutable.value = ReadAlongState(track = track)
@@ -647,11 +661,48 @@ class ReadAlongRepository(
     val track = mutable.value.track ?: return
     val book = source ?: return
     val version = generation
+    val selected = indices + track.fileIndex
+    val removed = mutable.value.trackIndices - selected
+    removed.forEach { explicitlyDetachedTracks += ReadAlongTrack(track.infoHash, it) }
+    selected.forEach { explicitlyDetachedTracks -= ReadAlongTrack(track.infoHash, it) }
     scope.launch {
       try {
         withContext(Dispatchers.IO) { store.setTrackSelection(track, book.id, indices) }
-        if (current(track, version)) mutable.update { it.copy(trackIndices = indices + track.fileIndex) }
+        if (current(track, version)) mutable.update { it.copy(trackIndices = selected) }
       } catch (error: Exception) { fail(error, track, version) }
+    }
+  }
+
+  /**
+   * Preserves an already-attached book when the user navigates to another chapter of the same
+   * audiobook whose track wasn't linked yet (e.g. legacy single-track attachments).
+   */
+  fun inheritSiblingBookIfNeeded(siblingTracks: Set<Int>) {
+    val track = mutable.value.track ?: return
+    if (track in explicitlyDetachedTracks) return
+    if (siblingTracks.size <= 1 || track.fileIndex !in siblingTracks) return
+    val snapshot = mutable.value
+    if (snapshot.bookId != null || snapshot.phase != ReadAlongPhase.EMPTY) return
+    if (loadJob?.isActive == true || importJob?.isActive == true) return
+    val version = generation
+    loadJob = scope.launch {
+      try {
+        val siblingBook = withContext(Dispatchers.IO) {
+          val found = store.findUniqueNarrationBookForTracks(track.infoHash, siblingTracks - track.fileIndex)
+          if (found != null) {
+            store.linkTrackToBook(track, found.id)
+          }
+          found
+        }
+        if (!current(track, version)) return@launch
+        loadJob = null
+        if (siblingBook != null) {
+          load(track, version)
+        }
+      } catch (error: Exception) {
+        if (error is CancellationException) throw error
+        if (current(track, version)) loadJob = null
+      }
     }
   }
 
@@ -1096,19 +1147,35 @@ class ReadAlongRepository(
               )
             }
           } else {
-            suspend fun applyWords(recognized: List<SpeechWord>, publishNow: Boolean) {
+            val stitchedPrefix = if (lastNarrationWindowEndMs == start && lastNarrationTailWords.isNotEmpty()) {
+              lastNarrationTailWords
+            } else {
+              emptyList()
+            }
+            val initialHint = anchorHintForWindow(start)
+            val narrationPrompt = buildNarrationPrompt(track, book, initialHint)
+
+            suspend fun applyWords(recognized: List<SpeechWord>, publishNow: Boolean, updateTail: Boolean) {
               ensureActive()
               if (!valid()) return
-              val words = recognized.map { it.copy(startMs = it.startMs + decodeStart, endMs = it.endMs + decodeStart) }
+              val shifted = recognized.map { it.copy(startMs = it.startMs + decodeStart, endMs = it.endMs + decodeStart) }
+              val words = stitchNarrationWords(stitchedPrefix, shifted, start)
+              if (updateTail && shifted.isNotEmpty()) {
+                lastNarrationWindowEndMs = windowEnd
+                lastNarrationTailWords = shifted.filter { it.endMs >= windowEnd - NARRATION_STITCH_TAIL_MS }
+              }
               val activeMatcher = matcher
-              val wrappedBack = start < windowBase()
-              val hint = if (wrappedBack) null else selectedHint ?: lastMatchedSentenceHint ?: mutable.value.activeLineIndex.takeIf { it >= 0 }
-              val matched = withContext(Dispatchers.Default) { activeMatcher?.align(words, hint) ?: emptyList() }
+              val hint = anchorHintForWindow(start)
+              val rawMatched = withContext(Dispatchers.Default) { activeMatcher?.align(words, hint) ?: emptyList() }
               if (!valid()) return
-              if (!wrappedBack && matched.isNotEmpty()) {
+              val matched = filterMonotonicMatches(rawMatched)
+              if (matched.isNotEmpty()) {
                 val lastId = matched.last().id
-                val matchedIdx = sentences.indexOfFirst { it.id == lastId }
-                if (matchedIdx >= 0) lastMatchedSentenceHint = matchedIdx
+                val matchedIdx = sentenceIndexById[lastId] ?: -1
+                if (matchedIdx >= 0) {
+                  lastMatchedSentenceHint = matchedIdx
+                  selectedHint = null
+                }
               }
               val lines = matched.filter { it.id !in timings }
               withContext(Dispatchers.IO) { ensureActive(); store.saveWindow(track, book.id, start, windowEnd, lines, complete = false) }
@@ -1125,20 +1192,31 @@ class ReadAlongRepository(
 
             if (!ahead) {
               // Immediate playhead window: use progressive balanced focus-first slices for low time-to-first-highlight.
-              speech.transcribeProgressive(modelFile, pcm, (positionMs - decodeStart).coerceAtLeast(0), budget.threads) { partial ->
-                applyWords(partial, publishNow = true)
+              val fullWords = speech.transcribeProgressiveWithPrompt(
+                modelFile,
+                pcm,
+                (positionMs - decodeStart).coerceAtLeast(0),
+                narrationPrompt,
+                budget.threads,
+              ) { partial ->
+                applyWords(partial, publishNow = true, updateTail = false)
+              }
+              if (valid() && fullWords.isNotEmpty()) {
+                val shifted = fullWords.map { it.copy(startMs = it.startMs + decodeStart, endMs = it.endMs + decodeStart) }
+                lastNarrationWindowEndMs = windowEnd
+                lastNarrationTailWords = shifted.filter { it.endMs >= windowEnd - NARRATION_STITCH_TAIL_MS }
               }
             } else {
               // Lookahead windows: single Whisper pass eliminates redundant neural overlap.
-              val words = speech.transcribe(modelFile, pcm, budget.threads)
-              applyWords(words, publishNow = false)
+              val words = speech.transcribeWithPrompt(modelFile, pcm, narrationPrompt, budget.threads)
+              applyWords(words, publishNow = false, updateTail = true)
             }
 
             if (!valid()) return@launch
             withContext(Dispatchers.IO) { ensureActive(); store.saveWindow(track, book.id, start, windowEnd, emptyList()) }
             if (!valid()) return@launch
             cachedWindows += start..windowEnd
-            Log.d("ReadAlongPerf", "decodeMs=${decoded-began} speechMs=${android.os.SystemClock.elapsedRealtime()-decoded} threads=${budget.threads} model=${models.activeModelTag(preferredTier)} matched=$matchedCount ahead=$ahead")
+            Log.d("ReadAlongPerf", "decodeMs=${decoded-began} speechMs=${android.os.SystemClock.elapsedRealtime()-decoded} threads=${budget.threads} model=${models.activeModelTag(preferredTier)} matched=$matchedCount ahead=$ahead stitched=${stitchedPrefix.size} hint=$initialHint")
             mutable.update { it.copy(alignmentAttempted = true, phase = ReadAlongPhase.READY, preparingAhead = false,
               analysisMillis = android.os.SystemClock.elapsedRealtime() - began,
               message = if (!ahead && matchedCount == 0) "No confident text match in this passage. Check the edition or choose a chapter." else it.message.takeIf { _ -> ahead }) }
@@ -1255,6 +1333,7 @@ class ReadAlongRepository(
           selectedHint = index.takeIf { it >= 0 }
           chapterHint = chapter.index
           cachedWindows.clear()
+          lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
           timings.clear(); publishLines(isSyncingNow = false); scheduleAnalysis()
         }
       } catch (error: Exception) { fail(error, track, version) }
@@ -1272,7 +1351,9 @@ class ReadAlongRepository(
     val text = book.book.chapters.joinToString("\n\n") { it.text }
     val paced = PacedTimingEngine.paceText(text, durationMs)
     sentences = paced.map { BookSentence(it.id, 1, book.book.title, it.text) }
+    rebuildSentenceIndex(sentences)
     sentenceTokenCounts = IntArray(sentences.size) { i -> ReadAlongText.tokens(sentences[i].text).size.coerceAtLeast(1) }
+    lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
     timings = paced.associateByTo(LinkedHashMap()) { it.id }
     cachedParagraphs = readerParagraphs(paced, TextSyncSource.EPUB_PACED)
     mutable.update { it.copy(source = TextSyncSource.EPUB_PACED, phase = ReadAlongPhase.READY, paragraphs = cachedParagraphs, message = "Estimated timing — use Correct sync to correct drift.") }
@@ -1316,6 +1397,7 @@ class ReadAlongRepository(
   /** Called for an actual player seek, never for ordinary playback progression or speed changes. */
   fun playbackDiscontinuity() {
     playbackReady = false
+    lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
     analysisJob?.cancel(); analysisJob = null; analysisSequence++; restingAtHorizon = false
     mutable.update { it.copy(preparingAhead = false, phase = if (it.phase == ReadAlongPhase.PREPARING) ReadAlongPhase.READY else it.phase) }
     if (pendingReference == null && correctionJob?.isActive != true) return
@@ -1392,8 +1474,7 @@ class ReadAlongRepository(
         val lines = if (target.source == TextSyncSource.WHISPER_SCRIPT) {
           mutable.value.lines
         } else {
-          interpolateGaps()
-          sentences.map { it.withTiming(timings[it.id]) }
+          buildDisplayLines()
         }
         val matchedTotal = lines.count { item -> item.isTimed }
         val coverage = buildCoverageStats(matchedTotal, isSyncingNow = false)
@@ -1488,44 +1569,105 @@ class ReadAlongRepository(
     mutable.update { it.copy(correction = SyncCorrectionState(event = correctionSequence), canUndoCorrection = false) }
   }
 
-  private fun interpolateGaps() {
-    if (sentences.isEmpty() || timings.isEmpty()) return
-    var i = 0
-    while (i < sentences.size) {
-      val startSentence = sentences[i]
-      val startTiming = timings[startSentence.id]
-      if (startTiming != null && startTiming.isTimed) {
-        var j = i + 1
-        while (j < sentences.size && sentences[j].chapterIndex == startSentence.chapterIndex && timings[sentences[j].id] == null) {
-          j++
+  private fun rebuildSentenceIndex(list: List<BookSentence>) {
+    sentenceIndexById.clear()
+    list.forEachIndexed { index, sentence -> sentenceIndexById[sentence.id] = index }
+  }
+
+  private fun anchorHintForWindow(startMs: Long): Int? {
+    selectedHint?.let { return it }
+    if (timings.isNotEmpty() && sentenceIndexById.isNotEmpty()) {
+      var bestBeforeIdx = -1
+      var bestBeforeTime = Long.MIN_VALUE
+      var bestAfterIdx = -1
+      var bestAfterTime = Long.MAX_VALUE
+      for ((id, line) in timings) {
+        if (!line.isTimed) continue
+        val idx = sentenceIndexById[id] ?: continue
+        val t = line.startTimeMs
+        if (t <= startMs + 5_000L && t > bestBeforeTime) {
+          bestBeforeTime = t
+          bestBeforeIdx = idx
+        } else if (t > startMs + 5_000L && t < bestAfterTime) {
+          bestAfterTime = t
+          bestAfterIdx = idx
         }
-        if (j < sentences.size && sentences[j].chapterIndex == startSentence.chapterIndex) {
-          val endSentence = sentences[j]
-          val endTiming = timings[endSentence.id]
-          val gapCount = j - i - 1
-          if (endTiming != null && endTiming.isTimed && gapCount in 1..6) {
-            val gapDurationMs = endTiming.startTimeMs - startTiming.endTimeMs
-            if (gapDurationMs in 300L..25_000L) {
-              var totalWords = 0
-              for (k in i + 1 until j) totalWords += sentenceTokenCounts.getOrElse(k) { 1 }
-              totalWords = totalWords.coerceAtLeast(1)
-              var cursorMs = startTiming.endTimeMs
-              for (k in i + 1 until j) {
-                val s = sentences[k]
-                val w = sentenceTokenCounts.getOrElse(k) { 1 }
-                val dur = (gapDurationMs * w) / totalWords
-                val lineStart = cursorMs
-                val lineEnd = (cursorMs + dur).coerceAtMost(endTiming.startTimeMs)
-                timings[s.id] = TimedLine(s.id, lineStart, lineEnd, "")
-                cursorMs = lineEnd
-              }
-            }
-          }
-        }
-        i = j
-      } else {
-        i++
       }
+      if (bestBeforeIdx >= 0 && startMs - bestBeforeTime <= 120_000L) return bestBeforeIdx
+      if (bestAfterIdx >= 0 && bestAfterTime - startMs <= 60_000L) return bestAfterIdx
+    }
+    if (startMs < windowBase()) return null
+    return lastMatchedSentenceHint ?: mutable.value.activeLineIndex.takeIf { it >= 0 }
+  }
+
+  private fun filterMonotonicMatches(matched: List<TimedLine>): List<TimedLine> {
+    if (matched.isEmpty() || timings.isEmpty() || sentenceIndexById.isEmpty()) return matched
+    val anchors = timings.values
+      .asSequence()
+      .filter { it.isTimed }
+      .mapNotNull { line -> sentenceIndexById[line.id]?.let { it to line.startTimeMs } }
+      .sortedBy { it.first }
+      .toList()
+    if (anchors.isEmpty()) return matched
+    return matched.filter { candidate ->
+      val idx = sentenceIndexById[candidate.id] ?: return@filter false
+      var pos = anchors.binarySearch { it.first.compareTo(idx) }
+      if (pos >= 0) return@filter true
+      pos = -pos - 1
+      val prev = anchors.getOrNull(pos - 1)
+      val next = anchors.getOrNull(pos)
+      val okAfterPrev = prev == null || candidate.startTimeMs >= prev.second - MONOTONIC_TOLERANCE_MS
+      val okBeforeNext = next == null || candidate.startTimeMs <= next.second + MONOTONIC_TOLERANCE_MS
+      okAfterPrev && okBeforeNext
+    }
+  }
+
+  private fun stitchNarrationWords(prefix: List<SpeechWord>, current: List<SpeechWord>, boundaryMs: Long): List<SpeechWord> {
+    if (prefix.isEmpty()) return current
+    if (current.isEmpty()) return prefix
+    val cutoffMs = minOf(boundaryMs, current.first().startMs)
+    val keptPrefix = prefix.filter { (it.startMs + it.endMs) / 2L < cutoffMs }
+    if (keptPrefix.isEmpty()) return current
+    val keptCurrent = current.filter { (it.startMs + it.endMs) / 2L >= cutoffMs }
+    return (keptPrefix + keptCurrent).sortedBy { it.startMs }
+  }
+
+  private fun buildNarrationPrompt(
+    track: ReadAlongTrack,
+    book: StoredReadAlongBook,
+    hintSentence: Int?,
+  ): String? {
+    if (hintSentence == null || hintSentence !in sentences.indices) return null
+    val meta = catalogMetadata.book(track.infoHash)
+    val rawTitle = meta?.title?.takeIf { it.isNotBlank() } ?: book.book.title
+    val cleanTitle = rawTitle.replace(WHITESPACE_COLLAPSE_REGEX, " ").trim().take(60)
+    val from = (hintSentence - 1).coerceAtLeast(0)
+    val to = (hintSentence + 4).coerceAtMost(sentences.lastIndex)
+    val excerpt = (from..to)
+      .joinToString(" ") { sentences[it].text.trim() }
+      .replace(WHITESPACE_COLLAPSE_REGEX, " ")
+      .trim()
+      .split(' ')
+      .filter { it.isNotEmpty() }
+      .take(32)
+      .joinToString(" ")
+    return when {
+      cleanTitle.isNotEmpty() && excerpt.isNotEmpty() -> "$cleanTitle. $excerpt"
+      excerpt.isNotEmpty() -> excerpt
+      else -> null
+    }?.take(200)
+  }
+
+  /**
+   * Produces display lines from real [timings] plus derived gap interpolation without ever mutating
+   * [timings], so real Whisper matches arriving later always overwrite estimates and persist cleanly.
+   */
+  private fun buildDisplayLines(): List<TimedLine> {
+    if (sentences.isEmpty()) return emptyList()
+    if (timings.isEmpty()) return sentences.map { it.withTiming(null) }
+    val derived = computeInterpolatedGaps(sentences, sentenceTokenCounts, timings)
+    return sentences.map { sentence ->
+      sentence.withTiming(timings[sentence.id] ?: derived[sentence.id])
     }
   }
 
@@ -1590,6 +1732,7 @@ class ReadAlongRepository(
       val structured = TranscriptAssembler.applyParagraphBreaks(merged)
       val chapterTitle = book.book.chapters.firstOrNull()?.title ?: book.book.title
       sentences = structured.map { BookSentence(it.id, 1, chapterTitle, it.text, it.isParagraphStart) }
+      rebuildSentenceIndex(sentences)
       sentenceTokenCounts = IntArray(sentences.size) { i -> ReadAlongText.tokens(sentences[i].text).size.coerceAtLeast(1) }
       cachedParagraphs = readerParagraphs(structured, book.source)
       val matched = structured.size
@@ -1607,8 +1750,7 @@ class ReadAlongRepository(
       }
       return
     }
-    interpolateGaps()
-    val lines = sentences.map { it.withTiming(timings[it.id]) }
+    val lines = buildDisplayLines()
     val matched = lines.count { line -> line.isTimed }
     val coverage = buildCoverageStats(matched, isSyncingNow)
     val syncProg = coverage.trackTimedRatio.takeIf { it > 0f }
@@ -1687,8 +1829,63 @@ class ReadAlongRepository(
     speech.close()
   }
 
-  private companion object {
+  internal companion object {
     val WHITESPACE_COLLAPSE_REGEX = Regex("\\s+")
     const val SCRIPT_STICKY_GAP_MS = 6_000L
+    const val NARRATION_STITCH_TAIL_MS = 6_000L
+    const val MONOTONIC_TOLERANCE_MS = 5_000L
+
+    internal fun computeInterpolatedGaps(
+      sentences: List<BookSentence>,
+      sentenceTokenCounts: IntArray,
+      realTimings: Map<Long, TimedLine>,
+    ): Map<Long, TimedLine> {
+      if (sentences.isEmpty() || realTimings.isEmpty()) return emptyMap()
+      val derived = HashMap<Long, TimedLine>()
+      var i = 0
+      while (i < sentences.size) {
+        val startSentence = sentences[i]
+        val startTiming = realTimings[startSentence.id]
+        if (startTiming != null && startTiming.isTimed) {
+          var j = i + 1
+          while (j < sentences.size && sentences[j].chapterIndex == startSentence.chapterIndex && realTimings[sentences[j].id] == null) {
+            j++
+          }
+          if (j < sentences.size && sentences[j].chapterIndex == startSentence.chapterIndex) {
+            val endSentence = sentences[j]
+            val endTiming = realTimings[endSentence.id]
+            val gapCount = j - i - 1
+            if (endTiming != null && endTiming.isTimed && gapCount in 1..8) {
+              val gapDurationMs = endTiming.startTimeMs - startTiming.endTimeMs
+              if (gapDurationMs in 300L..40_000L) {
+                var totalWords = 0
+                for (k in i + 1 until j) totalWords += sentenceTokenCounts.getOrElse(k) { 1 }
+                totalWords = totalWords.coerceAtLeast(1)
+                val wordsPerSecond = totalWords / (gapDurationMs / 1000.0)
+                // Guard against interpolating across omitted printed passages or long non-speech pauses.
+                if (wordsPerSecond in 0.8..7.5) {
+                  var cursorMs = startTiming.endTimeMs
+                  for (k in i + 1 until j) {
+                    val s = sentences[k]
+                    val w = sentenceTokenCounts.getOrElse(k) { 1 }
+                    val dur = (gapDurationMs * w) / totalWords
+                    val lineStart = cursorMs
+                    val lineEnd = (cursorMs + dur).coerceAtMost(endTiming.startTimeMs)
+                    if (lineEnd > lineStart) {
+                      derived[s.id] = TimedLine(s.id, lineStart, lineEnd, "")
+                    }
+                    cursorMs = lineEnd
+                  }
+                }
+              }
+            }
+          }
+          i = j
+        } else {
+          i++
+        }
+      }
+      return derived
+    }
   }
 }

@@ -194,11 +194,75 @@ object ReadAlongText {
   fun tokens(text: String): List<String> = TOKEN_REGEX
     .findAll(text.lowercase(Locale.ENGLISH).replace('’', '\'')).map { it.value }.toList()
 
+  private val DISC_SUBDIR_REGEX = Regex(
+    "^(?:cd|disc|disk|part|pt|side|tape|vol(?:ume)?)\\s*[-_.]?\\s*\\d+$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val CHAPTER_KEYWORD_REGEX = Regex(
+    "(?:^|[\\s._\\-\\[\\(])(?:chapter|ch|part|pt|track|disc|disk|cd|section|prologue|epilogue|preface|foreword|afterword|intro(?:duction)?|outro|credits|interlude|act|scene)(?:[\\s._\\-\\]\\)]|\\d|$)",
+    RegexOption.IGNORE_CASE,
+  )
+  private val LEADING_NUMBER_REGEX = Regex("^(?:[\\[\\(]?\\s*\\d{1,4}\\s*[\\]\\)]?[\\s._\\-]+|\\d{1,4}$)")
+  private val TRAILING_PART_NUMBER_REGEX = Regex(
+    "(?:[\\s._\\-]+(?:chapter|ch|part|pt|track|disc|disk|cd|section)?[\\s._\\-]*\\d{1,4}|\\s*\\(\\s*\\d{1,4}\\s*\\)|\\s*\\[\\s*\\d{1,4}\\s*\\])+$",
+    RegexOption.IGNORE_CASE,
+  )
+
+  private fun bookGroupDirectory(directory: String): String {
+    val norm = directory.replace('\\', '/').trim('/')
+    if (norm.isEmpty()) return ""
+    val leaf = norm.substringAfterLast('/')
+    return if (DISC_SUBDIR_REGEX.matches(leaf)) {
+      norm.substringBeforeLast('/', "")
+    } else {
+      norm
+    }
+  }
+
+  private fun baseNameWithoutExt(fileName: String): String =
+    fileName.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.').trim()
+
+  private fun isChapterLikeFile(file: AudioFile): Boolean {
+    val cleaned = BookTitleCleaner.cleanFileNameOrTrack(file.name)
+    if (BookTitleCleaner.isGenericTrackName(cleaned)) return true
+    val base = baseNameWithoutExt(file.name)
+    if (CHAPTER_KEYWORD_REGEX.containsMatchIn(base)) return true
+    val isSingleBookContainer = file.name.endsWith(".m4b", ignoreCase = true)
+    if (!isSingleBookContainer && LEADING_NUMBER_REGEX.containsMatchIn(base)) return true
+    return false
+  }
+
+  private fun commonStem(fileName: String): String {
+    val base = baseNameWithoutExt(fileName).replace('_', ' ').trim()
+    val stripped = TRAILING_PART_NUMBER_REGEX.replace(base, "").trim()
+    return if (stripped.length >= 3 && stripped != base) stripped.lowercase(Locale.ENGLISH) else ""
+  }
+
   fun defaultTracks(files: List<AudioFile>, currentIndex: Int): Set<Int> {
     val current = files.firstOrNull { it.index == currentIndex } ?: return setOf(currentIndex)
-    // Named files in an omnibus are separate books. Generic numbered chapters share their folder.
-    if (!BookTitleCleaner.isGenericTrackName(BookTitleCleaner.cleanFileNameOrTrack(current.name))) return setOf(currentIndex)
-    return files.filter { it.directory == current.directory }.map { it.index }.toSet()
+    val currentGroup = bookGroupDirectory(current.directory)
+    val siblings = files.filter { bookGroupDirectory(it.directory) == currentGroup }
+    if (siblings.size <= 1) return setOf(currentIndex)
+
+    // Multi-disc folders (e.g. Book/CD 1/01.mp3, Book/CD 2/01.mp3) belong to one book.
+    val inDiscFolder = currentGroup != current.directory.replace('\\', '/').trim('/')
+    if (inDiscFolder) return siblings.map { it.index }.toSet()
+
+    // Generic/numbered/chapter-titled files in the same book directory belong to one audiobook.
+    val chapterCount = siblings.count(::isChapterLikeFile)
+    if (isChapterLikeFile(current) || chapterCount >= 2 && chapterCount * 2 >= siblings.size) {
+      return siblings.map { it.index }.toSet()
+    }
+
+    // Files sharing a trailing-numbered book title stem (e.g. "Helsreach - 01.mp3", "Helsreach - 02.mp3").
+    val stem = commonStem(current.name)
+    if (stem.isNotEmpty()) {
+      val matchingStem = siblings.filter { commonStem(it.name) == stem }
+      if (matchingStem.size >= 2) return matchingStem.map { it.index }.toSet()
+    }
+
+    // Distinctly named standalone files in an omnibus (e.g. "Soul Hunter.m4b", "Blood Reaver.m4b").
+    return setOf(currentIndex)
   }
 }
 

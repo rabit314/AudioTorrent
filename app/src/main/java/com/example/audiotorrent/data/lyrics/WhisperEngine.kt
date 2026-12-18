@@ -20,7 +20,7 @@ fun interface SpeechRecognizer {
     transcribe(model, pcm)
 
   suspend fun transcribeWithPrompt(model: File, pcm: FloatArray, initialPrompt: String?, nThreads: Int): List<SpeechWord> =
-    transcribeWithPrompt(model, pcm, initialPrompt)
+    transcribe(model, pcm, nThreads)
 
   suspend fun transcribeProgressive(model: File, pcm: FloatArray, focusMs: Long, onPartial: suspend (List<SpeechWord>) -> Unit): List<SpeechWord> {
     val words = transcribe(model, pcm)
@@ -51,7 +51,7 @@ fun interface SpeechRecognizer {
     initialPrompt: String?,
     nThreads: Int,
     onPartial: suspend (List<SpeechWord>) -> Unit,
-  ): List<SpeechWord> = transcribeProgressiveWithPrompt(model, pcm, focusMs, initialPrompt, onPartial)
+  ): List<SpeechWord> = transcribeProgressive(model, pcm, focusMs, nThreads, onPartial)
 
   suspend fun transcribeScriptWindow(
     model: File,
