@@ -27,6 +27,11 @@ captures/
 # Local tooling caches and exports
 .kotlin/
 /exports/
+*.zip
+desktop/build/
+desktop/build-inputs/
+desktop/data/
+desktop/dist/
 .env
 .env.*
 !.env.example

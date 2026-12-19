@@ -31,3 +31,4 @@ plugins {
 
 rootProject.name = "AudioTorrent"
 include(":app")
+include(":desktop")
