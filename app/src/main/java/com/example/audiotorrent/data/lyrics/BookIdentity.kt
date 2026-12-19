@@ -82,11 +82,19 @@ object BookIdentityResolver {
 
 /** One deterministic order for both native HTTP and browser-rendered results. */
 object BookSearch {
+  private fun providerOrder(provider: TextProvider): Int = when (provider) {
+    TextProvider.LIBGEN -> 0
+    TextProvider.ZLIBRARY -> 1
+    TextProvider.WELIB -> 2
+    TextProvider.GUTENBERG -> 3
+    TextProvider.ALL -> 4
+  }
+
   fun rank(editions: List<BookEdition>, query: String, title: String = query, author: String = ""): List<BookEdition> {
     fun tokens(text: String) = ReadAlongText.tokens(text).toSet()
     val wanted = tokens(title)
     val authorTokens = tokens(author)
-    return editions.distinctBy { it.provider to it.catalogKey }.sortedByDescending { edition ->
+    fun relevanceScore(edition: BookEdition): Int {
       val found = tokens(edition.title)
       val overlap = wanted.intersect(found).size
       val formatBonus = when (edition.format.trim().uppercase()) {
@@ -96,12 +104,15 @@ object BookSearch {
         "PDF" -> 2
         else -> 0
       }
-      (if (found == wanted) 1000 else 0) + (if (wanted.isNotEmpty() && found.containsAll(wanted)) 300 else 0) +
+      return (if (found == wanted) 1000 else 0) + (if (wanted.isNotEmpty() && found.containsAll(wanted)) 300 else 0) +
         (if (wanted.isEmpty()) 0 else 200 * overlap / wanted.size) - (found - wanted).size.coerceAtMost(30) +
         authorTokens.intersect(tokens(edition.author)).size * 20 + (if (edition.language.lowercase() in setOf("english", "en", "eng")) 5 else 0) +
-        formatBonus +
-        (if (edition.provider == TextProvider.GUTENBERG) 1 else 0)
+        formatBonus
     }
+    return editions.distinctBy { it.provider to it.catalogKey }.sortedWith(
+      compareBy<BookEdition> { providerOrder(it.provider) }
+        .thenByDescending(::relevanceScore)
+    )
   }
 
   fun matchesTitle(edition: BookEdition, title: String): Boolean {

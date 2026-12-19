@@ -5,9 +5,9 @@ import java.io.IOException
 enum class TextProvider(val label: String) {
   ALL("All Sources"),
   LIBGEN("LibGen"),
-  GUTENBERG("Public Domain (Gutenberg)"),
-  WELIB("WeLib"),
   ZLIBRARY("Z-Library"),
+  WELIB("WeLib"),
+  GUTENBERG("Public Domain (Gutenberg)"),
 }
 
 data class BookEdition(
@@ -22,6 +22,7 @@ data class BookEdition(
   val provider: TextProvider = TextProvider.LIBGEN,
   val providerId: String = "",
   val linkedSource: Boolean = false,
+  val sizeBytes: Long? = null,
 ) {
   val catalogKey: String get() = providerId.ifBlank { url.substringBefore('#').trimEnd('/') }
 }

@@ -261,6 +261,7 @@ class LibGenClient(
             coverUrl = cover,
             provider = TextProvider.LIBGEN,
             providerId = md5,
+            sizeBytes = sizeBytes?.takeIf { it > 0L },
           ),
         )
       }

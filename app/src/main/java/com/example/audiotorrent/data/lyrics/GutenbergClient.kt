@@ -65,8 +65,9 @@ class GutenbergClient : GutenbergCatalog {
         if (urlId != id) return@mapNotNull null
         val cover = entry.select("link").firstOrNull { it.attr("rel") == "http://opds-spec.org/image/thumbnail" }?.absUrl("href")
         val language = entry.getElementsByTag("dcterms:language").firstOrNull()?.text().orEmpty()
+        val sizeBytes = link.attr("length").toLongOrNull()?.takeIf { it > 0L }
         BookEdition(entry.selectFirst("title")?.text().orEmpty(), entry.select("author > name").joinToString(", ") { it.text() },
-          language, "EPUB", null, "$BASE/ebooks/$id", download, cover, TextProvider.GUTENBERG, id)
+          language, "EPUB", null, "$BASE/ebooks/$id", download, cover, TextProvider.GUTENBERG, id, sizeBytes = sizeBytes)
       }.distinctBy { it.providerId }
     }
   }

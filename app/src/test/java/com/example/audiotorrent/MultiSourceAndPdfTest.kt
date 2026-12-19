@@ -77,7 +77,9 @@ class MultiSourceAndPdfTest {
     assertEquals("a5347daf5676bb9344812b5dee5a760b", results[0].providerId)
     assertEquals("https://libgen.li/ads.php?md5=a5347daf5676bb9344812b5dee5a760b", results[0].url)
     assertEquals("https://libgen.li/covers/123/a5347daf5676bb9344812b5dee5a760b_small.jpg", results[0].coverUrl)
+    assertEquals(BookImport.parseSizeBytes("1.5 MB"), results[0].sizeBytes)
     assertEquals("PDF", results[1].format)
+    assertEquals(BookImport.parseSizeBytes("3 MB"), results[1].sizeBytes)
   }
 
   @Test fun libgenParsesLiveTenColumnTableWithCoverHeaderCorrectly() {
@@ -119,6 +121,7 @@ class MultiSourceAndPdfTest {
     assertEquals("Isaac Asimov", item.author)
     assertEquals("English", item.language)
     assertEquals("EPUB", item.format)
+    assertEquals(BookImport.parseSizeBytes("281 kB"), item.sizeBytes)
     assertEquals("11e4dbb395b3dfe50af6a199375705c1", item.providerId)
   }
 
@@ -268,6 +271,7 @@ class MultiSourceAndPdfTest {
     assertEquals("3ae38c27d442b465abab58796dc4f4fb", book.providerId)
     assertEquals("https://welib.gl/md5/3ae38c27d442b465abab58796dc4f4fb", book.url)
     assertEquals("https://welib.gl/covers/dune.jpg", book.coverUrl)
+    assertEquals(BookImport.parseSizeBytes("2.4 MB"), book.sizeBytes)
 
     val detailHtml = """
       <span class="preview" data-book-url="/fast_preview/3ae38c27d442b465abab58796dc4f4fb/0/0?viewer=1">Read</span>
@@ -320,6 +324,7 @@ class MultiSourceAndPdfTest {
     assertEquals("https://z-lib.gd/book/12345/abc123/dune.html", book.url)
     assertEquals("https://z-lib.gd/dl/12345/token", book.downloadUrl)
     assertEquals("https://s3proxy.cdn-zlib.sk/covers/dune.jpg", book.coverUrl)
+    assertEquals(BookImport.parseSizeBytes("1.8 MB"), book.sizeBytes)
 
     assertTrue(ZLibraryClient.needsAccess(503, "<html><title>Checking your browser ...</title></html>"))
     assertTrue(ZLibraryClient.needsAccess(200, "<html><form action='/login'><input type='password'/></form></html>"))
@@ -503,5 +508,24 @@ class MultiSourceAndPdfTest {
     assertNull(outcome.accessUrl)
     assertTrue(outcome.complete)
     assertTrue(outcome.message?.contains("WeLib", ignoreCase = true) == true)
+  }
+
+  @Test fun bookSearchOrdersProvidersLibGenThenZLibThenWeLibThenGutenbergAndPreservesRelevanceWithinEach() {
+    val pgExact = BookEdition("Dune", "Frank Herbert", "English", "EPUB", null, "https://www.gutenberg.org/ebooks/1", provider = TextProvider.GUTENBERG, providerId = "1")
+    val welibExact = BookEdition("Dune", "Frank Herbert", "English", "EPUB", null, "https://welib.gl/md5/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", provider = TextProvider.WELIB, providerId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    val zlibExact = BookEdition("Dune", "Frank Herbert", "English", "EPUB", null, "https://z-lib.gd/book/1/dune.html", provider = TextProvider.ZLIBRARY)
+    val libgenSecondary = BookEdition("Dune Companion", "Other", "English", "PDF", null, "https://libgen.li/ads.php?md5=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", provider = TextProvider.LIBGEN, providerId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    val libgenExact = BookEdition("Dune", "Frank Herbert", "English", "EPUB", null, "https://libgen.li/ads.php?md5=cccccccccccccccccccccccccccccccc", provider = TextProvider.LIBGEN, providerId = "cccccccccccccccccccccccccccccccc")
+
+    val ranked = BookSearch.rank(
+      editions = listOf(pgExact, welibExact, libgenSecondary, zlibExact, libgenExact),
+      query = "Dune Frank Herbert",
+      title = "Dune",
+      author = "Frank Herbert",
+    )
+    assertEquals(
+      listOf(libgenExact, libgenSecondary, zlibExact, welibExact, pgExact),
+      ranked,
+    )
   }
 }

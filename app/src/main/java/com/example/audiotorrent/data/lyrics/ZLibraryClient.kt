@@ -191,7 +191,18 @@ class ZLibraryClient(
           baseUrl,
           sequenceOf(image?.attr("data-src"), image?.attr("data-original"), image?.attr("src"), card.attr("cover")),
         )
-        result[url] = BookEdition(title, author, language, format, isbn, url, download, cover, TextProvider.ZLIBRARY)
+        result[url] = BookEdition(
+          title = title,
+          author = author,
+          language = language,
+          format = format,
+          isbn = isbn,
+          url = url,
+          downloadUrl = download,
+          coverUrl = cover,
+          provider = TextProvider.ZLIBRARY,
+          sizeBytes = sizeBytes?.takeIf { it > 0L },
+        )
       }
       if (skippedHost > 0 || skippedFormat > 0 || skippedSize > 0) {
         runCatching {

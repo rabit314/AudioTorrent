@@ -184,14 +184,14 @@ class ReadAlongCoreTest {
 
   @Test fun textProviderLabelsExposeAllFiveSources() {
     assertEquals(
-      listOf(TextProvider.ALL, TextProvider.LIBGEN, TextProvider.GUTENBERG, TextProvider.WELIB, TextProvider.ZLIBRARY),
+      listOf(TextProvider.ALL, TextProvider.LIBGEN, TextProvider.ZLIBRARY, TextProvider.WELIB, TextProvider.GUTENBERG),
       TextProvider.entries,
     )
     assertEquals("All Sources", TextProvider.ALL.label)
     assertEquals("LibGen", TextProvider.LIBGEN.label)
-    assertEquals("Public Domain (Gutenberg)", TextProvider.GUTENBERG.label)
-    assertEquals("WeLib", TextProvider.WELIB.label)
     assertEquals("Z-Library", TextProvider.ZLIBRARY.label)
+    assertEquals("WeLib", TextProvider.WELIB.label)
+    assertEquals("Public Domain (Gutenberg)", TextProvider.GUTENBERG.label)
   }
 
   @Test fun binarySearchStickyTrackingKeepsSentenceActiveDuringPauses() {

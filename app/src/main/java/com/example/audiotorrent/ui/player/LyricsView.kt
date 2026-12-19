@@ -60,6 +60,7 @@ import com.example.audiotorrent.theme.ThemeAppearance
 import com.example.audiotorrent.theme.ThemeCustomizationSection
 import com.example.audiotorrent.theme.ThemeMode
 import com.example.audiotorrent.theme.readerPaletteFor
+import com.example.audiotorrent.ui.formatBytes
 import com.example.audiotorrent.ui.formatDuration
 import kotlin.math.PI
 import kotlin.math.cos
@@ -1262,7 +1263,19 @@ fun BookEditionRow(edition: BookEdition, onSelect: () -> Unit, enabled: Boolean 
         modifier = Modifier.size(width = 56.dp, height = 84.dp).background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(4.dp)).testTag("edition-cover"))
       Column(Modifier.weight(1f)) {
         Text(edition.title, fontWeight = FontWeight.Bold, maxLines = 3, overflow = TextOverflow.Ellipsis)
-        Text(listOf(edition.provider.label, edition.author, edition.language, edition.format).filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        val formattedSize = edition.sizeBytes?.takeIf { it > 0L }?.let(::formatBytes)
+        Text(
+          listOfNotNull(
+            edition.provider.label.takeIf { it.isNotBlank() },
+            edition.author.takeIf { it.isNotBlank() },
+            edition.language.takeIf { it.isNotBlank() },
+            edition.format.takeIf { it.isNotBlank() },
+            formattedSize,
+          ).joinToString(" · "),
+          style = MaterialTheme.typography.bodySmall,
+          maxLines = 3,
+          overflow = TextOverflow.Ellipsis,
+        )
         edition.isbn?.let { Text("ISBN $it", style = MaterialTheme.typography.labelSmall) }
       }
     }

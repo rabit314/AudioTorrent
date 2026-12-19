@@ -379,6 +379,7 @@ class WeLibClient(
             coverUrl = cover,
             provider = TextProvider.WELIB,
             providerId = md5,
+            sizeBytes = sizeBytes?.takeIf { it > 0L },
           ),
         )
       }
