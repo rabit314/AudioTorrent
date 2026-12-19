@@ -8,26 +8,26 @@
 
 Listen to audiobooks, albums, podcasts, and long-form audio instantly while they download.
 
-[![Latest Release](https://img.shields.io/badge/Release-v0.5.1--beta-00C853?style=flat-square&logo=android&logoColor=white)](https://github.com/rabit314/AudioTorrent/releases/latest)
+[![Latest Release](https://img.shields.io/badge/Release-v0.5.2-00C853?style=flat-square&logo=android&logoColor=white)](https://github.com/rabit314/AudioTorrent/releases/latest)
 [![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-3DDC84?style=flat-square&logo=android&logoColor=white)](https://developer.android.com/about/versions/oreo)
 [![Kotlin](https://img.shields.io/badge/Kotlin-2.0%2B-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](https://kotlinlang.org)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-UI-4285F4?style=flat-square&logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
 [![Engine](https://img.shields.io/badge/Torrent-libtorrent4j-orange?style=flat-square)](https://github.com/frostwire/frostwire-jlibtorrent)
 [![Playback](https://img.shields.io/badge/Media-AndroidX%20Media3-informational?style=flat-square)](https://developer.android.com/media/media3)
 
-[Download Beta APK](#-download-beta-release) · [Features](#-features) · [Architecture](docs/ARCHITECTURE.md) · [Building](docs/BUILDING.md) · [Contributing](CONTRIBUTING.md) · [Report Bug](https://github.com/rabit314/AudioTorrent/issues/new?template=bug_report.yml)
+[Download APK](#-download-latest-release) · [Features](#-features) · [Architecture](docs/ARCHITECTURE.md) · [Building](docs/BUILDING.md) · [Contributing](CONTRIBUTING.md) · [Report Bug](https://github.com/rabit314/AudioTorrent/issues/new?template=bug_report.yml)
 
 </div>
 
 ---
 
-## 📥 Download Beta Release
+## 📥 Download Latest Release
 
-Get the latest installable pre-release APK directly for your Android phone or tablet:
+Get the latest installable APK directly for your Android phone or tablet:
 
 <p align="center">
-  <a href="https://github.com/rabit314/AudioTorrent/releases/download/v0.5.1-beta/AudioTorrent.apk">
-    <img src="https://img.shields.io/badge/Download_APK-AudioTorrent_v0.5.1--beta-00C853?style=for-the-badge&logo=android&logoColor=white" alt="Download AudioTorrent APK" />
+  <a href="https://github.com/rabit314/AudioTorrent/releases/download/v0.5.2/AudioTorrent.apk">
+    <img src="https://img.shields.io/badge/Download_APK-AudioTorrent_v0.5.2-00C853?style=for-the-badge&logo=android&logoColor=white" alt="Download AudioTorrent APK" />
   </a>
   &nbsp;&nbsp;
   <a href="https://github.com/rabit314/AudioTorrent/releases">
@@ -37,7 +37,7 @@ Get the latest installable pre-release APK directly for your Android phone or ta
 
 > [!TIP]
 > **Installation Instructions:**
-> 1. Download **[`AudioTorrent.apk`](https://github.com/rabit314/AudioTorrent/releases/download/v0.5.1-beta/AudioTorrent.apk)** directly to your device.
+> 1. Download **[`AudioTorrent.apk`](https://github.com/rabit314/AudioTorrent/releases/download/v0.5.2/AudioTorrent.apk)** directly to your device.
 > 2. Open the downloaded file. When prompted, allow your browser or file manager to *"Install unknown apps"*.
 > 3. Launch AudioTorrent from your app drawer.
 > 4. **Compatibility**: Requires **Android 8.0 (API 26)** or newer. Bundled native libraries support both **`arm64-v8a`** and **`x86_64`** devices.

@@ -68,8 +68,18 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.5.2 (Build 8)",
+    subtitle = "Current · Read-Along Sync Stability Fix",
+    highlights = listOf(
+      "Fixed read-along highlighting jumping ahead too early by removing narration prompt priming that caused upcoming lines to echo early.",
+      "Added speaking-rate checks, stricter midpoint window stitching, and monotonic timestamp bounds so bad matches are ignored.",
+      "Automatically cleans up previously corrupted read-along timings when opening an affected book, without losing valid sync data.",
+      "Scaled Whisper's per-window token cap to audio length to prevent repetition loops.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.5.1-beta (Build 7)",
-    subtitle = "Current · Embedded Book Images, Search Fixes & File Sizes",
+    subtitle = "Dec 19, 2026 · Embedded Book Images, Search Fixes & File Sizes",
     highlights = listOf(
       "Embedded book images in EPUB, PDF, and FB2 now display inline inside the reader — tap any illustration to zoom and pan.",
       "Book search results subtly show file sizes (KB/MB/GB) when available and appear in order: LibGen, Z-Library, WeLib, then Gutenberg.",
