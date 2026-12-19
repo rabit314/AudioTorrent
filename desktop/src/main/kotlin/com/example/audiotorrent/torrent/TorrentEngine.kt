@@ -54,7 +54,6 @@ class TorrentEngine(
   private val saveDir = DesktopPaths.torrentsDir
   private val magnetTempDir = DesktopPaths.magnetTempDir
 
-  private val handles = ConcurrentHashMap<String, TorrentHandle>()
   private val fileMetaCache = ConcurrentHashMap<String, List<CachedFileMeta>>()
   private val removedHashes = ConcurrentHashMap.newKeySet<String>()
   private val errors = ConcurrentHashMap<String, String>()
@@ -62,6 +61,7 @@ class TorrentEngine(
   private val refreshSignals = Channel<Unit>(Channel.CONFLATED)
   private val addLock = Mutex()
   private val streamLock = Mutex()
+  // All libtorrent4j native handle lookups/reads/removals synchronize here to prevent SWIG use-after-free.
   private val metadataLock = Any()
   @Volatile private var stopping = false
 
@@ -152,8 +152,8 @@ class TorrentEngine(
   private suspend fun addMagnetInternal(magnetUri: String, coverUrl: String?, saveToDb: Boolean): String = addLock.withLock {
     val hash = extractInfoHash(magnetUri) ?: error("Invalid magnet link (missing 40-char info hash).")
     removedHashes.remove(hash)
-    val existing = handles[hash]
-    if (existing != null && existing.isValid) {
+    val existing = findHandle(hash)
+    if (existing != null) {
       if (!coverUrl.isNullOrBlank()) database.updateTorrentCover(hash, coverUrl)
       return@withLock hash
     }
@@ -164,15 +164,21 @@ class TorrentEngine(
       delay(100)
       wrapped = findHandle(hash)
     }
-    check(wrapped != null && wrapped.isValid) { "Could not register magnet torrent handle." }
-    handles[hash] = wrapped
+    check(wrapped != null) { "Could not register magnet torrent handle." }
     if (saveToDb) {
       val name = extractDisplayName(magnetUri) ?: "Fetching metadata…"
       database.saveTorrent(SavedTorrent(hash, name, System.currentTimeMillis(), magnetUri, null, coverUrl))
     }
-    wrapped.resume()
-    wrapped.forceReannounce()
-    wrapped.forceDHTAnnounce()
+    synchronized(metadataLock) {
+      if (!stopping && hash !in removedHashes) {
+        val live = runCatching { session.find(Sha1Hash.parseHex(hash)) }.getOrNull()
+        if (live != null && live.isValid) {
+          runCatching { live.resume() }
+          runCatching { live.forceReannounce() }
+          runCatching { live.forceDHTAnnounce() }
+        }
+      }
+    }
     hash
   }
 
@@ -194,8 +200,7 @@ class TorrentEngine(
     val ti = TorrentInfo.bdecode(bytes)
     val hash = ti.infoHash().toHex().lowercase()
     removedHashes.remove(hash)
-    val existing = handles[hash]
-    if (existing != null && existing.isValid) {
+    if (findHandle(hash) != null) {
       if (!coverUrl.isNullOrBlank()) database.updateTorrentCover(hash, coverUrl)
       return@withLock hash
     }
@@ -204,8 +209,13 @@ class TorrentEngine(
       if (wantedMap[i] == true) Priority.DEFAULT else Priority.IGNORE
     }
     session.download(ti, saveDir, null, priorities, null, org.libtorrent4j.swig.torrent_flags_t())
-    val handle = findHandle(hash) ?: error("Could not register torrent handle.")
-    handles[hash] = handle
+    var handle = findHandle(hash)
+    var tries = 0
+    while (handle == null && tries++ < 40) {
+      delay(100)
+      handle = findHandle(hash)
+    }
+    check(handle != null) { "Could not register torrent handle." }
     val book = catalogMetadata.book(hash)
     if (book != null && book.webSeeds.isNotEmpty()) {
       attachPublicWebseeds(hash, book)
@@ -213,34 +223,45 @@ class TorrentEngine(
     if (saveToDb) {
       database.saveTorrent(SavedTorrent(hash, ti.name(), System.currentTimeMillis(), null, bytes, coverUrl))
     }
-    handle.resume()
+    synchronized(metadataLock) {
+      if (!stopping && hash !in removedHashes) {
+        val live = runCatching { session.find(Sha1Hash.parseHex(hash)) }.getOrNull()
+        if (live != null && live.isValid) runCatching { live.resume() }
+      }
+    }
     hash
   }
 
   private fun attachPublicWebseeds(hash: String, book: com.example.audiotorrent.data.CatalogBook) {
     if (book.webSeeds.isEmpty()) return
-    val handle = handles[hash] ?: return
     val meta = synchronized(metadataLock) {
-      if (stopping || !handle.isValid) return@synchronized null
-      val ti = handle.torrentFile() ?: return@synchronized null
+      if (stopping || hash in removedHashes || !ready.get()) return@synchronized null
+      val handle = runCatching { session.find(Sha1Hash.parseHex(hash)) }.getOrNull() ?: return@synchronized null
+      if (!handle.isValid) return@synchronized null
+      val ti = runCatching { handle.torrentFile() }.getOrNull() ?: return@synchronized null
       val files = ti.files()
       (0 until ti.numFiles()).associate { i -> files.filePath(i).replace('\\', '/') to files.fileSize(i) }
     } ?: return
     runCatching {
       val bridgeUrl = publicWebseeds.register(hash, book.webSeeds, meta)
-      handle.addUrlSeed(bridgeUrl)
+      synchronized(metadataLock) {
+        if (!stopping && hash !in removedHashes && ready.get()) {
+          val live = runCatching { session.find(Sha1Hash.parseHex(hash)) }.getOrNull()
+          if (live != null && live.isValid) live.addUrlSeed(bridgeUrl)
+        }
+      }
     }.onFailure { Log.w(TAG, "Public webseed registration failed for $hash: ${it.message}") }
   }
 
   private fun findHandle(hash: String): TorrentHandle? {
-    handles[hash]?.takeIf { it.isValid }?.let { return it }
-    return runCatching {
-      val found = session.find(Sha1Hash.parseHex(hash))
-      if (found != null && found.isValid) {
-        handles[hash] = found
-        found
-      } else null
-    }.getOrNull()
+    if (stopping || hash in removedHashes || !ready.get()) return null
+    return synchronized(metadataLock) {
+      if (stopping || hash in removedHashes || !ready.get()) return@synchronized null
+      runCatching {
+        val found = session.find(Sha1Hash.parseHex(hash))
+        if (found != null && found.isValid) found else null
+      }.getOrNull()
+    }
   }
 
   override fun types(): IntArray = intArrayOf(
@@ -256,30 +277,38 @@ class TorrentEngine(
     when (alert.type()) {
       AlertType.METADATA_RECEIVED -> {
         val ta = alert as? MetadataReceivedAlert ?: return
-        val h = ta.handle()
-        val hash = runCatching { h.infoHash().toHex().lowercase() }.getOrNull() ?: return
+        // NEVER cache ta.handle(): it borrows native alert memory freed right after alert() returns.
+        val hash = runCatching { ta.handle().infoHash().toHex().lowercase() }.getOrNull() ?: return
         if (hash in removedHashes) return
-        handles[hash] = h
-        synchronized(metadataLock) {
-          val ti = runCatching { h.torrentFile() }.getOrNull() ?: return@synchronized
-          val wanted = database.getFilePriorities(hash)
-          for (i in 0 until ti.numFiles()) {
-            h.filePriority(i, if (wanted[i] == true) Priority.DEFAULT else Priority.IGNORE)
-          }
-          database.updateTorrentName(hash, ti.name())
-          fileMetaCache.remove(hash)
-          catalogMetadata.book(hash)?.let { attachPublicWebseeds(hash, it) }
-        }
-        requestRefresh()
+        scope.launch { onMetadataReceived(hash) }
       }
       AlertType.TORRENT_ERROR -> {
         val ta = alert as? TorrentAlert<*> ?: return
         val hash = runCatching { ta.handle().infoHash().toHex().lowercase() }.getOrNull() ?: return
-        errors[hash] = ta.message()
+        errors[hash] = runCatching { ta.message() }.getOrDefault("Torrent error")
         requestRefresh()
       }
       else -> requestRefresh()
     }
+  }
+
+  private fun onMetadataReceived(hash: String) {
+    if (stopping || hash in removedHashes) return
+    val resolvedName = synchronized(metadataLock) {
+      if (stopping || hash in removedHashes || !ready.get()) return@synchronized null
+      val h = runCatching { session.find(Sha1Hash.parseHex(hash)) }.getOrNull() ?: return@synchronized null
+      if (!h.isValid) return@synchronized null
+      val ti = runCatching { h.torrentFile() }.getOrNull() ?: return@synchronized null
+      val wanted = database.getFilePriorities(hash)
+      for (i in 0 until ti.numFiles()) {
+        runCatching { h.filePriority(i, if (wanted[i] == true) Priority.DEFAULT else Priority.IGNORE) }
+      }
+      ti.name()
+    } ?: return
+    database.updateTorrentName(hash, resolvedName)
+    fileMetaCache.remove(hash)
+    catalogMetadata.book(hash)?.let { attachPublicWebseeds(hash, it) }
+    requestRefresh()
   }
 
   private fun requestRefresh() {
@@ -359,24 +388,30 @@ class TorrentEngine(
 
   fun setFileWanted(infoHash: String, fileIndex: Int, wanted: Boolean) {
     database.saveFileWanted(infoHash, fileIndex, wanted)
-    val handle = findHandle(infoHash) ?: return
     val isActiveStreamFile = activeStream?.let { !it.isClosed && it.infoHash == infoHash && it.fileIndex == fileIndex } == true
     val priority = when {
       isActiveStreamFile -> Priority.TOP_PRIORITY
       wanted -> Priority.DEFAULT
       else -> Priority.IGNORE
     }
-    runCatching {
-      handle.filePriority(fileIndex, priority)
-      if (wanted) handle.resume()
+    synchronized(metadataLock) {
+      if (stopping || infoHash in removedHashes || !ready.get()) return@synchronized
+      val handle = runCatching { session.find(Sha1Hash.parseHex(infoHash)) }.getOrNull() ?: return@synchronized
+      if (!handle.isValid) return@synchronized
+      runCatching {
+        handle.filePriority(fileIndex, priority)
+        if (wanted) handle.resume()
+      }
     }
     requestRefresh()
   }
 
   fun setAllFilesWanted(infoHash: String, wanted: Boolean) {
-    val handle = findHandle(infoHash) ?: return
     val audioIndices = synchronized(metadataLock) {
-      val ti = handle.torrentFile() ?: return@synchronized emptyList<Int>()
+      if (stopping || infoHash in removedHashes || !ready.get()) return@synchronized emptyList<Int>()
+      val handle = runCatching { session.find(Sha1Hash.parseHex(infoHash)) }.getOrNull() ?: return@synchronized emptyList<Int>()
+      if (!handle.isValid) return@synchronized emptyList<Int>()
+      val ti = runCatching { handle.torrentFile() }.getOrNull() ?: return@synchronized emptyList<Int>()
       (0 until ti.numFiles()).filter { isAudioFile(ti.files().fileName(it)) }
     }
     audioIndices.forEach { setFileWanted(infoHash, it, wanted) }
@@ -385,12 +420,14 @@ class TorrentEngine(
   suspend fun deleteLocalFiles(infoHash: String, fileIndices: Set<Int>) = withContext(Dispatchers.IO) {
     if (fileIndices.isEmpty()) return@withContext
     closeActiveStreamFor(infoHash, fileIndices)
-    val handle = findHandle(infoHash) ?: return@withContext
     val targets = synchronized(metadataLock) {
-      val ti = handle.torrentFile() ?: return@synchronized emptyList<File>()
+      if (stopping || infoHash in removedHashes || !ready.get()) return@synchronized emptyList<File>()
+      val handle = runCatching { session.find(Sha1Hash.parseHex(infoHash)) }.getOrNull() ?: return@synchronized emptyList<File>()
+      if (!handle.isValid) return@synchronized emptyList<File>()
+      val ti = runCatching { handle.torrentFile() }.getOrNull() ?: return@synchronized emptyList<File>()
       val files = ti.files()
       val canonicalRoot = saveDir.canonicalFile
-      fileIndices.mapNotNull { idx ->
+      val list = fileIndices.mapNotNull { idx ->
         database.saveFileWanted(infoHash, idx, false)
         runCatching { handle.filePriority(idx, Priority.IGNORE) }
         if (idx !in 0 until ti.numFiles()) null else {
@@ -398,15 +435,21 @@ class TorrentEngine(
           if (candidate.path.startsWith(canonicalRoot.path + File.separator)) candidate else null
         }
       }
+      runCatching { handle.pause() }
+      list
     }
-    runCatching { handle.pause() }
     delay(250)
     targets.forEach { file ->
       runCatching { if (file.isFile) file.delete() }
     }
-    runCatching {
-      handle.forceRecheck()
-      handle.resume()
+    synchronized(metadataLock) {
+      if (!stopping && infoHash !in removedHashes && ready.get()) {
+        val handle = runCatching { session.find(Sha1Hash.parseHex(infoHash)) }.getOrNull()
+        if (handle != null && handle.isValid) {
+          runCatching { handle.forceRecheck() }
+          runCatching { handle.resume() }
+        }
+      }
     }
     requestRefresh()
   }
@@ -416,7 +459,7 @@ class TorrentEngine(
     closeActiveStreamFor(infoHash)
     publicWebseeds.remove(infoHash)
     val pathsToDelete = synchronized(metadataLock) {
-      val h = handles.remove(infoHash)
+      val h = if (ready.get()) runCatching { session.find(Sha1Hash.parseHex(infoHash)) }.getOrNull() else null
       val paths = if (deleteFiles && h != null && h.isValid) {
         val ti = runCatching { h.torrentFile() }.getOrNull()
         if (ti != null) {
@@ -443,6 +486,21 @@ class TorrentEngine(
     requestRefresh()
   }
 
+  private data class HandleSnapshot(
+    val name: String,
+    val hasMetadata: Boolean,
+    val isSeeding: Boolean,
+    val progress: Float,
+    val downloadRate: Long,
+    val uploadRate: Long,
+    val peers: Int,
+    val seeds: Int,
+    val totalWanted: Long,
+    val totalWantedDone: Long,
+    val meta: List<CachedFileMeta>?,
+    val fileProgress: LongArray?,
+  )
+
   fun refresh() {
     if (stopping) return
     val savedMap = database.getAllTorrents()
@@ -450,8 +508,41 @@ class TorrentEngine(
       .associateBy { it.infoHash }
     val result = ArrayList<TorrentUi>(savedMap.size)
     for ((hash, saved) in savedMap) {
-      val handle = findHandle(hash)
-      if (handle == null || !handle.isValid) {
+      val snap = synchronized(metadataLock) {
+        if (stopping || hash in removedHashes || !ready.get()) return@synchronized null
+        val handle = runCatching { session.find(Sha1Hash.parseHex(hash)) }.getOrNull() ?: return@synchronized null
+        if (!handle.isValid) return@synchronized null
+        val status = runCatching { handle.status() }.getOrNull() ?: return@synchronized null
+        val hasMeta = runCatching { status.hasMetadata() }.getOrDefault(false)
+        val meta = if (!hasMeta) null else {
+          fileMetaCache[hash] ?: runCatching {
+            handle.torrentFile()?.let { ti ->
+              val files = ti.files()
+              (0 until ti.numFiles()).map { i ->
+                val name = files.fileName(i)
+                val path = files.filePath(i).replace('\\', '/')
+                CachedFileMeta(i, path, name, files.fileSize(i), isAudioFile(name))
+              }.also { fileMetaCache[hash] = it }
+            }
+          }.getOrNull()
+        }
+        val fp = if (hasMeta) runCatching { handle.fileProgress() }.getOrNull() else null
+        HandleSnapshot(
+          name = runCatching { status.name() }.getOrDefault(""),
+          hasMetadata = hasMeta,
+          isSeeding = runCatching { status.isSeeding }.getOrDefault(false),
+          progress = runCatching { status.progress() }.getOrDefault(0f),
+          downloadRate = runCatching { status.downloadRate().toLong() }.getOrDefault(0L),
+          uploadRate = runCatching { status.uploadRate().toLong() }.getOrDefault(0L),
+          peers = runCatching { status.numPeers() }.getOrDefault(0),
+          seeds = runCatching { status.numSeeds() }.getOrDefault(0),
+          totalWanted = runCatching { status.totalWanted() }.getOrDefault(0L),
+          totalWantedDone = runCatching { status.totalWantedDone() }.getOrDefault(0L),
+          meta = meta,
+          fileProgress = fp,
+        )
+      }
+      if (snap == null) {
         result += TorrentUi(
           infoHash = hash,
           name = catalogMetadata.title(hash) ?: saved.name,
@@ -472,25 +563,12 @@ class TorrentEngine(
         )
         continue
       }
-      val status = runCatching { handle.status() }.getOrNull() ?: continue
       val wanted = database.getFilePriorities(hash)
       val positions = database.getAllPlaybackPositions(hash)
       val catalogBook = catalogMetadata.book(hash)
       val chapterTitles = catalogBook?.chapters?.associate { it.fileIndex to it.title }.orEmpty()
-      val cachedMeta = fileMetaCache[hash] ?: synchronized(metadataLock) {
-        if (!handle.isValid) null
-        else handle.torrentFile()?.let { ti ->
-          val files = ti.files()
-          (0 until ti.numFiles()).map { i ->
-            val name = files.fileName(i)
-            val path = files.filePath(i).replace('\\', '/')
-            CachedFileMeta(i, path, name, files.fileSize(i), isAudioFile(name))
-          }.also { fileMetaCache[hash] = it }
-        }
-      }
-      val progressArr = runCatching { handle.fileProgress() }.getOrNull()
-      val audioFiles = cachedMeta.orEmpty().map { meta ->
-        val done = progressArr?.getOrNull(meta.index) ?: 0L
+      val audioFiles = snap.meta.orEmpty().map { meta ->
+        val done = snap.fileProgress?.getOrNull(meta.index) ?: 0L
         AudioFile(
           index = meta.index,
           path = meta.path,
@@ -503,27 +581,27 @@ class TorrentEngine(
           chapterTitle = chapterTitles[meta.index],
         )
       }
-      val totalBytes = status.totalWanted().takeIf { it > 0L } ?: audioFiles.filter { it.isAudio }.sumOf { it.size }
-      val doneBytes = status.totalWantedDone().takeIf { it > 0L } ?: audioFiles.filter { it.isAudio }.sumOf { it.downloadedBytes }
+      val totalBytes = snap.totalWanted.takeIf { it > 0L } ?: audioFiles.filter { it.isAudio }.sumOf { it.size }
+      val doneBytes = snap.totalWantedDone.takeIf { it > 0L } ?: audioFiles.filter { it.isAudio }.sumOf { it.downloadedBytes }
       val stateLabel = when {
         errors.containsKey(hash) -> "Error"
-        !status.hasMetadata() -> "Fetching metadata…"
-        status.isSeeding || status.progress() >= 0.9999f -> "Downloaded"
-        status.downloadRate() > 0 -> "Downloading"
+        !snap.hasMetadata -> "Fetching metadata…"
+        snap.isSeeding || snap.progress >= 0.9999f -> "Downloaded"
+        snap.downloadRate > 0 -> "Downloading"
         else -> "Streaming ready"
       }
       result += TorrentUi(
         infoHash = hash,
-        name = catalogMetadata.title(hash) ?: status.name().takeIf { it.isNotBlank() } ?: saved.name,
+        name = catalogMetadata.title(hash) ?: snap.name.takeIf { it.isNotBlank() } ?: saved.name,
         state = stateLabel,
-        progress = status.progress().coerceIn(0f, 1f),
-        downloadRate = status.downloadRate().toLong(),
-        uploadRate = status.uploadRate().toLong(),
-        peers = status.numPeers(),
-        seeds = status.numSeeds(),
+        progress = snap.progress.coerceIn(0f, 1f),
+        downloadRate = snap.downloadRate,
+        uploadRate = snap.uploadRate,
+        peers = snap.peers,
+        seeds = snap.seeds,
         totalBytes = totalBytes,
         doneBytes = doneBytes,
-        hasMetadata = status.hasMetadata(),
+        hasMetadata = snap.hasMetadata,
         files = audioFiles,
         error = errors[hash],
         coverUrl = saved.coverUrl,
