@@ -591,8 +591,7 @@ class DesktopReadAlongRepository(
       val pcm = withContext(Dispatchers.IO) {
         FfmpegAudioDecoder.decodeWindow(snapshot.audioSourceUrlOrPath, decodeStart, decodeDur)
       }
-      val prompt = if (isScript) null else buildNarrationPrompt(book.book.title, chapterHint)
-      val rawWords = whisper.transcribe(modelFile, pcm, prompt, DesktopWhisperEngine.defaultThreads())
+      val rawWords = whisper.transcribe(modelFile, pcm, null, DesktopWhisperEngine.defaultThreads())
       val shifted = rawWords.map { SpeechWord(it.text, it.startMs + decodeStart, it.endMs + decodeStart) }
       val elapsedMs = ((System.nanoTime() - wallStart) / 1_000_000L).coerceAtLeast(1L)
       lastSyncSpeedRatio = (decodeDur.toFloat() / elapsedMs.toFloat()).coerceIn(0.1f, 50f)
@@ -608,17 +607,21 @@ class DesktopReadAlongRepository(
         assembled.forEach { baseTimings[it.id] = it }
       } else {
         val combinedWords = if (lastWindowEndMs in (windowStartMs - 1_500L)..(windowStartMs + 1_500L) && lastWindowTailWords.isNotEmpty()) {
-          (lastWindowTailWords + shifted).distinctBy { "${it.text}:${it.startMs / 80}" }.sortedBy { it.startMs }
+          val keptPrefix = lastWindowTailWords.filter { (it.startMs + it.endMs) / 2L < windowStartMs }.sortedBy { it.startMs }
+          val keptCurrent = shifted.filter { (it.startMs + it.endMs) / 2L >= windowStartMs }.sortedBy { it.startMs }
+          if (keptPrefix.isEmpty()) shifted else if (keptCurrent.isEmpty()) keptPrefix else (keptPrefix + keptCurrent).sortedBy { it.startMs }
         } else shifted
         lastWindowEndMs = windowEndMs
-        lastWindowTailWords = shifted.filter { it.endMs >= windowEndMs - 6_000L }
+        val tail = shifted.filter { it.endMs >= windowEndMs - 6_000L }
+        lastWindowTailWords = if (tail.size <= 45) tail else emptyList()
 
         val hintIdx = anchorHintSentenceIndex(windowStartMs)
           ?: chapterHint?.let { ch -> sentences.indexOfFirst { it.chapterIndex == ch }.takeIf { it >= 0 } }
         val matched = matcher?.align(combinedWords, hintIdx).orEmpty()
         val filtered = filterMonotonic(matched)
-        store.saveWindow(track, book.id, windowStartMs, windowEndMs, filtered, complete = true, persistText = false)
-        filtered.forEach { baseTimings[it.id] = it }
+        val newLines = filtered.filter { it.id !in baseTimings }
+        store.saveWindow(track, book.id, windowStartMs, windowEndMs, newLines, complete = true, persistText = false)
+        newLines.forEach { baseTimings[it.id] = it }
       }
 
       if (currentBook?.id == book.id && mutable.value.track == track) {
@@ -666,20 +669,45 @@ class DesktopReadAlongRepository(
   }
 
   private fun filterMonotonic(matches: List<TimedLine>): List<TimedLine> {
-    val existing = baseTimings.values.sortedBy { it.startTimeMs }
-    return matches.filter { candidate ->
-      val prevEnd = existing.lastOrNull { it.id < candidate.id }?.startTimeMs ?: -1L
-      prevEnd < 0L || candidate.startTimeMs >= prevEnd - 2_000L
+    if (matches.isEmpty() || sentences.isEmpty()) return matches
+    val idxById = HashMap<Long, Int>(sentences.size)
+    sentences.forEachIndexed { idx, s -> idxById[s.id] = idx }
+    val anchors = baseTimings.values
+      .asSequence()
+      .filter { it.isTimed }
+      .mapNotNull { line -> idxById[line.id]?.let { Triple(it, line.startTimeMs, line.endTimeMs) } }
+      .sortedBy { it.first }
+      .toList()
+    val ordered = matches.mapNotNull { line -> idxById[line.id]?.let { it to line } }.sortedBy { it.first }
+    val accepted = ArrayList<TimedLine>(ordered.size)
+    var lastEnd = Long.MIN_VALUE
+    for ((idx, candidate) in ordered) {
+      val pos = anchors.binarySearch { it.first.compareTo(idx) }
+      if (pos >= 0) {
+        accepted += candidate
+        lastEnd = maxOf(lastEnd, anchors[pos].third)
+        continue
+      }
+      val ins = -pos - 1
+      val prev = anchors.getOrNull(ins - 1)
+      val next = anchors.getOrNull(ins)
+      val floorEnd = maxOf(prev?.third ?: Long.MIN_VALUE, lastEnd)
+      if (floorEnd > Long.MIN_VALUE) {
+        if (candidate.endTimeMs <= floorEnd + 200L) continue
+        if (candidate.startTimeMs < floorEnd - 4_000L) continue
+      }
+      if (next != null) {
+        if (candidate.startTimeMs >= next.second - 200L) continue
+        if (candidate.endTimeMs > next.second + 4_000L) continue
+      }
+      val clampedStart = if (floorEnd > Long.MIN_VALUE) maxOf(candidate.startTimeMs, floorEnd) else candidate.startTimeMs
+      val clampedEnd = if (next != null) minOf(candidate.endTimeMs, next.second) else candidate.endTimeMs
+      val tokenCount = ReadAlongText.tokens(sentences[idx].text).size.coerceAtLeast(1)
+      if (!NarrationMatcher.isPlausibleTiming(tokenCount, clampedStart, clampedEnd)) continue
+      accepted += candidate.copy(startTimeMs = clampedStart, endTimeMs = clampedEnd)
+      lastEnd = clampedEnd
     }
-  }
-
-  private fun buildNarrationPrompt(title: String, hintChapter: Int?): String {
-    val parts = ArrayList<String>()
-    if (title.isNotBlank()) parts += title.take(60)
-    if (hintChapter != null) {
-      sentences.firstOrNull { it.chapterIndex == hintChapter }?.text?.take(120)?.let { parts += it }
-    }
-    return parts.joinToString(". ").take(200)
+    return accepted.sortedBy { it.startTimeMs }
   }
 
   override fun close() {

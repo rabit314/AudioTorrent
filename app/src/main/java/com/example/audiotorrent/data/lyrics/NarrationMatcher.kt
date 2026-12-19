@@ -68,7 +68,8 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
     fun strictComplete(index: Int, pairs: List<Pair<Int, Int>>): Boolean {
       val count = sentenceTokenCounts[index]
       val covered = pairs.map { tokens[it.second].within }.toSet()
-      return count >= 3 && 0 in covered && count - 1 in covered && covered.size.toDouble() / count >= 0.70
+      if (!(count >= 3 && 0 in covered && count - 1 in covered && covered.size.toDouble() / count >= 0.70)) return false
+      return isPlausibleTiming(count, words[pairs.first().first].startMs, words[pairs.last().first].endMs)
     }
 
     val matchedSentenceOrder = groups.keys.sorted()
@@ -131,7 +132,7 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
         val estWordIdx = (pairs.last().first + missedEnd).coerceIn(pairs.last().first, nextWordIdx - 1)
         minOf(words[nextWordIdx].startMs, words[estWordIdx].endMs)
       }
-      if (endMs > startMs) {
+      if (isPlausibleTiming(count, startMs, endMs)) {
         interiorRecovered[sentenceIndex] = startMs to endMs
       }
     }
@@ -150,6 +151,7 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
         val tokenCount = sentenceTokenCounts[sentenceIndex]
         val covered = pairs.map { tokens[it.second].within }.toSet()
         if (tokenCount !in 1..2 || covered.size != tokenCount) continue
+        if (!isPlausibleTiming(tokenCount, words[pairs.first().first].startMs, words[pairs.last().first].endMs)) continue
         val anchored = confident.any { neighbor ->
           if (abs(neighbor - sentenceIndex) != 1 || sentences[neighbor].chapterIndex != sentences[sentenceIndex].chapterIndex) false
           else {
@@ -171,7 +173,7 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
       val bounds = interiorRecovered[sentenceIndex]
       val startMs = bounds?.first ?: words[pairs.first().first].startMs
       val endMs = bounds?.second ?: words[pairs.last().first].endMs
-      if (endMs <= startMs) return@mapNotNull null
+      if (!isPlausibleTiming(sentenceTokenCounts[sentenceIndex], startMs, endMs)) return@mapNotNull null
       TimedLine(sentences[sentenceIndex].id, startMs, endMs, sentences[sentenceIndex].text)
     }.sortedBy { it.startTimeMs }
   }
@@ -224,6 +226,24 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
   private fun key(a: String, b: String, c: String) = "$a\u0001$b\u0001$c"
 
   companion object {
+    internal const val MAX_PLAUSIBLE_WORDS_PER_SEC = 8.5
+
+    /**
+     * Rejects physically impossible compressed timestamps (e.g. Whisper prompt echoes or segment-edge
+     * hallucination bursts where 6-15 words are stamped inside 150-500ms). Decoded 16kHz PCM is
+     * always at 1.0x narration speed regardless of ExoPlayer playback speed.
+     */
+    internal fun isPlausibleTiming(tokenCount: Int, startMs: Long, endMs: Long): Boolean {
+      val durationMs = endMs - startMs
+      if (durationMs <= 0L || tokenCount <= 0) return false
+      return when {
+        tokenCount >= 4 -> tokenCount / (durationMs / 1000.0) <= MAX_PLAUSIBLE_WORDS_PER_SEC
+        tokenCount == 3 -> durationMs >= 260L
+        tokenCount == 2 -> durationMs >= 160L
+        else -> durationMs >= 80L
+      }
+    }
+
     private val CONTRACTIONS = mapOf(
       "don't" to listOf("do", "not"),
       "doesn't" to listOf("does", "not"),

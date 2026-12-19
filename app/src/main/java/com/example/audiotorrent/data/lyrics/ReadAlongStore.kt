@@ -301,6 +301,45 @@ class ReadAlongStore(private val database: TorrentDatabase) {
     } finally { db.endTransaction() }
   }
 
+  /**
+   * Prunes specifically corrupted narration timing rows (e.g. legacy prompt-echo bursts) and
+   * invalidates only their enclosing 20s window markers so those passages re-sync cleanly without
+   * disturbing valid cached timings elsewhere in the track.
+   */
+  fun pruneCorruptedTimings(
+    track: ReadAlongTrack,
+    bookId: String,
+    badSentenceIds: Collection<Long>,
+    windowStartsToInvalidate: Collection<Long>,
+  ) {
+    if (badSentenceIds.isEmpty() && windowStartsToInvalidate.isEmpty()) return
+    val db = database.writableDatabase
+    db.beginTransaction()
+    try {
+      val current = db.rawQuery(
+        "SELECT book_id FROM readalong_tracks WHERE info_hash=? AND file_index=?",
+        arrayOf(track.infoHash, track.fileIndex.toString()),
+      ).use { if (it.moveToFirst()) it.getString(0) else null }
+      if (current != bookId) return
+      val fileIdx = track.fileIndex.toString()
+      badSentenceIds.forEach { sentenceId ->
+        db.delete(
+          "readalong_timings",
+          "info_hash=? AND file_index=? AND book_id=? AND sentence_id=?",
+          arrayOf(track.infoHash, fileIdx, bookId, sentenceId.toString()),
+        )
+      }
+      windowStartsToInvalidate.forEach { startMs ->
+        db.delete(
+          "readalong_windows",
+          "info_hash=? AND file_index=? AND book_id=? AND start_ms<=? AND end_ms>?",
+          arrayOf(track.infoHash, fileIdx, bookId, startMs.toString(), startMs.toString()),
+        )
+      }
+      db.setTransactionSuccessful()
+    } finally { db.endTransaction() }
+  }
+
   private fun persistImageAssets(bookId: String, assets: Map<String, BookImageAsset>): Map<String, String> {
     if (assets.isEmpty()) return emptyMap()
     val dir = BookImageUtils.safeBookDir(database.readAlongImagesDir, bookId)

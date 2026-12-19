@@ -153,7 +153,9 @@ jobjectArray runTranscribe(
     params.token_timestamps = true;
     params.max_len = 0;
     params.split_on_word = false;
-    params.max_tokens = 384;
+    const int audioSeconds = std::max(1, (size + 15999) / 16000);
+    // ~10 BPE tokens/sec accommodates brisk narration (~6 words/sec) while bounding repetition loops.
+    params.max_tokens = std::clamp(audioSeconds * 10, 96, 240);
     params.suppress_blank = true;
     params.suppress_nst = true;
     params.temperature = 0.0f;

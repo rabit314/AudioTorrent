@@ -81,4 +81,30 @@ class NarrationCoverageTest {
     val matched = NarrationMatcher(lines).align(spoken)
     assertEquals(listOf(1L, 2L, 3L, 4L), matched.map { it.id })
   }
+
+  @Test fun compressedHallucinatedBurstsAreRejectedWhileRealNarrationMatches() {
+    val hallucinated1 = "So many things are just habits now."
+    val hallucinated2 = "He gets back to his feet."
+    val shortEcho = "Seven."
+    val realSpoken = "The grav field is off kilter and feels strangely light."
+    val lines = listOf(
+      sentence(1, hallucinated1),
+      sentence(2, hallucinated2),
+      sentence(3, shortEcho),
+      sentence(4, realSpoken),
+    )
+    // Simulate Whisper echoing upcoming prompt sentences in 30ms/word bursts (~33 w/s) at window start,
+    // followed by normal human narration (~3.3 w/s).
+    val burstTokens = ReadAlongText.tokens("$hallucinated1 $hallucinated2 $shortEcho")
+    val burstWords = burstTokens.mapIndexed { i, w -> SpeechWord(w, 178_560L + i * 30L, 178_560L + i * 30L + 25L) }
+    val realTokens = ReadAlongText.tokens(realSpoken)
+    val realWords = realTokens.mapIndexed { i, w -> SpeechWord(w, 201_000L + i * 300L, 201_000L + i * 300L + 260L) }
+
+    val matched = NarrationMatcher(lines).align(burstWords + realWords)
+    assertEquals(listOf(4L), matched.map { it.id })
+    assertTrue(NarrationMatcher.isPlausibleTiming(7, 178_560L, 181_000L))
+    assertFalse(NarrationMatcher.isPlausibleTiming(7, 178_560L, 178_790L))
+    assertFalse(NarrationMatcher.isPlausibleTiming(1, 139_320L, 139_380L))
+    assertTrue(NarrationMatcher.isPlausibleTiming(3, 332_530L, 333_000L))
+  }
 }

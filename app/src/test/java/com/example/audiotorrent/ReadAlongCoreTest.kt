@@ -459,6 +459,72 @@ class ReadAlongCoreTest {
     assertEquals(0, ReadAlongTimeline.activeIndex(lines, 120_000, 0))
   }
 
+  @Test fun stitchNarrationWordsUsesBoundaryMidpointAndDeduplicatesSeam() {
+    val prefix = listOf(
+      SpeechWord("from", 38_600, 39_000),
+      SpeechWord("prev", 39_100, 39_600),
+      SpeechWord("hello", 39_700, 39_950),
+      SpeechWord("padTail", 40_100, 40_400),
+    )
+    val current = listOf(
+      SpeechWord("noisyZero", 38_500, 38_800),
+      SpeechWord("noisyPad", 39_100, 39_400),
+      SpeechWord("Hello", 39_900, 40_200),
+      SpeechWord("next", 40_300, 40_700),
+    )
+    val stitched = ReadAlongRepository.stitchNarrationWords(prefix, current, boundaryMs = 40_000L)
+    assertEquals(listOf("from", "prev", "hello", "next"), stitched.map { it.text })
+  }
+
+  @Test fun monotonicFilterRejectsNestedHallucinationsAndClampsBoundaryBleed() {
+    val sentences = listOf(
+      BookSentence(10L, 1, "Ch 1", "Crew stagger out of the dark across the broken deck."),
+      BookSentence(11L, 1, "Ch 1", "Around them the battered ship starts to come alive again."),
+      BookSentence(12L, 1, "Ch 1", "It is hard to kill a ship like this."),
+    )
+    val idxById = mapOf(10L to 0, 11L to 1, 12L to 2)
+    val counts = IntArray(sentences.size) { ReadAlongText.tokens(sentences[it].text).size }
+    val committed = mapOf(10L to TimedLine(10L, 333_740L, 341_270L, sentences[0].text))
+
+    val candidates = listOf(
+      // Genuine window-edge t0=0 overlap (2.77s bleed before prev ended, ends cleanly at 345.0s -> 3.73s for 10 words).
+      TimedLine(11L, 338_500L, 345_000L, sentences[1].text),
+      // Nested hallucination stamped entirely inside sentence 10 (338.67s..339.04s).
+      TimedLine(12L, 338_670L, 339_040L, sentences[2].text),
+    )
+    val filtered = ReadAlongRepository.filterAndClampMonotonicMatches(candidates, committed, idxById, counts)
+    assertEquals(listOf(11L), filtered.map { it.id })
+    assertEquals(341_270L, filtered.single().startTimeMs)
+    assertEquals(345_000L, filtered.single().endTimeMs)
+  }
+
+  @Test fun sanitizePersistedTimingsPrunesImpossibleBurstsAndClampsMildOverlap() {
+    val sentences = listOf(
+      BookSentence(1L, 1, "Ch 1", "The greatest cruelty was not being deprived of what we wanted."),
+      BookSentence(2L, 1, "Ch 1", "The greatest cruelty as it turned out was being given it."),
+      BookSentence(3L, 1, "Ch 1", "So many things are just habits now."),
+      BookSentence(4L, 1, "Ch 1", "He gets back to his feet."),
+      BookSentence(5L, 1, "Ch 1", "The grav field is off kilter."),
+    )
+    val counts = IntArray(sentences.size) { ReadAlongText.tokens(sentences[it].text).size }
+    val persisted = listOf(
+      TimedLine(1L, 72_830L, 81_490L, ""),
+      // Mild 2.99s window-edge bleed (valid after clamping to 81_490..85_850 -> 11 words in 4.36s).
+      TimedLine(2L, 78_500L, 85_850L, ""),
+      // Corrupted prompt-echo bursts at decodeStart of window 180s (30+ words/sec).
+      TimedLine(3L, 178_560L, 178_790L, ""),
+      TimedLine(4L, 178_790L, 178_940L, ""),
+      // Valid later sentence.
+      TimedLine(5L, 201_740L, 204_080L, ""),
+    )
+    val result = ReadAlongRepository.sanitizePersistedTimings(sentences, counts, persisted)
+    assertEquals(listOf(3L, 4L), result.corruptedIds)
+    assertTrue(160_000L in result.invalidatedWindowStarts && 180_000L in result.invalidatedWindowStarts)
+    assertFalse(60_000L in result.invalidatedWindowStarts || 80_000L in result.invalidatedWindowStarts)
+    assertEquals(setOf(1L, 2L, 5L), result.cleanTimings.keys)
+    assertEquals(81_490L, result.cleanTimings.getValue(2L).startTimeMs)
+  }
+
   private fun timedWords(text: String) = ReadAlongText.tokens(text).mapIndexed { i, word -> SpeechWord(word, i * 500L, (i + 1) * 500L) }
   private fun audio(index: Int, path: String) = AudioFile(index, path, path.substringAfterLast('/'), 100, 100, true)
 }

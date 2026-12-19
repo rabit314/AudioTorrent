@@ -239,11 +239,26 @@ class ReadAlongRepository(
           )
         }
         if (!current(track, version)) return@launch
+        val sanitized = if (book.source == TextSyncSource.NARRATION && existing.isNotEmpty()) {
+          withContext(Dispatchers.Default) { sanitizePersistedTimings(loaded, tokenCounts, existing) }
+        } else null
+        if (!current(track, version)) return@launch
+        val effectiveWindows = if (sanitized != null && sanitized.corruptedIds.isNotEmpty()) {
+          withContext(Dispatchers.IO) {
+            store.pruneCorruptedTimings(track, book.id, sanitized.corruptedIds, sanitized.invalidatedWindowStarts)
+          }
+          if (!current(track, version)) return@launch
+          Log.d(
+            "ReadAlongPerf",
+            "prunedCorrupted=${sanitized.corruptedIds.size} invalidatedWindows=${sanitized.invalidatedWindowStarts.size}",
+          )
+          storedWindows.filterNot { range -> sanitized.invalidatedWindowStarts.any { ws -> ws in range.first until range.last } }
+        } else storedWindows
         source = book; sentences = loaded; rebuildSentenceIndex(loaded); sentenceTokenCounts = tokenCounts
-        cachedWindows = storedWindows.toMutableList(); matcher = loadedMatcher
+        cachedWindows = effectiveWindows.toMutableList(); matcher = loadedMatcher
         lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
         chapterHint = saved.third
-        timings = existing.associateByTo(LinkedHashMap()) { it.id }
+        timings = sanitized?.cleanTimings ?: existing.associateByTo(LinkedHashMap()) { it.id }
         // Only seed selectedHint from persisted chapter_hint when no acoustic timings exist yet;
         // once aligned, timestamp-based anchoring tracks playback progression cleanly.
         selectedHint = if (timings.isEmpty()) {
@@ -1211,7 +1226,6 @@ class ReadAlongRepository(
               emptyList()
             }
             val initialHint = anchorHintForWindow(start)
-            val narrationPrompt = buildNarrationPrompt(track, book, initialHint)
 
             suspend fun applyWords(recognized: List<SpeechWord>, publishNow: Boolean, updateTail: Boolean) {
               ensureActive()
@@ -1220,13 +1234,15 @@ class ReadAlongRepository(
               val words = stitchNarrationWords(stitchedPrefix, shifted, start)
               if (updateTail && shifted.isNotEmpty()) {
                 lastNarrationWindowEndMs = windowEnd
-                lastNarrationTailWords = shifted.filter { it.endMs >= windowEnd - NARRATION_STITCH_TAIL_MS }
+                val tail = shifted.filter { it.endMs >= windowEnd - NARRATION_STITCH_TAIL_MS }
+                // Guard against Whisper repetition loops contaminating the next window's stitch buffer.
+                lastNarrationTailWords = if (tail.size <= MAX_NARRATION_TAIL_WORDS) tail else emptyList()
               }
               val activeMatcher = matcher
               val hint = anchorHintForWindow(start)
               val rawMatched = withContext(Dispatchers.Default) { activeMatcher?.align(words, hint) ?: emptyList() }
               if (!valid()) return
-              val matched = filterMonotonicMatches(rawMatched)
+              val matched = filterAndClampMonotonicMatches(rawMatched, timings, sentenceIndexById, sentenceTokenCounts)
               if (matched.isNotEmpty()) {
                 val lastId = matched.last().id
                 val matchedIdx = sentenceIndexById[lastId] ?: -1
@@ -1250,11 +1266,11 @@ class ReadAlongRepository(
 
             if (!ahead) {
               // Immediate playhead window: use progressive balanced focus-first slices for low time-to-first-highlight.
-              val fullWords = speech.transcribeProgressiveWithPrompt(
+              // Never pass upcoming book text as initial_prompt in NARRATION mode: Whisper echoes the prompt at t=0.
+              val fullWords = speech.transcribeProgressive(
                 modelFile,
                 pcm,
                 (positionMs - decodeStart).coerceAtLeast(0),
-                narrationPrompt,
                 budget.threads,
               ) { partial ->
                 applyWords(partial, publishNow = true, updateTail = false)
@@ -1262,11 +1278,12 @@ class ReadAlongRepository(
               if (valid() && fullWords.isNotEmpty()) {
                 val shifted = fullWords.map { it.copy(startMs = it.startMs + decodeStart, endMs = it.endMs + decodeStart) }
                 lastNarrationWindowEndMs = windowEnd
-                lastNarrationTailWords = shifted.filter { it.endMs >= windowEnd - NARRATION_STITCH_TAIL_MS }
+                val tail = shifted.filter { it.endMs >= windowEnd - NARRATION_STITCH_TAIL_MS }
+                lastNarrationTailWords = if (tail.size <= MAX_NARRATION_TAIL_WORDS) tail else emptyList()
               }
             } else {
-              // Lookahead windows: single Whisper pass eliminates redundant neural overlap.
-              val words = speech.transcribeWithPrompt(modelFile, pcm, narrationPrompt, budget.threads)
+              // Lookahead windows: single pure-acoustic Whisper pass without prompt priming.
+              val words = speech.transcribe(modelFile, pcm, budget.threads)
               applyWords(words, publishNow = false, updateTail = true)
             }
 
@@ -1663,64 +1680,6 @@ class ReadAlongRepository(
     return lastMatchedSentenceHint ?: mutable.value.activeLineIndex.takeIf { it >= 0 }
   }
 
-  private fun filterMonotonicMatches(matched: List<TimedLine>): List<TimedLine> {
-    if (matched.isEmpty() || timings.isEmpty() || sentenceIndexById.isEmpty()) return matched
-    val anchors = timings.values
-      .asSequence()
-      .filter { it.isTimed }
-      .mapNotNull { line -> sentenceIndexById[line.id]?.let { it to line.startTimeMs } }
-      .sortedBy { it.first }
-      .toList()
-    if (anchors.isEmpty()) return matched
-    return matched.filter { candidate ->
-      val idx = sentenceIndexById[candidate.id] ?: return@filter false
-      var pos = anchors.binarySearch { it.first.compareTo(idx) }
-      if (pos >= 0) return@filter true
-      pos = -pos - 1
-      val prev = anchors.getOrNull(pos - 1)
-      val next = anchors.getOrNull(pos)
-      val okAfterPrev = prev == null || candidate.startTimeMs >= prev.second - MONOTONIC_TOLERANCE_MS
-      val okBeforeNext = next == null || candidate.startTimeMs <= next.second + MONOTONIC_TOLERANCE_MS
-      okAfterPrev && okBeforeNext
-    }
-  }
-
-  private fun stitchNarrationWords(prefix: List<SpeechWord>, current: List<SpeechWord>, boundaryMs: Long): List<SpeechWord> {
-    if (prefix.isEmpty()) return current
-    if (current.isEmpty()) return prefix
-    val cutoffMs = minOf(boundaryMs, current.first().startMs)
-    val keptPrefix = prefix.filter { (it.startMs + it.endMs) / 2L < cutoffMs }
-    if (keptPrefix.isEmpty()) return current
-    val keptCurrent = current.filter { (it.startMs + it.endMs) / 2L >= cutoffMs }
-    return (keptPrefix + keptCurrent).sortedBy { it.startMs }
-  }
-
-  private fun buildNarrationPrompt(
-    track: ReadAlongTrack,
-    book: StoredReadAlongBook,
-    hintSentence: Int?,
-  ): String? {
-    if (hintSentence == null || hintSentence !in sentences.indices) return null
-    val meta = catalogMetadata.book(track.infoHash)
-    val rawTitle = meta?.title?.takeIf { it.isNotBlank() } ?: book.book.title
-    val cleanTitle = rawTitle.replace(WHITESPACE_COLLAPSE_REGEX, " ").trim().take(60)
-    val from = (hintSentence - 1).coerceAtLeast(0)
-    val to = (hintSentence + 4).coerceAtMost(sentences.lastIndex)
-    val excerpt = (from..to)
-      .joinToString(" ") { sentences[it].text.trim() }
-      .replace(WHITESPACE_COLLAPSE_REGEX, " ")
-      .trim()
-      .split(' ')
-      .filter { it.isNotEmpty() }
-      .take(32)
-      .joinToString(" ")
-    return when {
-      cleanTitle.isNotEmpty() && excerpt.isNotEmpty() -> "$cleanTitle. $excerpt"
-      excerpt.isNotEmpty() -> excerpt
-      else -> null
-    }?.take(200)
-  }
-
   /**
    * Produces display lines from real [timings] plus derived gap interpolation without ever mutating
    * [timings], so real Whisper matches arriving later always overwrite estimates and persist cleanly.
@@ -1925,7 +1884,162 @@ class ReadAlongRepository(
     val WHITESPACE_COLLAPSE_REGEX = Regex("\\s+")
     const val SCRIPT_STICKY_GAP_MS = 6_000L
     const val NARRATION_STITCH_TAIL_MS = 6_000L
-    const val MONOTONIC_TOLERANCE_MS = 5_000L
+    const val MAX_NARRATION_TAIL_WORDS = 45
+    const val MAX_BOUNDARY_CLAMP_MS = 4_000L
+    const val NESTED_OVERLAP_MARGIN_MS = 200L
+
+    internal data class TimingAnchor(val index: Int, val startMs: Long, val endMs: Long)
+    internal data class SanitizedTimings(
+      val cleanTimings: LinkedHashMap<Long, TimedLine>,
+      val corruptedIds: List<Long>,
+      val invalidatedWindowStarts: Set<Long>,
+    )
+
+    /**
+     * Stitches the interior tail of window N with the interior of window N+1 at the exact
+     * window boundary [boundaryMs] (midpoint of the ±1.5s decode pad), discarding window N+1's
+     * noisy `t0 = 0` leading pad whenever window N has interior words before [boundaryMs].
+     */
+    internal fun stitchNarrationWords(
+      prefix: List<SpeechWord>,
+      current: List<SpeechWord>,
+      boundaryMs: Long,
+    ): List<SpeechWord> {
+      if (prefix.isEmpty()) return current
+      if (current.isEmpty()) return prefix
+      val keptPrefix = prefix.filter { (it.startMs + it.endMs) / 2L < boundaryMs }.sortedBy { it.startMs }
+      if (keptPrefix.isEmpty()) return current
+      val keptCurrent = current.filter { (it.startMs + it.endMs) / 2L >= boundaryMs }.sortedBy { it.startMs }
+      if (keptCurrent.isEmpty()) return keptPrefix
+      val tailNorm = TranscriptAssembler.normalizedToken(keptPrefix.last().text)
+      val firstNorm = TranscriptAssembler.normalizedToken(keptCurrent.first().text)
+      val seamGap = keptCurrent.first().startMs - keptPrefix.last().endMs
+      val dedupedCurrent = if (tailNorm.isNotEmpty() && tailNorm == firstNorm && seamGap in -450L..450L) {
+        keptCurrent.drop(1)
+      } else keptCurrent
+      return (keptPrefix + dedupedCurrent).sortedBy { it.startMs }
+    }
+
+    /**
+     * Rejects out-of-order or nested matches against committed timings and smoothly clamps
+     * minor window-edge `t0 = 0` start/end bleeds (<= 4s) so highlights never jump forward
+     * before the previous sentence finishes.
+     */
+    internal fun filterAndClampMonotonicMatches(
+      matched: List<TimedLine>,
+      existingTimings: Map<Long, TimedLine>,
+      sentenceIndexById: Map<Long, Int>,
+      sentenceTokenCounts: IntArray,
+    ): List<TimedLine> {
+      if (matched.isEmpty() || sentenceIndexById.isEmpty()) return matched
+      val anchors = existingTimings.values
+        .asSequence()
+        .filter { it.isTimed }
+        .mapNotNull { line -> sentenceIndexById[line.id]?.let { TimingAnchor(it, line.startTimeMs, line.endTimeMs) } }
+        .sortedBy { it.index }
+        .toList()
+      val orderedCandidates = matched
+        .mapNotNull { line -> sentenceIndexById[line.id]?.let { it to line } }
+        .sortedBy { it.first }
+      val accepted = ArrayList<TimedLine>(orderedCandidates.size)
+      var lastAcceptedEndMs = Long.MIN_VALUE
+
+      for ((idx, candidate) in orderedCandidates) {
+        val pos = anchors.binarySearch { it.index.compareTo(idx) }
+        if (pos >= 0) {
+          val committed = anchors[pos]
+          accepted += candidate
+          lastAcceptedEndMs = maxOf(lastAcceptedEndMs, committed.endMs)
+          continue
+        }
+        val ins = -pos - 1
+        val prev = anchors.getOrNull(ins - 1)
+        val next = anchors.getOrNull(ins)
+
+        val floorEndMs = maxOf(prev?.endMs ?: Long.MIN_VALUE, lastAcceptedEndMs)
+        if (floorEndMs > Long.MIN_VALUE) {
+          // Reject candidates completely nested inside an earlier sentence or heavily out of order.
+          if (candidate.endTimeMs <= floorEndMs + NESTED_OVERLAP_MARGIN_MS) continue
+          if (candidate.startTimeMs < floorEndMs - MAX_BOUNDARY_CLAMP_MS) continue
+        }
+        if (next != null) {
+          if (candidate.startTimeMs >= next.startMs - NESTED_OVERLAP_MARGIN_MS) continue
+          if (candidate.endTimeMs > next.startMs + MAX_BOUNDARY_CLAMP_MS) continue
+        }
+
+        val clampedStart = if (floorEndMs > Long.MIN_VALUE) maxOf(candidate.startTimeMs, floorEndMs) else candidate.startTimeMs
+        val clampedEnd = if (next != null) minOf(candidate.endTimeMs, next.startMs) else candidate.endTimeMs
+        val tokenCount = sentenceTokenCounts.getOrElse(idx) { 1 }
+        if (!NarrationMatcher.isPlausibleTiming(tokenCount, clampedStart, clampedEnd)) continue
+
+        val adjusted = if (clampedStart != candidate.startTimeMs || clampedEnd != candidate.endTimeMs) {
+          candidate.copy(startTimeMs = clampedStart, endTimeMs = clampedEnd)
+        } else candidate
+        accepted += adjusted
+        lastAcceptedEndMs = clampedEnd
+      }
+      return accepted.sortedBy { it.startTimeMs }
+    }
+
+    /**
+     * Load-time hygiene for persisted NARRATION timings: identifies physically impossible
+     * bursts (> 8.5 w/s) or nested overlaps so their rows and enclosing 20s windows can be
+     * pruned and re-synced cleanly, while gently clamping mild boundary overlaps in memory.
+     */
+    internal fun sanitizePersistedTimings(
+      sentences: List<BookSentence>,
+      sentenceTokenCounts: IntArray,
+      existing: List<TimedLine>,
+    ): SanitizedTimings {
+      if (sentences.isEmpty() || existing.isEmpty()) {
+        return SanitizedTimings(LinkedHashMap(), emptyList(), emptySet())
+      }
+      val byId = existing.associateBy { it.id }
+      val clean = LinkedHashMap<Long, TimedLine>(existing.size)
+      val corrupted = ArrayList<Long>()
+      val invalidatedWindows = LinkedHashSet<Long>()
+      var prevValidEndMs = Long.MIN_VALUE
+
+      fun flagCorrupted(line: TimedLine) {
+        corrupted += line.id
+        if (line.startTimeMs >= 0L) {
+          invalidatedWindows += (line.startTimeMs / 20_000L) * 20_000L
+          invalidatedWindows += ((line.startTimeMs + 1_500L) / 20_000L) * 20_000L
+        }
+      }
+
+      for (i in sentences.indices) {
+        val line = byId[sentences[i].id] ?: continue
+        if (!line.isTimed) continue
+        val tok = sentenceTokenCounts.getOrElse(i) { 1 }
+        if (!NarrationMatcher.isPlausibleTiming(tok, line.startTimeMs, line.endTimeMs)) {
+          flagCorrupted(line)
+          continue
+        }
+        if (prevValidEndMs > Long.MIN_VALUE) {
+          if (line.endTimeMs <= prevValidEndMs + NESTED_OVERLAP_MARGIN_MS) {
+            flagCorrupted(line)
+            continue
+          }
+          if (line.startTimeMs < prevValidEndMs) {
+            if (prevValidEndMs - line.startTimeMs <= MAX_BOUNDARY_CLAMP_MS &&
+              NarrationMatcher.isPlausibleTiming(tok, prevValidEndMs, line.endTimeMs)
+            ) {
+              val clamped = line.copy(startTimeMs = prevValidEndMs)
+              clean[clamped.id] = clamped
+              prevValidEndMs = clamped.endTimeMs
+              continue
+            } else {
+              flagCorrupted(line)
+              continue
+            }
+          }
+        }
+        clean[line.id] = line
+        prevValidEndMs = line.endTimeMs
+      }
+      return SanitizedTimings(clean, corrupted, invalidatedWindows)
+    }
 
     internal fun computeInterpolatedGaps(
       sentences: List<BookSentence>,
@@ -1949,13 +2063,13 @@ class ReadAlongRepository(
             val gapCount = j - i - 1
             if (endTiming != null && endTiming.isTimed && gapCount in 1..8) {
               val gapDurationMs = endTiming.startTimeMs - startTiming.endTimeMs
-              if (gapDurationMs in 300L..40_000L) {
+              if (gapDurationMs in 300L..30_000L) {
                 var totalWords = 0
                 for (k in i + 1 until j) totalWords += sentenceTokenCounts.getOrElse(k) { 1 }
                 totalWords = totalWords.coerceAtLeast(1)
                 val wordsPerSecond = totalWords / (gapDurationMs / 1000.0)
                 // Guard against interpolating across omitted printed passages or long non-speech pauses.
-                if (wordsPerSecond in 0.8..7.5) {
+                if (wordsPerSecond in 1.1..6.5) {
                   var cursorMs = startTiming.endTimeMs
                   for (k in i + 1 until j) {
                     val s = sentences[k]
