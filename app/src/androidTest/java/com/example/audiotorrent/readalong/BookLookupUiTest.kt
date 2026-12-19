@@ -56,14 +56,18 @@ class BookLookupUiTest {
     val context = compose.activity
     val name = "lookup-ui-${UUID.randomUUID()}.db"; val db = TorrentDatabase(context, name)
     val store = ReadAlongStore(db)
+    val lookupCount = java.util.concurrent.atomic.AtomicInteger(0)
     val failingCatalog = object : BookCatalog {
       override fun search(query: String) = emptyList<BookEdition>()
-      override fun lookup(request: BookLookupRequest) = BookLookupResult(
-        editions = emptyList(),
-        complete = false,
-        message = "LibGen verification needed.",
-        accessUrl = "https://libgen.li/",
-      )
+      override fun lookup(request: BookLookupRequest): BookLookupResult {
+        lookupCount.incrementAndGet()
+        return BookLookupResult(
+          editions = emptyList(),
+          complete = false,
+          message = "LibGen verification needed.",
+          accessUrl = "https://libgen.li/",
+        )
+      }
       override fun download(edition: BookEdition, renderedHtml: String?) = error("Unused")
     }
     val repo = ReadAlongRepository(
@@ -103,9 +107,19 @@ class BookLookupUiTest {
         repo.activate(bookTrack)
       }
       compose.waitUntil(5000) { repo.state.value.bookId == "loaded-id" }
+      val callsBeforeReplace = lookupCount.get()
       compose.onNodeWithTag("text-settings-button").performClick()
       compose.onNodeWithText("Replace edition").performClick()
-      compose.waitUntil(5000) { repo.state.value.lookupMessage == "LibGen verification needed." }
+      compose.waitUntil(5000) { lookupCount.get() > callsBeforeReplace && !repo.state.value.searching }
+      compose.waitForIdle()
+      // Dialog must stay open after lookup finishes when replacing an already-attached edition.
+      compose.onNodeWithText("Find book text").assertIsDisplayed()
+      val callsBeforeLibGen = lookupCount.get()
+      compose.onNodeWithText("LibGen").performClick()
+      compose.waitUntil(5000) { lookupCount.get() > callsBeforeLibGen && !repo.state.value.searching }
+      compose.waitForIdle()
+      compose.onNodeWithText("Find book text").assertIsDisplayed()
+      compose.onNodeWithText("LibGen verification needed.").assertIsDisplayed()
       compose.onNodeWithText("Done").performClick()
       compose.waitForIdle()
       compose.onAllNodesWithText("LibGen verification needed.").assertCountEquals(0)

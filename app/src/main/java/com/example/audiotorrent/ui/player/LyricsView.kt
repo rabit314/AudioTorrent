@@ -125,6 +125,8 @@ fun LyricsView(
     previousSuggestion = suggestedQuery
   }
   var showSearch by rememberSaveable(state.track) { mutableStateOf(false) }
+  var bookIdBeforeSearch by rememberSaveable(state.track) { mutableStateOf<String?>(null) }
+  var importStartedInSearch by rememberSaveable(state.track) { mutableStateOf(false) }
   var showOptions by remember { mutableStateOf(false) }
   var showTracks by remember(state.track) { mutableStateOf(false) }
   var showChapters by remember(state.track) { mutableStateOf(false) }
@@ -190,7 +192,12 @@ fun LyricsView(
       provider = textProvider,
     )
   }
-  val findText = { showSearch = true; search() }
+  val findText = {
+    bookIdBeforeSearch = state.bookId
+    importStartedInSearch = false
+    showSearch = true
+    search()
+  }
   val startScriptGeneration = {
     showSearch = false
     showAccess = false
@@ -231,8 +238,20 @@ fun LyricsView(
     repository.setVisible(isVisible)
     onDispose { repository.setVisible(false) }
   }
-  LaunchedEffect(state.bookId, state.phase, state.searching) {
-    if (state.bookId != null && state.phase != ReadAlongPhase.LOADING && !state.searching) showSearch = false
+  LaunchedEffect(showSearch, state.bookId, state.phase, state.searching) {
+    if (!showSearch) {
+      importStartedInSearch = false
+    } else if (state.phase == ReadAlongPhase.LOADING && !state.searching) {
+      importStartedInSearch = true
+    } else if (
+      state.bookId != null &&
+      state.phase != ReadAlongPhase.LOADING &&
+      !state.searching &&
+      (state.bookId != bookIdBeforeSearch || importStartedInSearch)
+    ) {
+      showSearch = false
+      importStartedInSearch = false
+    }
   }
   LaunchedEffect(state.interactiveAccessNonce, state.accessUrl, isVisible) {
     if (isVisible && state.accessUrl != null && state.interactiveAccessNonce > handledAccessNonce) {
