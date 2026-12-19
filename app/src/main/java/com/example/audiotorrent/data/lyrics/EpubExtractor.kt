@@ -2,9 +2,12 @@ package com.example.audiotorrent.data.lyrics
 
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
+import org.jsoup.nodes.TextNode
 import org.jsoup.parser.Parser
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.util.Base64
+import java.util.Locale
 import java.util.zip.ZipInputStream
 
 object EpubExtractor {
@@ -52,6 +55,24 @@ object EpubExtractor {
       ).filter { it.isNotBlank() }.joinToString(" ").takeIf { it.isNotBlank() }
     }.joinToString(", ").ifBlank { "Unknown Author" }
 
+    val decodedBinaries = LinkedHashMap<String, BookImageAsset>()
+    var totalImageBytes = 0L
+    for (binary in doc.select("FictionBook > binary")) {
+      if (decodedBinaries.size >= BookImageUtils.MAX_IMAGES_PER_BOOK || totalImageBytes >= BookImageUtils.MAX_TOTAL_IMAGE_BYTES) break
+      val id = binary.attr("id").trim()
+      if (id.isBlank()) continue
+      val encoded = binary.text().trim()
+      if (encoded.isBlank() || encoded.length > BookImageUtils.MAX_SINGLE_IMAGE_BYTES * 2) continue
+      val bytes = runCatching { Base64.getMimeDecoder().decode(encoded) }.getOrNull() ?: continue
+      if (bytes.size > BookImageUtils.MAX_SINGLE_IMAGE_BYTES || totalImageBytes + bytes.size > BookImageUtils.MAX_TOTAL_IMAGE_BYTES) continue
+      val mime = BookImageUtils.detectRasterMimeType(bytes, binary.attr("content-type")) ?: continue
+      val (w, h) = BookImageUtils.probeDimensions(bytes)
+      if (!BookImageUtils.isSubstantialImage(w, h)) continue
+      decodedBinaries[id.lowercase(Locale.ROOT)] = BookImageAsset(id.lowercase(Locale.ROOT), mime, bytes, w, h)
+      totalImageBytes += bytes.size
+    }
+    val referencedAssets = LinkedHashMap<String, BookImageAsset>()
+
     val bodies = doc.select("FictionBook > body").filterNot { it.attr("name").equals("notes", true) }
     val sectionEls = bodies.flatMap { body ->
       val topSections = body.children().filter { it.tagName().equals("section", true) }
@@ -61,8 +82,12 @@ object EpubExtractor {
     val chapters = sectionEls.mapIndexedNotNull { idx, section ->
       val heading = section.children().firstOrNull { it.tagName().equals("title", true) }?.text()?.trim()
         ?.takeIf { it.isNotBlank() } ?: "Section ${idx + 1}"
-      val text = extractFb2SectionText(section)
-      if (text.isBlank()) null
+      val (text, placements) = extractFb2SectionWithImages(section) { refId, alt ->
+        val asset = decodedBinaries[refId.lowercase(Locale.ROOT)] ?: return@extractFb2SectionWithImages null
+        referencedAssets.putIfAbsent(asset.id, asset)
+        ChapterImagePlacement(imageId = asset.id, charOffset = 0, altText = alt, width = asset.width, height = asset.height)
+      }
+      if (text.isBlank() && placements.isEmpty()) null
       else EpubChapter(
         index = idx + 1,
         id = "fb2_ch_${idx + 1}",
@@ -70,24 +95,41 @@ object EpubExtractor {
         title = heading.take(80),
         text = text,
         wordCount = ReadAlongText.tokens(text).size,
+        images = placements,
       )
     }
     require(chapters.isNotEmpty()) { "FB2 file has no readable chapters." }
-    return EpubBook(title, author, chapters)
+    return EpubBook(title, author, chapters, imageAssets = referencedAssets)
   }
 
-  private fun extractFb2SectionText(section: Element): String {
+  private fun extractFb2SectionWithImages(
+    section: Element,
+    resolveImage: (refId: String, alt: String) -> ChapterImagePlacement?,
+  ): Pair<String, List<ChapterImagePlacement>> {
     val out = ArrayList<String>()
+    val drafts = ArrayList<ChapterImagePlacement>()
+    fun resolveFb2ImageElement(el: Element) {
+      val rawHref = el.attr("l:href").ifBlank { el.attr("xlink:href") }.ifBlank { el.attr("href") }.trim()
+      val refId = rawHref.removePrefix("#").trim()
+      if (refId.isBlank()) return
+      val alt = el.attr("alt").ifBlank { el.attr("title") }.trim()
+      val placement = resolveImage(refId, alt) ?: return
+      val idx = drafts.size
+      drafts += placement
+      out += BookImageUtils.sentinel(idx).trim()
+    }
     fun walk(el: Element, skipTitle: Boolean) {
       for (child in el.children()) {
-        when (child.tagName().lowercase()) {
+        when (child.tagName().lowercase(Locale.ROOT)) {
           "title" -> if (!skipTitle) {
             val t = child.text().trim()
             if (t.isNotBlank()) out += t
           }
+          "image" -> resolveFb2ImageElement(child)
           "p", "subtitle", "v", "text-author" -> {
             val t = child.text().trim()
             if (t.isNotBlank()) out += t
+            child.select("image").forEach { resolveFb2ImageElement(it) }
           }
           "empty-line" -> Unit
           else -> walk(child, skipTitle = false)
@@ -95,7 +137,8 @@ object EpubExtractor {
       }
     }
     walk(section, skipTitle = true)
-    return out.joinToString("\n\n").replace(HORIZONTAL_WS_REGEX, " ").replace(MULTI_NEWLINE_REGEX, "\n\n").trim()
+    val normalized = out.joinToString("\n\n").replace(HORIZONTAL_WS_REGEX, " ").replace(MULTI_NEWLINE_REGEX, "\n\n").trim()
+    return BookImageUtils.extractPlacementsFromSentinels(normalized, drafts)
   }
 
   private fun extractFb2EntryFromZip(bytes: ByteArray): ByteArray? {
@@ -164,12 +207,31 @@ object EpubExtractor {
     )
   }
 
-  fun stripHtml(html: String): String {
-    val doc = org.jsoup.Jsoup.parse(html)
+  fun stripHtml(html: String): String = stripHtmlWithImages(html) { _, _ -> null }.first
+
+  fun stripHtmlWithImages(
+    html: String,
+    resolveImage: (src: String, alt: String) -> ChapterImagePlacement?,
+  ): Pair<String, List<ChapterImagePlacement>> {
+    val doc = Jsoup.parse(html)
     doc.select("script, style, nav").remove()
-    doc.select("br").forEach { it.before(org.jsoup.nodes.TextNode("\n")) }
-    doc.select("p, div, h1, h2, h3, li").forEach { it.appendChild(org.jsoup.nodes.TextNode("\n\n")) }
-    return doc.body().wholeText().replace('\u00a0', ' ').replace(HORIZONTAL_WS_REGEX, " ")
+    val drafts = ArrayList<ChapterImagePlacement>()
+    for (el in doc.select("img, image")) {
+      val rawSrc = when (el.tagName().lowercase(Locale.ROOT)) {
+        "img" -> el.attr("src").trim()
+        else -> el.attr("xlink:href").ifBlank { el.attr("href") }.trim()
+      }
+      if (rawSrc.isBlank() || rawSrc.startsWith("data:", ignoreCase = true)) continue
+      val alt = el.attr("alt").ifBlank { el.attr("title") }.trim()
+      val placement = resolveImage(rawSrc, alt) ?: continue
+      val idx = drafts.size
+      drafts += placement
+      el.before(TextNode(BookImageUtils.sentinel(idx)))
+    }
+    doc.select("br").forEach { it.before(TextNode("\n")) }
+    doc.select("p, div, h1, h2, h3, li").forEach { it.appendChild(TextNode("\n\n")) }
+    val normalized = doc.body().wholeText().replace('\u00a0', ' ').replace(HORIZONTAL_WS_REGEX, " ")
       .replace(MULTI_NEWLINE_REGEX, "\n\n").trim()
+    return BookImageUtils.extractPlacementsFromSentinels(normalized, drafts)
   }
 }

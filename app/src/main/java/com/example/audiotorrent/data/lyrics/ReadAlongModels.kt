@@ -14,6 +14,8 @@ data class ReadAlongTrack(val infoHash: String, val fileIndex: Int)
 data class BookSentence(
   val id: Long, val chapterIndex: Int, val chapterTitle: String, val text: String,
   val isParagraphStart: Boolean = false,
+  val charStart: Int = -1,
+  val charEnd: Int = -1,
 ) {
   /** Rebuilt from source on load; display metadata never changes a saved timing or identity. */
   fun withTiming(timing: TimedLine?): TimedLine =
@@ -182,9 +184,10 @@ object ReadAlongText {
       if (text.isNotBlank()) {
         val hash = digest("$identity:${chapter.index}:$start".toByteArray())
         val contentStart = start + raw.indexOfFirst { !it.isWhitespace() }
+        val contentEnd = start + raw.indexOfLast { !it.isWhitespace() } + 1
         val paragraphStart = result.isEmpty() || PARAGRAPH_BREAK_REGEX.containsMatchIn(chapter.text.substring(previousTextEnd, contentStart))
-        result += BookSentence(hash.take(15).toLong(16), chapter.index, chapter.title, text, paragraphStart)
-        previousTextEnd = start + raw.indexOfLast { !it.isWhitespace() } + 1
+        result += BookSentence(hash.take(15).toLong(16), chapter.index, chapter.title, text, paragraphStart, contentStart, contentEnd)
+        previousTextEnd = contentEnd
       }
       start = end
       end = iterator.next()

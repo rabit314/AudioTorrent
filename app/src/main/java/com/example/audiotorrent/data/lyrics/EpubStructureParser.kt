@@ -5,13 +5,29 @@ import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
 import java.io.InputStream
 import java.net.URI
+import java.net.URLDecoder
+import java.util.Locale
 import java.util.zip.ZipInputStream
 
-data class EpubBook(val title: String, val author: String, val chapters: List<EpubChapter>, val isbn: String? = null) {
+data class EpubBook(
+  val title: String,
+  val author: String,
+  val chapters: List<EpubChapter>,
+  val isbn: String? = null,
+  val imageAssets: Map<String, BookImageAsset> = emptyMap(),
+) {
   val totalWordCount: Int get() = chapters.sumOf { it.wordCount }
 }
 
-data class EpubChapter(val index: Int, val id: String, val href: String, val title: String, val text: String, val wordCount: Int)
+data class EpubChapter(
+  val index: Int,
+  val id: String,
+  val href: String,
+  val title: String,
+  val text: String,
+  val wordCount: Int,
+  val images: List<ChapterImagePlacement> = emptyList(),
+)
 
 /** Bounded EPUB container, OPF spine, EPUB 2 NCX and EPUB 3 navigation reader. */
 object EpubStructureParser {
@@ -20,7 +36,9 @@ object EpubStructureParser {
 
   fun parse(inputStream: InputStream): EpubBook {
     val entries = LinkedHashMap<String, String>()
-    var expanded = 0L
+    val rawImages = LinkedHashMap<String, ByteArray>()
+    var expandedText = 0L
+    var expandedImages = 0L
     var entryCount = 0
     ZipInputStream(inputStream).use { zip ->
       var entry = zip.nextEntry
@@ -28,18 +46,49 @@ object EpubStructureParser {
         require(++entryCount <= 10_000) { "EPUB contains too many files." }
         val name = entry.name.replace('\\', '/')
         if (!entry.isDirectory) {
-          val readable = name.substringAfterLast('.').lowercase() in setOf("xml", "opf", "xhtml", "html", "htm", "ncx")
-          val buffer = if (readable) java.io.ByteArrayOutputStream() else null
+          val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+          val readableText = ext in setOf("xml", "opf", "xhtml", "html", "htm", "ncx")
+          val readableImage = !readableText &&
+            BookImageUtils.isRasterExtension(name) &&
+            rawImages.size < BookImageUtils.MAX_IMAGES_PER_BOOK &&
+            expandedImages < BookImageUtils.MAX_TOTAL_IMAGE_BYTES
+          val buffer = if (readableText || readableImage) java.io.ByteArrayOutputStream() else null
+          var skipImage = false
           val chunk = ByteArray(8192)
           while (true) {
             val count = zip.read(chunk)
             if (count < 0) break
-            require(buffer == null || buffer.size() + count <= MAX_DOCUMENT) { "An EPUB chapter is too large." }
-            expanded += count
-            require(expanded <= MAX_EXPANDED) { "EPUB text exceeds the import limit." }
-            buffer?.write(chunk, 0, count)
+            if (readableText) {
+              require(buffer!!.size() + count <= MAX_DOCUMENT) { "An EPUB chapter is too large." }
+              expandedText += count
+              require(expandedText <= MAX_EXPANDED) { "EPUB text exceeds the import limit." }
+              buffer.write(chunk, 0, count)
+            } else if (readableImage && !skipImage) {
+              if (buffer!!.size() + count > BookImageUtils.MAX_SINGLE_IMAGE_BYTES ||
+                expandedImages + buffer.size() + count > BookImageUtils.MAX_TOTAL_IMAGE_BYTES
+              ) {
+                skipImage = true
+              } else {
+                buffer.write(chunk, 0, count)
+              }
+            } else {
+              expandedText += count
+              require(expandedText <= MAX_EXPANDED + BookImageUtils.MAX_TOTAL_IMAGE_BYTES) { "EPUB exceeds the import limit." }
+            }
           }
-          if (buffer != null) entries[name] = buffer.toString("UTF-8")
+          if (readableText && buffer != null) {
+            entries[name] = buffer.toString("UTF-8")
+          } else if (readableImage && !skipImage && buffer != null && buffer.size() > 0) {
+            val bytes = buffer.toByteArray()
+            val mime = BookImageUtils.detectRasterMimeType(bytes, name)
+            if (mime != null) {
+              val (w, h) = BookImageUtils.probeDimensions(bytes)
+              if (BookImageUtils.isSubstantialImage(w, h)) {
+                rawImages[name] = bytes
+                expandedImages += bytes.size
+              }
+            }
+          }
         }
         zip.closeEntry()
         entry = zip.nextEntry
@@ -47,6 +96,15 @@ object EpubStructureParser {
     }
     require(entries.isNotEmpty()) { "This file is not a readable EPUB." }
     fun entry(path: String) = entries[path] ?: entries.entries.firstOrNull { it.key.equals(path, true) }?.value
+    fun imageEntry(path: String): Pair<String, ByteArray>? {
+      rawImages[path]?.let { return path to it }
+      val decoded = runCatching { URLDecoder.decode(path, "UTF-8") }.getOrNull()
+      if (decoded != null) rawImages[decoded]?.let { return decoded to it }
+      return rawImages.entries.firstOrNull {
+        it.key.equals(path, true) || (decoded != null && it.key.equals(decoded, true))
+      }?.let { it.key to it.value }
+    }
+    val referencedAssets = LinkedHashMap<String, BookImageAsset>()
     val container = entry("META-INF/container.xml")?.let { Jsoup.parse(it, "", Parser.xmlParser()) }
     val requestedOpf = container?.getAllElements()?.firstOrNull { it.localTag() == "rootfile" }?.attr("full-path")
     val opfPath = requestedOpf?.takeIf { entry(it) != null }
@@ -73,19 +131,35 @@ object EpubStructureParser {
           if (link.text().isNotBlank()) titles.putIfAbsent(resolveHref(tocPath, link.attr("href")), link.text())
         }
       }
+    data class RawChapter(val id: String, val path: String, val title: String, val text: String, val words: Int, val images: List<ChapterImagePlacement>)
     val chapters = opf.getAllElements().filter { it.localTag() == "itemref" && it.attr("linear") != "no" }
       .mapNotNull { ref -> manifest[ref.attr("idref")] }.mapNotNull { item ->
         val path = resolveHref(opfPath, item.attr("href"))
         val html = entry(path) ?: return@mapNotNull null
-        val text = EpubExtractor.stripHtml(html)
-        if (text.isBlank()) return@mapNotNull null
+        val (text, placements) = EpubExtractor.stripHtmlWithImages(html) { rawSrc, alt ->
+          val resolvedPath = runCatching { resolveHref(path, rawSrc.substringBefore('#')) }.getOrNull() ?: return@stripHtmlWithImages null
+          val (canonicalPath, bytes) = imageEntry(resolvedPath) ?: return@stripHtmlWithImages null
+          val mime = BookImageUtils.detectRasterMimeType(bytes, canonicalPath) ?: return@stripHtmlWithImages null
+          val (w, h) = BookImageUtils.probeDimensions(bytes)
+          val assetId = canonicalPath.lowercase(Locale.ROOT)
+          referencedAssets.putIfAbsent(assetId, BookImageAsset(assetId, mime, bytes, w, h))
+          ChapterImagePlacement(imageId = assetId, charOffset = 0, altText = alt, width = w, height = h)
+        }
+        if (text.isBlank() && placements.isEmpty()) return@mapNotNull null
         val heading = Jsoup.parse(html).selectFirst("h1, h2, h3")?.text()
-        Triple(item.attr("id"), path, Triple(titles[path] ?: heading ?: "Chapter", text, ReadAlongText.tokens(text).size))
-      }.mapIndexed { index, (id, path, content) ->
-        EpubChapter(index + 1, id, path, content.first, content.second, content.third)
+        RawChapter(
+          id = item.attr("id"),
+          path = path,
+          title = titles[path] ?: heading ?: if (text.isBlank()) "Illustration" else "Chapter",
+          text = text,
+          words = ReadAlongText.tokens(text).size,
+          images = placements,
+        )
+      }.mapIndexed { index, raw ->
+        EpubChapter(index + 1, raw.id, raw.path, raw.title, raw.text, raw.words, raw.images)
       }
     require(chapters.isNotEmpty()) { "EPUB has no readable chapters in its reading order." }
-    return EpubBook(title, author, chapters, isbn)
+    return EpubBook(title, author, chapters, isbn, referencedAssets)
   }
 
   fun resolveHref(baseFile: String, href: String): String {

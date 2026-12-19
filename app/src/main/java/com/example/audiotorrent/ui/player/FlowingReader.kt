@@ -1,20 +1,36 @@
 package com.example.audiotorrent.ui.player
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -27,13 +43,19 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
 import com.example.audiotorrent.theme.ReaderPalette
 import com.example.audiotorrent.theme.ReaderThemePreset
 import com.example.audiotorrent.theme.readerPaletteFor
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import java.io.File
 import kotlin.math.roundToInt
 
 @Composable
@@ -52,6 +74,7 @@ internal fun FlowingReader(
   var anchorKey by rememberSaveable { mutableStateOf<String?>(null) }
   var anchorCharacter by rememberSaveable { mutableIntStateOf(0) }
   var restoringAnchor by remember { mutableStateOf(false) }
+  var expandedImage by remember { mutableStateOf<ReaderImage?>(null) }
   val fontScale = LocalDensity.current.fontScale
   val density = LocalDensity.current.density
   LaunchedEffect(list, paragraphs, following, visible) {
@@ -70,7 +93,7 @@ internal fun FlowingReader(
     val key = anchorKey ?: return@LaunchedEffect
     val character = anchorCharacter
     val index = paragraphs.indexOfFirst { it.key == key }
-    if (index < 0) return@LaunchedEffect
+    if (index < 0 || paragraphs[index].text.isEmpty()) return@LaunchedEffect
     restoringAnchor = true
     try {
       if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
@@ -115,9 +138,136 @@ internal fun FlowingReader(
   LazyColumn(state = list, modifier = modifier.onSizeChanged { viewportWidth = it.width }.testTag("readalong-lines"),
     contentPadding = PaddingValues(top = 4.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
     items(paragraphs, key = { it.key }) { paragraph ->
-      ReaderParagraphText(paragraph, textSize, activeId, selectedId, editing, palette, fontFamily, lineSpacingExtraSp, onTap, onLongPress,
-        onLayout = { layouts[paragraph.key] = it })
-      DisposableEffect(paragraph.key) { onDispose { layouts.remove(paragraph.key) } }
+      val inlineImage = paragraph.image
+      if (inlineImage != null) {
+        ReaderInlineImage(
+          image = inlineImage,
+          palette = palette,
+          onClick = { expandedImage = inlineImage },
+        )
+      } else {
+        ReaderParagraphText(paragraph, textSize, activeId, selectedId, editing, palette, fontFamily, lineSpacingExtraSp, onTap, onLongPress,
+          onLayout = { layouts[paragraph.key] = it })
+        DisposableEffect(paragraph.key) { onDispose { layouts.remove(paragraph.key) } }
+      }
+    }
+  }
+  expandedImage?.let { image ->
+    ExpandedReaderImageDialog(image = image, onDismiss = { expandedImage = null })
+  }
+}
+
+@Composable
+private fun ReaderInlineImage(
+  image: ReaderImage,
+  palette: ReaderPalette,
+  onClick: () -> Unit,
+) {
+  val file = remember(image.filePath) { File(image.filePath) }
+  if (!file.isFile) return
+  val ratio = remember(image.width, image.height) {
+    if (image.width > 0 && image.height > 0) {
+      (image.width.toFloat() / image.height.toFloat()).coerceIn(0.6f, 2.8f)
+    } else null
+  }
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(vertical = 6.dp)
+      .testTag("reader-image-${image.id}"),
+    horizontalAlignment = Alignment.CenterHorizontally,
+  ) {
+    val imageModifier = Modifier
+      .fillMaxWidth()
+      .let { mod -> if (ratio != null) mod.aspectRatio(ratio) else mod.heightIn(min = 100.dp, max = 340.dp) }
+      .heightIn(min = 80.dp, max = 360.dp)
+      .clip(RoundedCornerShape(12.dp))
+      .background(palette.chipContainer.copy(alpha = 0.35f))
+      .border(0.75.dp, palette.mutedText.copy(alpha = 0.22f), RoundedCornerShape(12.dp))
+      .clickable(onClick = onClick)
+    AsyncImage(
+      model = file,
+      contentDescription = image.altText.ifBlank { "Book illustration" },
+      contentScale = ContentScale.Fit,
+      modifier = imageModifier,
+    )
+    if (image.altText.isNotBlank()) {
+      Text(
+        text = image.altText,
+        style = MaterialTheme.typography.labelSmall,
+        color = palette.mutedText,
+        textAlign = TextAlign.Center,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.fillMaxWidth().padding(top = 4.dp, start = 8.dp, end = 8.dp),
+      )
+    }
+  }
+}
+
+@Composable
+private fun ExpandedReaderImageDialog(
+  image: ReaderImage,
+  onDismiss: () -> Unit,
+) {
+  val file = remember(image.filePath) { File(image.filePath) }
+  var scale by remember(image.filePath) { mutableFloatStateOf(1f) }
+  var offset by remember(image.filePath) { mutableStateOf(Offset.Zero) }
+  val transformState = rememberTransformableState { zoomChange, panChange, _ ->
+    val nextScale = (scale * zoomChange).coerceIn(1f, 4f)
+    scale = nextScale
+    offset = if (nextScale <= 1.01f) Offset.Zero else offset + panChange
+  }
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(Color.Black.copy(alpha = 0.92f))
+        .clickable(onClick = onDismiss),
+      contentAlignment = Alignment.Center,
+    ) {
+      AsyncImage(
+        model = file,
+        contentDescription = image.altText.ifBlank { "Expanded book illustration" },
+        contentScale = ContentScale.Fit,
+        modifier = Modifier
+          .fillMaxSize()
+          .padding(16.dp)
+          .graphicsLayer(
+            scaleX = scale,
+            scaleY = scale,
+            translationX = offset.x,
+            translationY = offset.y,
+          )
+          .transformable(state = transformState),
+      )
+      IconButton(
+        onClick = onDismiss,
+        modifier = Modifier
+          .align(Alignment.TopEnd)
+          .statusBarsPadding()
+          .padding(12.dp)
+          .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+      ) {
+        Icon(Icons.Default.Close, contentDescription = "Close illustration", tint = Color.White)
+      }
+      if (image.altText.isNotBlank()) {
+        Text(
+          text = image.altText,
+          style = MaterialTheme.typography.bodySmall,
+          color = Color.White.copy(alpha = 0.9f),
+          textAlign = TextAlign.Center,
+          modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .navigationBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 16.dp)
+            .background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+      }
     }
   }
 }

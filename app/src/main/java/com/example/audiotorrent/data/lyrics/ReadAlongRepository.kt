@@ -8,6 +8,7 @@ import android.provider.OpenableColumns
 import android.util.Log
 import com.example.audiotorrent.ui.player.ReaderParagraph
 import com.example.audiotorrent.ui.player.readerParagraphs
+import com.example.audiotorrent.ui.player.readerParagraphsWithImages
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -226,15 +227,15 @@ class ReadAlongRepository(
         if (!current(track, version)) return@launch
         val (loadedMatcher, tokenCounts, initialParagraphs) = withContext(Dispatchers.Default) {
           val counts = IntArray(loaded.size) { i -> ReadAlongText.tokens(loaded[i].text).size.coerceAtLeast(1) }
-          val linesForParagraphs = if (book.source == TextSyncSource.LRC || book.source == TextSyncSource.SRT) {
-            LrcParser.detectAndParse(book.book.chapters.joinToString("\n") { it.text })
+          val builtParagraphs = if (book.source == TextSyncSource.LRC || book.source == TextSyncSource.SRT) {
+            readerParagraphs(LrcParser.detectAndParse(book.book.chapters.joinToString("\n") { it.text }), book.source)
           } else {
-            loaded.map { it.withTiming(null) }
+            readerParagraphsWithImages(loaded, book.book.chapters, book.source)
           }
           Triple(
             NarrationMatcher(loaded),
             counts,
-            readerParagraphs(linesForParagraphs, book.source),
+            builtParagraphs,
           )
         }
         if (!current(track, version)) return@launch
@@ -1412,7 +1413,12 @@ class ReadAlongRepository(
     sentenceTokenCounts = IntArray(sentences.size) { i -> ReadAlongText.tokens(sentences[i].text).size.coerceAtLeast(1) }
     lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
     timings = paced.associateByTo(LinkedHashMap()) { it.id }
-    cachedParagraphs = readerParagraphs(paced, TextSyncSource.EPUB_PACED)
+    val currentChapters = source?.book?.chapters.orEmpty()
+    cachedParagraphs = if (currentChapters.any { it.images.isNotEmpty() }) {
+      readerParagraphsWithImages(sentences, currentChapters, TextSyncSource.EPUB_PACED)
+    } else {
+      readerParagraphs(paced, TextSyncSource.EPUB_PACED)
+    }
     mutable.update { it.copy(source = TextSyncSource.EPUB_PACED, phase = ReadAlongPhase.READY, paragraphs = cachedParagraphs, message = "Estimated timing — use Correct sync to correct drift.") }
     publishLines(isSyncingNow = false)
   }

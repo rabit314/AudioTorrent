@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.util.Log
 import com.example.audiotorrent.data.lyrics.ReadAlongStore
+import java.io.File
 import java.util.Calendar
 import java.util.LinkedHashMap
 
@@ -97,6 +98,8 @@ data class SavedDirectTrack(
 
 class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
   SQLiteOpenHelper(context.applicationContext, databaseName, null, DATABASE_VERSION) {
+
+  internal val readAlongImagesDir: File = File(context.applicationContext.filesDir, "readalong_images")
 
   override fun onCreate(db: SQLiteDatabase) {
     db.execSQL(
@@ -393,6 +396,9 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
         )
       }
     }
+    if (oldVersion < 10) {
+      runCatching { ReadAlongStore.createImagesSchema(db) }
+    }
   }
 
   fun saveTorrent(torrent: SavedTorrent) {
@@ -443,7 +449,7 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
       db.delete("companion_books", "info_hash = ?", arrayOf(infoHash))
       db.delete("companion_chapters", "info_hash = ?", arrayOf(infoHash))
       db.delete("direct_audio_tracks", "book_id = ?", arrayOf(infoHash))
-      ReadAlongStore.deleteTorrent(db, infoHash)
+      ReadAlongStore.deleteTorrent(db, infoHash, readAlongImagesDir)
       db.setTransactionSuccessful()
     } catch (t: Throwable) {
       Log.e(TAG, "Error deleting torrent $infoHash", t)
@@ -1090,6 +1096,6 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
   companion object {
     private const val TAG = "AudioTorrentDB"
     private const val DATABASE_NAME = "audiotorrent.db"
-    private const val DATABASE_VERSION = 9
+    private const val DATABASE_VERSION = 10
   }
 }
