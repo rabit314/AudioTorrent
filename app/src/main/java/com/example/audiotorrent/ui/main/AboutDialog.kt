@@ -68,8 +68,18 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.5.1-beta (Build 7)",
+    subtitle = "Current · Embedded Book Images, Search Fixes & File Sizes",
+    highlights = listOf(
+      "Embedded book images in EPUB, PDF, and FB2 now display inline inside the reader — tap any illustration to zoom and pan.",
+      "Book search results subtly show file sizes (KB/MB/GB) when available and appear in order: LibGen, Z-Library, WeLib, then Gutenberg.",
+      "Improved search result consistency across AudiobookBay, HDAudiobooks, LibriVox, LibGen, Gutenberg, WeLib, and Z-Library.",
+      "Fixed the Replace edition dialog closing automatically after searching LibGen.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.5.0-beta (Build 6)",
-    subtitle = "Current · Direct Streaming, Paired Themes & Expanded Book Sources",
+    subtitle = "Dec 18, 2026 · Direct Streaming, Paired Themes & Expanded Book Sources",
     highlights = listOf(
       "New HDAudiobooks source for direct streaming and offline chapter or full-book downloads — no torrent required.",
       "Updated homepage Discover shelf lets you switch between AudiobookBay, HDAudiobooks, and LibriVox with source-aware browsing.",
