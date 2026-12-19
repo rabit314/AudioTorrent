@@ -14,8 +14,7 @@ class AudiobookCatalog(
   suspend fun page(source: AudioBookSource, query: String, page: Int): AudioCatalogPage {
     return when (source) {
       AudioBookSource.AUDIOBOOKBAY -> {
-        val books = (if (query.isBlank()) bay.getLatest(page) else bay.search(query, page = page)).getOrThrow()
-        AudioCatalogPage(books, books.isNotEmpty())
+        (if (query.isBlank()) bay.getLatestPage(page) else bay.searchPage(query, page = page)).getOrThrow()
       }
       AudioBookSource.LIBRIVOX -> librivox.page(query, page)
       AudioBookSource.HDAUDIOBOOKS -> hdaudiobooks.page(query, page)
@@ -35,7 +34,10 @@ class AudiobookCatalog(
       return books.distinctBy { it.source to it.providerId }.sortedWith(compareByDescending<AudioBookItem> { book ->
         val title = book.title.lowercase().split(Regex("\\W+")).filter(String::isNotBlank).toSet()
         val author = book.author.lowercase().split(Regex("\\W+")).filter(String::isNotBlank).toSet()
-        words.intersect(title).size * 10 + words.intersect(author).size * 5 +
+        val extra = if (book.searchText.isBlank()) emptySet() else {
+          book.searchText.lowercase().split(Regex("\\W+")).filter(String::isNotBlank).toSet() - title - author
+        }
+        words.intersect(title).size * 10 + words.intersect(author).size * 5 + words.intersect(extra).size * 4 +
           (if (title == words && words.isNotEmpty()) 100 else 0) + (if (author == words && words.isNotEmpty()) 150 else 0)
       }.thenBy {
         when (it.source) {

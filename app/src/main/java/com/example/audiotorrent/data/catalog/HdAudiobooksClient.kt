@@ -126,12 +126,12 @@ class HdAudiobooksClient(
     fun parseListHtml(html: String, baseUrl: String = BASE_URL): AudioCatalogPage {
       val doc = Jsoup.parse(html, baseUrl)
       val main = doc.selectFirst("main#content") ?: doc.body()
-      val postElements = main.select("article.post, div.post.anons, div.post.serp")
+      val postElements = main.select("article.post, article.type-post, div.post.anons, div.post.serp")
       val seenUrls = HashSet<String>()
       val books = ArrayList<AudioBookItem>()
 
       for (post in postElements) {
-        val link = post.selectFirst("h2 a[href], h1 a[href]") ?: continue
+        val link = post.selectFirst("h2 a[href], h1 a[href], h3 a[href]") ?: continue
         val rawTitle = link.text().replace(Regex("\\s+"), " ").trim()
         if (rawTitle.isBlank()) continue
         val detailUrl = link.absUrl("href").trim().ifBlank { link.attr("href").trim() }
@@ -159,11 +159,14 @@ class HdAudiobooksClient(
             format = "MP3 Stream",
             source = AudioBookSource.HDAUDIOBOOKS,
             providerId = slug,
+            searchText = rawTitle,
           )
         )
       }
 
-      val hasMore = doc.selectFirst("nav.pagination a.next, a.next.page-numbers") != null
+      val hasMore = doc.selectFirst(
+        "nav.pagination a.next, a.next.page-numbers, a[rel=next], .nav-previous a[href*=/page/]"
+      ) != null
       return AudioCatalogPage(books = books, hasMore = hasMore)
     }
 

@@ -135,38 +135,55 @@ class ZLibraryClient(
     }
 
     fun needsAccess(code: Int, html: String): Boolean {
-      if (CatalogHttpHelpers.isChallengeHtml(code, html)) return true
       val doc = Jsoup.parse(html)
-      val bodyText = doc.body().text().lowercase(Locale.ROOT)
       val hasContentCards = doc.selectFirst("z-bookcard, .resItemBox, .bookRow, a[href*=/dl/], a[href*=/download/]") != null
+      if (code == 200 && hasContentCards) return false
+      if (CatalogHttpHelpers.isChallengeHtml(code, html)) return true
+      val bodyText = doc.body().text().lowercase(Locale.ROOT)
       val loginWall = doc.selectFirst("input[type=password]") != null ||
-        (!hasContentCards && doc.selectFirst("a[href*=/login], form[action*=/login]") != null &&
+        (doc.selectFirst("a[href*=/login], form[action*=/login]") != null &&
           (bodyText.contains("sign in") || bodyText.contains("log in") || bodyText.contains("daily limit")))
       return loginWall
     }
 
     fun parseResults(html: String, baseUrl: String): List<BookEdition> {
       val doc = Jsoup.parse(html, baseUrl)
+      val baseHost = runCatching { baseUrl.toHttpUrl().host }.getOrNull()
       val result = LinkedHashMap<String, BookEdition>()
       val cards = doc.select("z-bookcard, .resItemBox, .bookRow, [data-book-id]")
       val roots: List<Element> = if (cards.isNotEmpty()) cards else doc.select("a[href*=/book/]").map { it.parent() ?: it }
+      var skippedHost = 0
+      var skippedFormat = 0
+      var skippedSize = 0
       roots.forEach { card ->
         if (card.attr("deleted") == "1" || (card.parents() + card).any { it.hasAttr("hidden") || it.attr("aria-hidden") == "true" }) return@forEach
         val link = card.selectFirst("a[href*=/book/]")
         val url = link?.absUrl("href")?.ifBlank { null }
           ?: card.attr("href").takeIf { it.isNotBlank() }?.let { baseUrl.toHttpUrl().resolve(it)?.toString() }
           ?: return@forEach
-        val host = runCatching { url.toHttpUrl().host }.getOrNull() ?: return@forEach
-        if (!isAllowedHost(host)) return@forEach
+        val parsedUrl = runCatching { validateUrl(url); url.toHttpUrl() }.getOrNull() ?: return@forEach
+        val host = parsedUrl.host
+        val hostTrusted = isAllowedHost(host) || (baseHost != null && host.equals(baseHost, ignoreCase = true))
+        if (!hostTrusted) {
+          skippedHost++
+          return@forEach
+        }
         val title = card.attr("title").ifBlank { card.selectFirst("[slot=title], h3, h2, .bookTitle")?.text() ?: link?.text().orEmpty() }
         if (title.isBlank()) return@forEach
         val author = card.attr("author").ifBlank { card.select("[slot=author], .authors, a[href*=/author/]").text() }
         val language = card.attr("language").ifBlank { card.selectFirst(".bookProperty_language .property_value, [slot=language]")?.text().orEmpty() }
-        val format = card.attr("extension").ifBlank { card.selectFirst(".bookProperty_type .property_value, [slot=extension]")?.text().orEmpty() }.uppercase(Locale.ROOT)
-        if (format.isNotBlank() && !BookImport.isSupportedFormat(format)) return@forEach
+        val rawFormat = card.attr("extension").ifBlank { card.selectFirst(".bookProperty_type .property_value, [slot=extension]")?.text().orEmpty() }
+        val format = if (rawFormat.isBlank()) {
+          "EPUB"
+        } else {
+          BookImport.normalizeSupportedFormat(rawFormat) ?: run { skippedFormat++; return@forEach }
+        }
         val sizeText = card.attr("filesize").ifBlank { card.selectFirst(".bookProperty_size .property_value, [slot=filesize]")?.text().orEmpty() }
         val sizeBytes = BookImport.parseSizeBytes(sizeText)
-        if (sizeBytes != null && sizeBytes > BookImport.MAX_BYTES) return@forEach
+        if (sizeBytes != null && sizeBytes > BookImport.MAX_BYTES) {
+          skippedSize++
+          return@forEach
+        }
         val isbn = IsbnValidator.extractFirstValidIsbn(card.attr("isbn").ifBlank { card.text() })
         val download = card.attr("download").takeIf { it.isNotBlank() }?.let { baseUrl.toHttpUrl().resolve(it)?.toString() }
         val image = card.selectFirst("img")
@@ -174,7 +191,15 @@ class ZLibraryClient(
           baseUrl,
           sequenceOf(image?.attr("data-src"), image?.attr("data-original"), image?.attr("src"), card.attr("cover")),
         )
-        result[url] = BookEdition(title, author, language, format.ifBlank { "EPUB" }, isbn, url, download, cover, TextProvider.ZLIBRARY)
+        result[url] = BookEdition(title, author, language, format, isbn, url, download, cover, TextProvider.ZLIBRARY)
+      }
+      if (skippedHost > 0 || skippedFormat > 0 || skippedSize > 0) {
+        runCatching {
+          android.util.Log.d(
+            "ZLibraryClient",
+            "parseResults: roots=${roots.size}, kept=${result.size}, skippedHost=$skippedHost, skippedFormat=$skippedFormat, skippedSize=$skippedSize",
+          )
+        }
       }
       return result.values.toList()
     }

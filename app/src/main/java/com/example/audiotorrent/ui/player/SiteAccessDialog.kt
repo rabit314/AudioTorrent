@@ -45,6 +45,8 @@ fun SiteAccessDialog(
   var canGoBack by remember { mutableStateOf(false) }
   var completed by remember { mutableStateOf(false) }
   var autoNavigatedTarget by remember { mutableStateOf(false) }
+  var lastProbeSignature by remember { mutableStateOf<String?>(null) }
+  var stableProbeHits by remember { mutableIntStateOf(0) }
   val ready by rememberUpdatedState(onReady)
 
   fun finish(view: WebView, resolvedOverride: String? = null) {
@@ -88,7 +90,8 @@ fun SiteAccessDialog(
           }
           if (bf && bf.src && bf.src.indexOf('url=') !== -1) return bf.src;
           return '';
-        })()
+        })(),
+        document.querySelectorAll('z-bookcard, .resItemBox, .bookRow, #tablelibgen tbody tr, #aarecord-list .book-card, .book-list .book-card').length
       ])
     """.trimIndent()
 
@@ -96,7 +99,7 @@ fun SiteAccessDialog(
       if (completed) return@evaluateJavascript
       val probe = runCatching {
         val unquoted = org.json.JSONArray("[$raw]")
-        if (unquoted.isNull(0)) return@runCatching SiteProbe("", false, false, false, false, "")
+        if (unquoted.isNull(0)) return@runCatching SiteProbe("", false, false, false, false, "", 0)
         val arr = org.json.JSONArray(unquoted.getString(0))
         SiteProbe(
           title = arr.optString(0, ""),
@@ -105,13 +108,18 @@ fun SiteAccessDialog(
           hasNoResults = arr.optBoolean(3, false),
           isDetailDownloadPage = arr.optBoolean(4, false),
           viewerSrc = arr.optString(5, ""),
+          cardCount = arr.optInt(6, 0),
         )
-      }.getOrDefault(SiteProbe("", false, false, false, false, ""))
+      }.getOrDefault(SiteProbe("", false, false, false, false, "", 0))
 
       val inChallenge = CatalogHttpHelpers.isChallengeTitle(probe.title)
       loading = inChallenge
       canGoBack = view.canGoBack()
-      if (inChallenge || probe.hasPassword) return@evaluateJavascript
+      if (inChallenge || (probe.hasPassword && !probe.hasContent)) {
+        lastProbeSignature = null
+        stableProbeHits = 0
+        return@evaluateJavascript
+      }
 
       // When tapping "Read" on WeLib, intercept the Foliate/fast_view CDN book URL directly into AudioTorrent.
       if (isWeLib && probe.viewerSrc.isNotBlank()) {
@@ -155,14 +163,32 @@ fun SiteAccessDialog(
       }
 
       val isSearchUrl = currentUrl.contains("/s/") || currentUrl.contains("/search") || currentUrl.contains("index.php")
+      val noResultsOnly = probe.hasNoResults && probe.cardCount == 0 && !probe.hasContent
       val searchResultsReady = when {
-        isWeLib -> isSearchUrl && (probe.hasContent || probe.hasNoResults)
-        isZLib -> probe.hasContent || (isSearchUrl && probe.hasNoResults)
-        isLibGen -> probe.hasContent || (isSearchUrl && probe.hasNoResults)
-        else -> probe.hasContent || (probe.hasNoResults && currentUrl.contains("/s/"))
+        isWeLib -> isSearchUrl && (probe.hasContent || noResultsOnly)
+        isZLib -> probe.hasContent || (isSearchUrl && noResultsOnly)
+        isLibGen -> probe.hasContent || (isSearchUrl && noResultsOnly)
+        else -> probe.hasContent || (noResultsOnly && isSearchUrl)
       }
       if (searchResultsReady) {
-        finish(view)
+        if (isSearchUrl) {
+          // Wait for two consecutive identical card counts (~900ms) so lazy-loaded cards finish hydrating.
+          val sig = "$currentUrl|${probe.cardCount}|$noResultsOnly"
+          if (sig == lastProbeSignature) {
+            stableProbeHits++
+          } else {
+            lastProbeSignature = sig
+            stableProbeHits = 1
+          }
+          if (stableProbeHits >= 2) {
+            finish(view)
+          }
+        } else {
+          finish(view)
+        }
+      } else {
+        lastProbeSignature = null
+        stableProbeHits = 0
       }
     }
   }
@@ -286,4 +312,5 @@ private data class SiteProbe(
   val hasNoResults: Boolean,
   val isDetailDownloadPage: Boolean = false,
   val viewerSrc: String = "",
+  val cardCount: Int = 0,
 )

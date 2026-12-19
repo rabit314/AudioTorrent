@@ -5,8 +5,10 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 
 object BookImport {
-  const val MAX_BYTES = 32 * 1024 * 1024
+  const val MAX_BYTES = 64 * 1024 * 1024
   val SUPPORTED_FORMATS = setOf("EPUB", "PDF", "TXT", "FB2")
+  private val FORMAT_TOKEN_REGEX = Regex("\\b(EPUB|PDF|TXT|FB2)(?:\\.ZIP|ZIP)?\\b", RegexOption.IGNORE_CASE)
+  private val UNSUPPORTED_FORMAT_REGEX = Regex("\\b(MOBI|AZW3?|DJVU|CBR|CBZ|DOCX?|RTF|CHM|LIT|PRC|RAR|7Z)\\b", RegexOption.IGNORE_CASE)
   private val SIZE_REGEX = Regex("(\\d+(?:\\.\\d+)?)\\s*(bytes?|b|kb|kib|mb|mib|gb|gib)\\b", RegexOption.IGNORE_CASE)
 
   @Volatile var pdfExtractor: PdfPageTextReader? = null
@@ -34,10 +36,23 @@ object BookImport {
     return head.contains("<FictionBook", ignoreCase = true)
   }
 
-  fun isSupportedFormat(rawFormat: String): Boolean {
+  fun normalizeSupportedFormat(rawFormat: String): String? {
     val norm = rawFormat.trim().uppercase()
-    return norm in SUPPORTED_FORMATS
+    if (norm.isEmpty()) return null
+    if (norm in SUPPORTED_FORMATS) return norm
+    val stripped = norm.removePrefix(".")
+    if (stripped in SUPPORTED_FORMATS) return stripped
+    if (stripped == "FB2.ZIP" || stripped == "FB2ZIP") return "FB2"
+    if (stripped == "EPUB.ZIP" || stripped == "EPUBZIP") return "EPUB"
+    if (stripped == "TXT.ZIP" || stripped == "TXTZIP") return "TXT"
+    val match = FORMAT_TOKEN_REGEX.find(stripped)
+    if (match != null && !UNSUPPORTED_FORMAT_REGEX.containsMatchIn(stripped)) {
+      return match.groupValues[1].uppercase()
+    }
+    return null
   }
+
+  fun isSupportedFormat(rawFormat: String): Boolean = normalizeSupportedFormat(rawFormat) != null
 
   fun parseSizeBytes(raw: String): Long? {
     val match = SIZE_REGEX.find(raw) ?: return null

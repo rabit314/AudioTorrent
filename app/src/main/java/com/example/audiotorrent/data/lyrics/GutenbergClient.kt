@@ -23,7 +23,7 @@ class GutenbergClient : GutenbergCatalog {
     val url = "$BASE/ebooks/search.opds/".toHttpUrl().newBuilder().addQueryParameter("query", query.trim()).build()
     val entries = parseSearch(http.text(url.toString()))
     // Navigation entries omit language/acquisitions. Hydrate only a bounded, relevant shortlist.
-    val relevant = BookSearch.rank(entries, query).take(5).map { it.providerId }.toSet()
+    val relevant = BookSearch.rank(entries, query).take(10).map { it.providerId }.toSet()
     entries.flatMap { entry ->
       if (entry.providerId in relevant) runCatching { byId(entry.providerId) }.getOrDefault(listOf(entry)) else listOf(entry)
     }
@@ -185,7 +185,7 @@ class GutenbergFirstCatalog(
     }
 
     if (merged.isNotEmpty()) {
-      // Unlocked WeLib/Z-Library results are merged; ignore gated WeLib/Z-Library challenges so results stay clean.
+      // Unlocked WeLib/Z-Library results are merged; keep Option B non-blocking while surfacing a subtle hint if gated.
       val libgenFailed = libgenOut.error != null
       val note = if (libgenFailed && libgenOut.result == null) {
         val sources = merged.map { it.provider.label }.distinct().joinToString(" / ")
@@ -193,9 +193,16 @@ class GutenbergFirstCatalog(
       } else {
         libgenOut.result?.message
       }
+      val gatedProviders = buildList {
+        if (welibOut?.access != null) add(TextProvider.WELIB.label)
+        if (zlibraryOut?.access != null) add(TextProvider.ZLIBRARY.label)
+      }
+      val gatedHint = if (gatedProviders.isNotEmpty()) {
+        "${gatedProviders.joinToString(" / ")} need site verification — select their tab to unlock."
+      } else null
       return BookLookupResult(
         editions = merged,
-        message = listOfNotNull(if (libgenFailed) warning else null, note).distinct().joinToString(" ").ifBlank { null },
+        message = listOfNotNull(if (libgenFailed) warning else null, note, gatedHint).distinct().joinToString(" ").ifBlank { null },
         accessUrl = null,
         complete = !libgenFailed && (libgenOut.result?.complete != false),
       )

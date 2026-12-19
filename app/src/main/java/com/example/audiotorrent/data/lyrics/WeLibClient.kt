@@ -202,9 +202,10 @@ class WeLibClient(
     }
 
     fun needsAccess(code: Int, html: String): Boolean {
-      if (CatalogHttpHelpers.isChallengeHtml(code, html)) return true
       val doc = Jsoup.parse(html)
       val hasCards = doc.selectFirst("#aarecord-list .book-card, .book-list .book-card, #md5-panel-downloads a[href*=_download/]") != null
+      if (code == 200 && hasCards) return false
+      if (CatalogHttpHelpers.isChallengeHtml(code, html)) return true
       val bodyText = doc.body().text().lowercase(Locale.ROOT)
       return !hasCards && (bodyText.contains("waitlist") || bodyText.contains("checking your browser") ||
         bodyText.contains("verify you are human") || bodyText.contains("security verification") ||
@@ -292,12 +293,14 @@ class WeLibClient(
       val origin = "${baseHttp.scheme}://${baseHttp.host}"
       val cards = doc.select("#aarecord-list .book-card, .book-list .book-card")
       val result = LinkedHashMap<String, BookEdition>()
+      var skippedFormat = 0
+      var skippedSize = 0
 
       for (card in cards) {
         val md5Link = card.selectFirst("a[href*=/md5/]") ?: continue
         val href = md5Link.absUrl("href").ifBlank { continue }
         val host = runCatching { href.toHttpUrl().host }.getOrNull() ?: continue
-        if (!isAllowedHost(host)) continue
+        if (!isAllowedHost(host) && !host.equals(baseHttp.host, ignoreCase = true)) continue
         val md5 = LibGenClient.extractMd5(href) ?: continue
 
         val coverImg = card.selectFirst(".book-cover img, img")
@@ -310,16 +313,39 @@ class WeLibClient(
           ?: coverImg?.attr("data-author")?.trim().orEmpty()
 
         val metaDiv = card.selectFirst("div.mb-1")
-        val metaText = metaDiv?.text().orEmpty()
+          ?: card.select("div").firstOrNull { it.selectFirst("span.uppercase") != null }
+        val metaText = metaDiv?.text()?.takeIf { it.isNotBlank() } ?: card.text()
         val sizeBytes = BookImport.parseSizeBytes(metaText)
-        if (sizeBytes != null && sizeBytes > BookImport.MAX_BYTES) continue
+        if (sizeBytes != null && sizeBytes > BookImport.MAX_BYTES) {
+          skippedSize++
+          continue
+        }
 
-        val rawFormats = metaDiv?.selectFirst("span.uppercase")?.text().orEmpty()
-          .split('·', ',', '/')
+        val formatBadgeText = metaDiv?.selectFirst("span.uppercase")?.text()
+          ?: card.selectFirst("span.uppercase")?.text().orEmpty()
+        val rawTokens = formatBadgeText
+          .split('·', ',', '/', ';', '|')
           .map { it.trim().uppercase(Locale.ROOT) }
           .filter { it.isNotBlank() }
-        val chosenFormat = FORMAT_PRIORITY.firstOrNull { it in rawFormats }
-          ?: if (rawFormats.isEmpty()) "EPUB" else if (rawFormats.any { it in KNOWN_UNSUPPORTED_EXTS }) continue else continue
+        val normalizedSupported = rawTokens.mapNotNull { BookImport.normalizeSupportedFormat(it) }
+        val chosenFormat = FORMAT_PRIORITY.firstOrNull { it in normalizedSupported } ?: run {
+          if (rawTokens.isNotEmpty()) {
+            skippedFormat++
+            continue
+          }
+          val fallbackTokens = metaText
+            .split('·', ',', '/', ';', '|', ' ')
+            .map { it.trim().uppercase(Locale.ROOT) }
+            .filter { it.isNotBlank() }
+          val fallbackSupported = fallbackTokens.mapNotNull { BookImport.normalizeSupportedFormat(it) }
+          FORMAT_PRIORITY.firstOrNull { it in fallbackSupported } ?: run {
+            if (fallbackTokens.any { it in KNOWN_UNSUPPORTED_EXTS }) {
+              skippedFormat++
+              continue
+            }
+            "EPUB"
+          }
+        }
 
         val language = metaDiv?.select("span")
           ?.map { it.text().removePrefix("·").trim() }
@@ -355,6 +381,14 @@ class WeLibClient(
             providerId = md5,
           ),
         )
+      }
+      if (skippedFormat > 0 || skippedSize > 0) {
+        runCatching {
+          android.util.Log.d(
+            "WeLibClient",
+            "parseResults: cards=${cards.size}, kept=${result.size}, skippedFormat=$skippedFormat, skippedSize=$skippedSize",
+          )
+        }
       }
       return result.values.toList()
     }

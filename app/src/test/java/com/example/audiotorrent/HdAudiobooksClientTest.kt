@@ -231,4 +231,36 @@ class HdAudiobooksClientTest {
     }
     assertTrue(closedThrown)
   }
+
+  @Test
+  fun retainsSeriesSearchTextForRankingAndParsesH3AndRelNextPagination() {
+    val html = """
+      <html><body><main id="content">
+        <article class="post type-post">
+          <h3><a href="https://hdaudiobooks.com/fellowship/">The Fellowship of the Ring Audiobook &#8211; J.R.R. Tolkien (The Lord of the Rings)</a></h3>
+        </article>
+        <div class="nav-previous"><a href="https://hdaudiobooks.com/page/2/?s=lord+of+the+rings" rel="next">Older posts</a></div>
+      </main></body></html>
+    """.trimIndent()
+
+    val page = HdAudiobooksClient.parseListHtml(html)
+    assertTrue(page.hasMore)
+    val book = page.books.single()
+    assertEquals("The Fellowship of the Ring", book.title)
+    assertEquals("J.R.R. Tolkien", book.author)
+    assertTrue(book.searchText.contains("The Lord of the Rings"))
+
+    val unrelated = AudioBookItem(
+      title = "Unrelated Story",
+      author = "Other Author",
+      detailUrl = "https://example.org/other",
+      source = AudioBookSource.LIBRIVOX,
+      providerId = "other",
+    )
+    val ranked = com.example.audiotorrent.data.catalog.AudiobookCatalog.rank(
+      listOf(unrelated, book),
+      "Lord of the Rings",
+    )
+    assertEquals(book.providerId, ranked.first().providerId)
+  }
 }

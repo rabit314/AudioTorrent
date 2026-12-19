@@ -27,6 +27,7 @@ data class AudioBookItem(
   val postedDate: String = "",
   val source: AudioBookSource = AudioBookSource.AUDIOBOOKBAY,
   val providerId: String = detailUrl,
+  val searchText: String = "",
 )
 
 data class AudioBookDetail(

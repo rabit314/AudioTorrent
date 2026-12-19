@@ -652,18 +652,25 @@ class ReadAlongRepository(
     }
   }
 
-  private fun providerForUrl(url: String, fallback: TextProvider): TextProvider {
+  private fun providerForResponse(url: String, html: String, fallback: TextProvider): TextProvider {
     val host = runCatching { okhttp3.HttpUrl.Companion.run { url.toHttpUrl().host } }.getOrNull().orEmpty()
     return when {
       WeLibClient.isAllowedHost(host) -> TextProvider.WELIB
       ZLibraryClient.isAllowedHost(host) -> TextProvider.ZLIBRARY
       LibGenClient.isAllowedHost(host) -> TextProvider.LIBGEN
-      else -> fallback
+      html.contains("z-bookcard", ignoreCase = true) ||
+        html.contains("resItemBox", ignoreCase = true) ||
+        html.contains("bookRow", ignoreCase = true) -> TextProvider.ZLIBRARY
+      html.contains("aarecord-list", ignoreCase = true) ||
+        html.contains("book-card", ignoreCase = true) -> TextProvider.WELIB
+      html.contains("tablelibgen", ignoreCase = true) -> TextProvider.LIBGEN
+      fallback != TextProvider.ALL -> fallback
+      else -> TextProvider.LIBGEN
     }
   }
 
   private fun needsBrowserChallenge(html: String, url: String, provider: TextProvider): Boolean =
-    when (providerForUrl(url, provider)) {
+    when (providerForResponse(url, html, provider)) {
       TextProvider.WELIB -> WeLibClient.needsAccess(200, html)
       TextProvider.ZLIBRARY -> ZLibraryClient.needsAccess(200, html)
       else -> CatalogHttpHelpers.isChallengeHtml(200, html)
@@ -673,7 +680,7 @@ class ReadAlongRepository(
     if (expectedTrack != mutable.value.track) return
     val search = lookup ?: return
     if (!lookupCurrent(search)) return
-    val resolvedProvider = providerForUrl(url, search.provider)
+    val resolvedProvider = providerForResponse(url, html, search.provider)
     val renderedResults = when (resolvedProvider) {
       TextProvider.WELIB -> WeLibClient.parseResults(html, url)
       TextProvider.ZLIBRARY -> ZLibraryClient.parseResults(html, url)

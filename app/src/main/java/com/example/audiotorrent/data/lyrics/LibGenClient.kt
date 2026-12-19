@@ -23,12 +23,11 @@ class LibGenClient(
 
   override fun search(query: String): List<BookEdition> {
     require(query.isNotBlank()) { "Enter a book title." }
-    val encoded = URLEncoder.encode(query.trim(), "UTF-8")
     val candidates = (listOf(preferredBase) + MIRRORS).distinct()
     var firstAccess: SiteAccessRequired? = null
     var lastError: Exception? = null
     for (base in candidates) {
-      val searchUrl = "$base/index.php?req=$encoded&columns%5B%5D=t&columns%5B%5D=a&objects%5B%5D=f&topics%5B%5D=l&topics%5B%5D=f&res=25&covers=on"
+      val searchUrl = buildSearchUrl(base, query)
       try {
         val (html, resolvedUrl) = page(searchUrl, referer = "$base/")
         val resolvedHttp = resolvedUrl.toHttpUrl()
@@ -134,7 +133,10 @@ class LibGenClient(
       if (isDbBusy(response.code, html)) {
         throw IOException("LibGen download servers are temporarily busy (HTTP ${response.code}).")
       }
-      if (CatalogHttpHelpers.isChallengeHtml(response.code, html)) throw SiteAccessRequired(finalUrl)
+      val hasResultRows = response.code == 200 &&
+        html.contains("tablelibgen", ignoreCase = true) &&
+        Jsoup.parse(html).selectFirst("#tablelibgen tbody tr") != null
+      if (!hasResultRows && CatalogHttpHelpers.isChallengeHtml(response.code, html)) throw SiteAccessRequired(finalUrl)
       check(response.isSuccessful) { "LibGen is unavailable (${response.code})." }
       return html to finalUrl
     }
@@ -151,6 +153,11 @@ class LibGenClient(
     )
     private val ALLOWED_HOSTS = setOf("libgen.li", "libgen.la", "libgen.bz", "libgen.gl", "libgen.vg")
     private val MD5_REGEX = Regex("\\b([a-f0-9]{32})\\b", RegexOption.IGNORE_CASE)
+
+    fun buildSearchUrl(base: String, query: String): String {
+      val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+      return "${base.trimEnd('/')}/index.php?req=$encoded&columns%5B%5D=t&columns%5B%5D=a&columns%5B%5D=s&columns%5B%5D=i&objects%5B%5D=f&topics%5B%5D=l&topics%5B%5D=f&res=100&covers=on"
+    }
 
     fun isAllowedHost(host: String): Boolean = CatalogHttpHelpers.hostMatches(host, ALLOWED_HOSTS)
     fun validateUrl(url: String) {
@@ -188,12 +195,15 @@ class LibGenClient(
 
       val result = LinkedHashMap<String, BookEdition>()
       val rows = table.select("tbody tr")
+      var skippedFormat = 0
+      var skippedSize = 0
+      var skippedMd5 = 0
       for (row in rows) {
         val cells = row.select("td")
         if (cells.size < 6) continue
 
         val adsLink = row.select("a[href*=ads.php], a[href*=get.php]").firstOrNull()
-        val md5 = extractMd5(adsLink?.attr("href")) ?: continue
+        val md5 = extractMd5(adsLink?.attr("href")) ?: run { skippedMd5++; continue }
         val detailUrl = "$origin/ads.php?md5=$md5"
 
         val detectedTitleIdx = cells.indexOfFirst { it.selectFirst("a[href*=edition.php]") != null }
@@ -221,13 +231,15 @@ class LibGenClient(
         val language = cells.getOrNull(langIdx)?.text()?.trim().orEmpty()
 
         val extRaw = cells.getOrNull(extIdx)?.text()?.trim().orEmpty()
-        val format = extRaw.uppercase(Locale.ROOT)
-        if (!BookImport.isSupportedFormat(format)) continue
+        val format = BookImport.normalizeSupportedFormat(extRaw) ?: run { skippedFormat++; continue }
 
         val sizeText = row.selectFirst("a[href*=file.php]")?.text()
           ?: cells.getOrNull(extIdx - 1)?.text().orEmpty()
         val sizeBytes = BookImport.parseSizeBytes(sizeText)
-        if (sizeBytes != null && sizeBytes > BookImport.MAX_BYTES) continue
+        if (sizeBytes != null && sizeBytes > BookImport.MAX_BYTES) {
+          skippedSize++
+          continue
+        }
 
         val isbn = IsbnValidator.extractFirstValidIsbn(titleCell.text())
         val image = cells.firstOrNull()?.selectFirst("img")
@@ -251,6 +263,14 @@ class LibGenClient(
             providerId = md5,
           ),
         )
+      }
+      if (skippedFormat > 0 || skippedSize > 0 || skippedMd5 > 0) {
+        runCatching {
+          android.util.Log.d(
+            "LibGenClient",
+            "parseResults: rows=${rows.size}, kept=${result.size}, skippedFormat=$skippedFormat, skippedSize=$skippedSize, skippedMd5=$skippedMd5",
+          )
+        }
       }
       return result.values.toList()
     }

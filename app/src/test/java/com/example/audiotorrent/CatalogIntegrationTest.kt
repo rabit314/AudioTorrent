@@ -200,6 +200,41 @@ class CatalogIntegrationTest {
     assertTrue(LibriVoxClient.matches(book, "Jane Austen"))
     assertTrue(LibriVoxClient.matches(book, "Pride Prejudice Jane Austen"))
     assertFalse(LibriVoxClient.matches(book, "Pride Dickens"))
+
+    // Initial-run normalization ("HG Wells" <-> "H. G. Wells")
+    val wells = audio(AudioBookSource.LIBRIVOX, title = "The War of the Worlds").copy(author = "H. G. Wells")
+    assertTrue(LibriVoxClient.matches(wells, "HG Wells"))
+    assertTrue(LibriVoxClient.matches(wells, "War of the Worlds HG Wells"))
+    assertTrue(LibriVoxClient.matches(wells.copy(author = "HG Wells"), "H. G. Wells"))
+  }
+
+  @Test fun librivoxMultiWordAuthorPlusTitleFallbackQueriesBothTitleAndAuthor() = runBlocking {
+    val queriedParams = java.util.Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+    val transport = OkHttpClient.Builder().addInterceptor { chain ->
+      val url = chain.request().url
+      url.queryParameter("author")?.let { queriedParams += "author" to it.lowercase() }
+      url.queryParameter("title")?.let { queriedParams += "title" to it.lowercase() }
+      Response.Builder()
+        .request(chain.request())
+        .protocol(Protocol.HTTP_1_1)
+        .code(404)
+        .message("Not Found")
+        .body("{}".toResponseBody())
+        .build()
+    }.build()
+    try {
+      val client = LibriVoxClient(PublicCatalogHttp(setOf("librivox.org"), transport))
+      client.page("Jane Austen Pride", 1)
+      // Primary attempts: title="jane austen pride", author="pride"
+      // Fallback attempts: both title & author for top 2 longest words ("austen", "pride")
+      assertTrue("Expected fallback author=austen query, got $queriedParams", ("author" to "austen") in queriedParams)
+      assertTrue("Expected fallback title=pride query, got $queriedParams", ("title" to "pride") in queriedParams)
+      val prideBook = audio(AudioBookSource.LIBRIVOX, title = "Pride and Prejudice").copy(author = "Jane Austen")
+      assertTrue(LibriVoxClient.matches(prideBook, "Jane Austen Pride"))
+    } finally {
+      transport.dispatcher.executorService.shutdownNow()
+      transport.connectionPool.evictAll()
+    }
   }
 
   @Test fun gutenberg503ReportsMaintenanceAndChallengePagesRequestSiteAccess() {

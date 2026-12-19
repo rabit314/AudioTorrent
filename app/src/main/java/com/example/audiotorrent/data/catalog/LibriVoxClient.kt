@@ -34,11 +34,21 @@ class LibriVoxClient(private val http: PublicCatalogHttp = PublicCatalogHttp(set
       var books = raw.distinctBy { it.providerId }.filter { matches(it, query) }
       var more = results.any { it.getOrNull()?.hasMore == true }
       if (books.isEmpty() && query.trim().contains(' ')) {
-        val token = words(query).maxByOrNull { it.length }.orEmpty()
-        if (token.isNotBlank() && token != query.trim().lowercase()) {
-          val broad = feed(token, page, "title")
-          books = broad.books.filter { matches(it, query) }
-          more = more || broad.hasMore
+        val fallbackTokens = words(query)
+          .filter { it.length >= 2 && it !in STOPWORDS }
+          .sortedByDescending { it.length }
+          .take(2)
+        if (fallbackTokens.isNotEmpty()) {
+          val fallbackResults = fallbackTokens.flatMap { token ->
+            listOf(
+              async { result("title", token) },
+              async { result("author", token) },
+            )
+          }.map { it.await() }
+          coroutineContext.ensureActive()
+          val broadBooks = fallbackResults.flatMap { it.getOrNull()?.books.orEmpty() }
+          books = broadBooks.distinctBy { it.providerId }.filter { matches(it, query) }
+          more = more || fallbackResults.any { it.getOrNull()?.hasMore == true }
         }
       }
       if (books.isEmpty()) results.firstOrNull { it.isFailure }?.getOrThrow()
@@ -96,9 +106,57 @@ class LibriVoxClient(private val http: PublicCatalogHttp = PublicCatalogHttp(set
         it.matches(Regex("[A-Za-z0-9.-]+\\.archive\\.org"))
       }.map { "https://$it${directory.substringBeforeLast('/')}/" }
     }
-    private fun words(value: String) = value.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter(String::isNotBlank).toSet()
+    private val STOPWORDS = setOf("the", "and", "for", "with", "from", "into", "that", "this", "of", "in", "to", "by", "on", "at", "an", "or")
+    private fun rawWords(value: String): List<String> =
+      value.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter(String::isNotBlank)
+    private fun words(value: String): Set<String> = rawWords(value).toSet()
+    private fun expandedWords(value: String): Set<String> {
+      val list = rawWords(value)
+      val out = HashSet<String>(list.size + 4)
+      out.addAll(list)
+      var i = 0
+      while (i < list.size) {
+        if (list[i].length == 1 && list[i][0].isLetter()) {
+          val sb = StringBuilder()
+          var j = i
+          while (j < list.size && list[j].length == 1 && list[j][0].isLetter()) {
+            sb.append(list[j])
+            j++
+          }
+          if (sb.length >= 2) out.add(sb.toString())
+          i = j
+        } else {
+          i++
+        }
+      }
+      return out
+    }
     fun authorQuery(query: String): String = if (',' in query) query.substringBefore(',').trim() else query.trim().substringAfterLast(' ')
-    fun matches(item: AudioBookItem, query: String): Boolean = words("${item.title} ${item.author}").containsAll(words(query))
+    fun matches(item: AudioBookItem, query: String): Boolean {
+      val haystack = expandedWords("${item.title} ${item.author}")
+      val queryWords = rawWords(query)
+      if (queryWords.isEmpty()) return true
+      if (haystack.containsAll(queryWords)) return true
+      // Also support initial-run queries like "H. G. Wells" vs "HG Wells"
+      val queryMerged = HashSet<String>()
+      var i = 0
+      while (i < queryWords.size) {
+        if (queryWords[i].length == 1 && queryWords[i][0].isLetter()) {
+          val sb = StringBuilder()
+          var j = i
+          while (j < queryWords.size && queryWords[j].length == 1 && queryWords[j][0].isLetter()) {
+            sb.append(queryWords[j])
+            j++
+          }
+          queryMerged.add(if (sb.length >= 2) sb.toString() else queryWords[i])
+          i = j
+        } else {
+          queryMerged.add(queryWords[i])
+          i++
+        }
+      }
+      return haystack.containsAll(queryMerged)
+    }
     private fun authors(book: JSONObject): String {
       val authors = book.optJSONArray("authors") ?: JSONArray()
       return (0 until authors.length()).mapNotNull { authors.optJSONObject(it) }.joinToString(", ") {

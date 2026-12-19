@@ -110,10 +110,13 @@ class AudioBookBayClient(
       else -> category.lowercase().trim().replace(" ", "-")
     }
 
-  suspend fun getLatest(page: Int = 1): Result<List<AudioBookItem>> = withContext(Dispatchers.IO) {
+  suspend fun getLatest(page: Int = 1): Result<List<AudioBookItem>> =
+    getLatestPage(page).map { it.books }
+
+  suspend fun getLatestPage(page: Int = 1): Result<com.example.audiotorrent.data.catalog.AudioCatalogPage> = withContext(Dispatchers.IO) {
     runCatching {
       val url = if (page <= 1) "$baseUrl/" else "$baseUrl/page/$page/"
-      fetchAndParsePage(url)
+      fetchAndParsePageWithMeta(url)
     }
   }
 
@@ -129,26 +132,37 @@ class AudioBookBayClient(
     }
   }
 
-  suspend fun search(query: String, category: String? = null, page: Int = 1): Result<List<AudioBookItem>> = withContext(Dispatchers.IO) {
+  suspend fun search(query: String, category: String? = null, page: Int = 1): Result<List<AudioBookItem>> =
+    searchPage(query, category, page).map { it.books }
+
+  suspend fun searchPage(
+    query: String,
+    category: String? = null,
+    page: Int = 1,
+  ): Result<com.example.audiotorrent.data.catalog.AudioCatalogPage> = withContext(Dispatchers.IO) {
     runCatching {
       val cleanQuery = query.lowercase().trim()
       val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
       val url = if (page <= 1) "$baseUrl/?s=$encoded" else "$baseUrl/page/$page/?s=$encoded"
-      val items = fetchAndParsePage(url)
+      val parsed = fetchAndParsePageWithMeta(url)
 
-      if (!category.isNullOrBlank() && category != "All" && category != "Latest") {
-        val filtered = items.filter { item ->
+      val items = if (!category.isNullOrBlank() && category != "All" && category != "Latest") {
+        val filtered = parsed.books.filter { item ->
           item.category.contains(category, ignoreCase = true) ||
             category.contains(item.category, ignoreCase = true)
         }
-        if (filtered.isNotEmpty()) filtered else items
+        if (filtered.isNotEmpty()) filtered else parsed.books
       } else {
-        items
+        parsed.books
       }
+      com.example.audiotorrent.data.catalog.AudioCatalogPage(items, parsed.hasMore)
     }
   }
 
-  private fun fetchAndParsePage(url: String): List<AudioBookItem> {
+  private fun fetchAndParsePage(url: String): List<AudioBookItem> =
+    fetchAndParsePageWithMeta(url).books
+
+  private fun fetchAndParsePageWithMeta(url: String): com.example.audiotorrent.data.catalog.AudioCatalogPage {
     val request = Request.Builder()
       .url(url)
       .header("User-Agent", userAgent)
@@ -160,14 +174,17 @@ class AudioBookBayClient(
         throw IllegalStateException("AudiobookBay returned HTTP ${response.code}")
       }
       val html = response.body?.string().orEmpty()
-      return parseListHtml(html)
+      return parseListPage(html)
     }
   }
 
-  fun parseListHtml(html: String): List<AudioBookItem> {
+  fun parseListHtml(html: String): List<AudioBookItem> = parseListPage(html).books
+
+  fun parseListPage(html: String): com.example.audiotorrent.data.catalog.AudioCatalogPage {
     val doc = Jsoup.parse(html, baseUrl)
     val posts = doc.select("div.post")
     val items = ArrayList<AudioBookItem>()
+    var filteredCount = 0
 
     for (post in posts) {
       val titleElem = post.select("div.postTitle h2 a").first()
@@ -202,6 +219,7 @@ class AudioBookBayClient(
       val language = postInfoText.substringAfter("Language:").substringBefore("Keywords:").trim()
 
       if (!isLikelyAudioBook(title = rawTitle, format = format, category = category)) {
+        filteredCount++
         continue
       }
 
@@ -220,7 +238,17 @@ class AudioBookBayClient(
       )
     }
 
-    return items
+    if (filteredCount > 0) {
+      runCatching {
+        Log.d(TAG, "parseListPage: raw=${posts.size}, kept=${items.size}, filtered=$filteredCount")
+      }
+    }
+    val hasNextLink = doc.selectFirst(
+      "div.navigation a[rel=next], a[rel=next], a.next.page-numbers, div.navigation a:matchesOwn(»|>>|Next)"
+    ) != null
+    val hasPageLinks = doc.selectFirst("div.navigation a[href*=/page/], div.wp-pagenavi a[href*=/page/]") != null
+    val hasMore = hasNextLink || (hasPageLinks && posts.isNotEmpty())
+    return com.example.audiotorrent.data.catalog.AudioCatalogPage(items, hasMore)
   }
 
   suspend fun getDetailAndMagnet(item: AudioBookItem): Result<AudioBookDetail> = withContext(Dispatchers.IO) {
@@ -307,30 +335,55 @@ class AudioBookBayClient(
     val cleanT = title.trim()
     val cleanF = format.trim().lowercase()
     val cleanC = category.trim().lowercase()
+    val hasAudioFormat = KNOWN_AUDIO_FORMATS.any { cleanF.contains(it) }
 
-    // 1. Filter out known non-audio formats
-    for (nonAudio in NON_AUDIO_FORMATS) {
-      if (cleanF.contains(nonAudio)) {
+    // 1. Always reject explicit video container/format indicators
+    for (videoFmt in VIDEO_FORMATS) {
+      if (cleanF.contains(videoFmt)) {
         return false
       }
     }
 
-    // 2. Filter out TV/Video scene release patterns in title
-    for (pattern in VIDEO_PATTERNS) {
+    // 2. Reject ebook/comic-only formats only when no audio format is present
+    //    (preserves bundled audiobooks like "MP3 / PDF" or "M4B + EPUB")
+    if (!hasAudioFormat) {
+      for (ebookFmt in EBOOK_ONLY_FORMATS) {
+        if (cleanF.contains(ebookFmt)) {
+          return false
+        }
+      }
+    }
+
+    // 3. Always reject hard TV/video scene release markers (resolution, codec, rip)
+    for (pattern in HARD_VIDEO_PATTERNS) {
       if (pattern.containsMatchIn(cleanT)) {
         return false
       }
     }
 
-    // 3. Filter out standalone video/ebook file extensions in title
-    if (NON_AUDIO_EXT_REGEX.containsMatchIn(cleanT)) {
+    // 4. Reject episode/dubbed title markers only when format is not an explicit audio format
+    if (!hasAudioFormat) {
+      for (pattern in SOFT_EPISODE_PATTERNS) {
+        if (pattern.containsMatchIn(cleanT)) {
+          return false
+        }
+      }
+    }
+
+    // 5. Always reject standalone video file extensions; reject ebook extensions only without an audio format
+    if (VIDEO_EXT_REGEX.containsMatchIn(cleanT)) {
+      return false
+    }
+    if (!hasAudioFormat && EBOOK_EXT_REGEX.containsMatchIn(cleanT)) {
       return false
     }
 
-    // 4. Filter out non-audiobook categories
-    for (badCat in NON_AUDIO_CATEGORIES) {
-      if (cleanC.contains(badCat) && !cleanC.contains("audiobook") && !cleanC.contains("audio book")) {
-        return false
+    // 6. Reject non-audiobook categories only when format isn't an explicit audio format
+    if (!hasAudioFormat) {
+      for (badCat in NON_AUDIO_CATEGORIES) {
+        if (cleanC.contains(badCat) && !cleanC.contains("audiobook") && !cleanC.contains("audio book")) {
+          return false
+        }
       }
     }
 
@@ -360,22 +413,34 @@ class AudioBookBayClient(
     private val HASH_REGEX = Regex("(?i)\\b[a-f0-9]{40}\\b")
     private val TRACKER_REGEX = Regex("(?i)(udp|https?):\\/\\/[a-z0-9.\\-_]+(:[0-9]+)?\\/[a-z0-9._\\-/?=&%]+")
 
-    private val VIDEO_PATTERNS = listOf(
-      Regex("(?i)\\bS\\d{1,2}\\s*E\\d{1,2}\\b"),
-      Regex("(?i)\\bSeason\\s*\\d+\\s*(Episode|Complete)\\b"),
+    private val KNOWN_AUDIO_FORMATS = listOf(
+      "mp3", "m4b", "m4a", "aac", "flac", "ogg", "opus", "wav", "wma", "aiff", "alac"
+    )
+
+    private val HARD_VIDEO_PATTERNS = listOf(
       Regex("(?i)\\b(2160p|1080p|1080i|720p|576p|480p|360p)\\b"),
       Regex("(?i)\\b(4k|uhd)\\b"),
       Regex("(?i)\\b(web-?dl|web-?rip|bluray|bd-?rip|br-?rip|dvd-?rip|hdtv|pdtv|dsrip|hdrip)\\b"),
       Regex("(?i)\\b(x264|h\\.?264|avc|x265|h\\.?265|hevc|xvid|divx|av1)\\b"),
       Regex("(?i)\\b(10-?bit|8-?bit)\\b"),
       Regex("(?i)\\b(telesync|hdcam|camrip|remux)\\b"),
-      Regex("(?i)\\b(subbed|dubbed|hardsub|softsub|multi-sub|eng-sub)\\b"),
+      Regex("(?i)\\b(hardsub|softsub|multi-sub|eng-sub)\\b"),
     )
 
-    private val NON_AUDIO_EXT_REGEX = Regex("(?i)\\.(mkv|avi|wmv|mov|flv|vob|iso|pdf|epub|mobi|azw3|cbr|cbz)\\b")
+    private val SOFT_EPISODE_PATTERNS = listOf(
+      Regex("(?i)\\bS\\d{1,2}\\s*E\\d{1,2}\\b"),
+      Regex("(?i)\\bSeason\\s*\\d+\\s*(Episode|Complete)\\b"),
+      Regex("(?i)\\b(subbed|dubbed)\\b"),
+    )
 
-    private val NON_AUDIO_FORMATS = listOf(
-      "mkv", "avi", "wmv", "mov", "flv", "vob", "iso", "mp4 video", "video",
+    private val VIDEO_EXT_REGEX = Regex("(?i)\\.(mkv|avi|wmv|mov|flv|vob|iso)\\b")
+    private val EBOOK_EXT_REGEX = Regex("(?i)\\.(pdf|epub|mobi|azw3|cbr|cbz)\\b")
+
+    private val VIDEO_FORMATS = listOf(
+      "mkv", "avi", "wmv", "mov", "flv", "vob", "iso", "mp4 video", "video"
+    )
+
+    private val EBOOK_ONLY_FORMATS = listOf(
       "pdf", "epub", "mobi", "cbr", "cbz", "azw3"
     )
 

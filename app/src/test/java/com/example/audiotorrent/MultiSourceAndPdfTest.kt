@@ -413,4 +413,95 @@ class MultiSourceAndPdfTest {
       WeLibClient.extractDirectFileLink(countdownPage, "https://welib.gl/slow_download/3ae38c27d442b465abab58796dc4f4fb/0/0"),
     )
   }
+
+  @Test fun libgenSearchUrlIncludesSeriesIsbnAndHigherResultLimitAndSupportsFb2Zip() {
+    val url = LibGenClient.buildSearchUrl("https://libgen.li", "Horus Heresy")
+    assertTrue(url.contains("columns%5B%5D=s"))
+    assertTrue(url.contains("columns%5B%5D=i"))
+    assertTrue(url.contains("res=100"))
+
+    val html = """
+      <table id="tablelibgen">
+        <thead><tr><th>Title</th><th>Author(s)</th><th>Publisher</th><th>Year</th><th>Language</th><th>Pages</th><th>Size</th><th>Ext.</th><th>Mirrors</th></tr></thead>
+        <tbody>
+          <tr>
+            <td></td>
+            <td><a href="edition.php?id=10">Helsreach</a></td>
+            <td>Aaron Dembski-Bowden</td>
+            <td>Black Library</td>
+            <td>2010</td>
+            <td>English</td>
+            <td>416</td>
+            <td><a href="/file.php?id=10">45 MB</a></td>
+            <td>fb2.zip</td>
+            <td><a href="/ads.php?md5=33333333333333333333333333333333">1</a></td>
+          </tr>
+        </tbody>
+      </table>
+    """.trimIndent()
+    val parsed = LibGenClient.parseResults(html, "https://libgen.li/index.php?req=Helsreach")
+    assertEquals(1, parsed.size)
+    assertEquals("FB2", parsed.single().format)
+  }
+
+  @Test fun welibParsesCompoundFormatsAndFallbackCards() {
+    val html = """
+      <div id="aarecord-list">
+        <div class="book-card">
+          <a href="/md5/44444444444444444444444444444444"><h3>Helsreach</h3></a>
+          <div class="mb-1"><span class="uppercase">FB2.ZIP · 2.1 MB</span></div>
+        </div>
+        <div class="book-card">
+          <a href="/md5/55555555555555555555555555555555"><h3>Helsreach PDF</h3></a>
+          <div class="meta"><span class="uppercase">PDF (SCANNED)</span><span>12 MB</span></div>
+        </div>
+        <div class="book-card">
+          <a href="/md5/66666666666666666666666666666666"><h3>Kindle Only</h3></a>
+          <div class="mb-1"><span class="uppercase">AZW3 · MOBI</span><span>2 MB</span></div>
+        </div>
+      </div>
+    """.trimIndent()
+    val results = WeLibClient.parseResults(html, "https://welib.gl/search?q=helsreach")
+    assertEquals(2, results.size)
+    assertEquals("FB2", results[0].format)
+    assertEquals("PDF", results[1].format)
+  }
+
+  @Test fun zlibraryIgnoresHiddenLoginModalWhenCardsPresentAndAcceptsRedirectOrigin() {
+    val html = """
+      <html><body>
+        <div class="login-modal" style="display:none"><form action="/login"><input type="password" /></form></div>
+        <z-bookcard href="/book/9876/hash/helsreach.html" title="Helsreach" author="Aaron Dembski-Bowden" language="English" extension="fb2.zip" filesize="4.2 MB"></z-bookcard>
+      </body></html>
+    """.trimIndent()
+    assertFalse("Hidden login modal must not block visible search cards", ZLibraryClient.needsAccess(200, html))
+    val results = ZLibraryClient.parseResults(html, "https://z-lib.personal-mirror.example/s/helsreach")
+    assertEquals(1, results.size)
+    assertEquals("Helsreach", results.single().title)
+    assertEquals("FB2", results.single().format)
+    assertEquals("https://z-lib.personal-mirror.example/book/9876/hash/helsreach.html", results.single().url)
+  }
+
+  @Test fun optionBAllSourcesSurfacesNonBlockingHintWhenGatedProvidersSkipped() {
+    val pg = object : BookCatalog {
+      override fun search(query: String): List<BookEdition> = emptyList()
+      override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
+    }
+    val libgenEd = BookEdition("Helsreach", "Aaron Dembski-Bowden", "English", "EPUB", null, "https://libgen.li/ads.php?md5=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", provider = TextProvider.LIBGEN, providerId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    val libgen = object : BookCatalog {
+      override fun search(query: String) = listOf(libgenEd)
+      override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
+    }
+    val gatedWeLib = object : BookCatalog {
+      override fun search(query: String): List<BookEdition> = throw SiteAccessRequired("https://welib.gl/search?q=$query")
+      override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
+    }
+    val outcome = GutenbergFirstCatalog(pg, libgen, welib = gatedWeLib).lookup(
+      BookLookupRequest("Helsreach", "Helsreach", "Aaron Dembski-Bowden", provider = TextProvider.ALL)
+    )
+    assertEquals(listOf(libgenEd), outcome.editions)
+    assertNull(outcome.accessUrl)
+    assertTrue(outcome.complete)
+    assertTrue(outcome.message?.contains("WeLib", ignoreCase = true) == true)
+  }
 }

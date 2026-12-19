@@ -173,4 +173,35 @@ class AudioBookBayClientTest {
       assertFalse("Slug for $genre must not contain spaces", slug.contains(" "))
     }
   }
+
+  @Test
+  fun testIsLikelyAudioBook_AcceptsBundledEbooksAndTieInAudioFormats() {
+    val client = AudioBookBayClient()
+    assertTrue(client.isLikelyAudioBook("Dune [MP3 + .pdf] - Frank Herbert", "MP3 / PDF", "Sci-Fi"))
+    assertTrue(client.isLikelyAudioBook("Helsreach (M4B + .epub) - Aaron Dembski-Bowden", "M4B + EPUB", "Sci-Fi"))
+    assertTrue(client.isLikelyAudioBook("Blade Runner Tie-in - K.W. Jeter", "MP3", "Sci-Fi, Film Tie-in"))
+    assertTrue(client.isLikelyAudioBook("Overlord Vol 1 - Kugane Maruyama", "M4B", "Anime Light Novels"))
+    assertTrue(client.isLikelyAudioBook("The Sandman S01E01 - Neil Gaiman", "MP3", "Radio Productions"))
+    // Video formats or video resolutions still rejected even if MP3 is somehow mentioned
+    assertFalse(client.isLikelyAudioBook("Dune 2021 1080p WEB-DL", "MP3", "Movies"))
+    assertFalse(client.isLikelyAudioBook("Some Book.epub", "EPUB", "E-Books"))
+  }
+
+  @Test
+  fun testParseListPage_DetectsPaginationEvenWhenAllPostsFiltered() {
+    val client = AudioBookBayClient()
+    val filteredPageWithNext = """
+      <div class="post">
+        <div class="postTitle"><h2><a href="/abss/video-only/">Show S01E01 1080p WEB-DL</a></h2></div>
+        <div class="postInfo">Category: TV Shows<br />Language: English<br /></div>
+        <div class="postContent"><p>Format: MKV<br />File Size: 1.2 GBs</p></div>
+      </div>
+      <div class="navigation">
+        <a href="/page/2/?s=show" rel="next">Next &raquo;</a>
+      </div>
+    """.trimIndent()
+    val page = client.parseListPage(filteredPageWithNext)
+    assertTrue(page.books.isEmpty())
+    assertTrue("Pagination must stay true when a next link exists", page.hasMore)
+  }
 }
