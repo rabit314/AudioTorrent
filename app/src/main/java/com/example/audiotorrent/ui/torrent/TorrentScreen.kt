@@ -1,9 +1,11 @@
 package com.example.audiotorrent.ui.torrent
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,6 +66,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -168,6 +177,9 @@ fun TorrentScreen(
         onBack()
       }
     },
+    onToggleFilePlayed = { file, played ->
+      container.setFilePlayed(infoHash, file.index, played, file.savedDurationMs)
+    },
     modifier = modifier,
   )
 }
@@ -189,14 +201,17 @@ internal fun TorrentDetailContent(
   onPlayFile: (AudioFile, List<AudioFile>) -> Unit,
   onDeleteLocalFiles: (Set<Int>) -> Unit,
   onRemoveBook: (Boolean) -> Unit,
+  onToggleFilePlayed: (AudioFile, Boolean) -> Unit = { _, _ -> },
   modifier: Modifier = Modifier,
 ) {
   val focusManager = LocalFocusManager.current
   var showRemoveBookDialog by remember(infoHash) { mutableStateOf(false) }
   var deleteDiskFilesOnRemove by remember(infoHash) { mutableStateOf(false) }
   var pendingDeleteFile by remember(infoHash) { mutableStateOf<AudioFile?>(null) }
+  var pendingPlayedActionFile by remember(infoHash) { mutableStateOf<AudioFile?>(null) }
   var showClearAllOfflineDialog by remember(infoHash) { mutableStateOf(false) }
   var sortOrder by remember(infoHash) { mutableStateOf(FileSortOrder.TORRENT_ORDER) }
+  var playedFilter by rememberSaveable(infoHash) { mutableStateOf(FilePlayedFilter.ALL) }
   var fileQuery by rememberSaveable(infoHash) { mutableStateOf("") }
 
   val sortedFiles = remember(torrent?.audioFiles, sortOrder) {
@@ -208,8 +223,16 @@ internal fun TorrentDetailContent(
     }
   }
 
-  val filteredFiles = remember(sortedFiles, fileQuery) {
-    filterTorrentFiles(sortedFiles, fileQuery)
+  val touchedCount = remember(sortedFiles) { sortedFiles.count { it.isTouched } }
+  val playedCount = remember(sortedFiles) { sortedFiles.count { it.isPlayed } }
+
+  val filteredFiles = remember(sortedFiles, fileQuery, playedFilter) {
+    val byQuery = filterTorrentFiles(sortedFiles, fileQuery)
+    when (playedFilter) {
+      FilePlayedFilter.ALL -> byQuery
+      FilePlayedFilter.UNPLAYED -> byQuery.filter { !it.isTouched }
+      FilePlayedFilter.PLAYED -> byQuery.filter { it.isTouched }
+    }
   }
 
   val downloadedFiles = remember(torrent?.audioFiles) {
@@ -378,15 +401,24 @@ internal fun TorrentDetailContent(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
           ) {
-            val countText = if (fileQuery.isNotBlank()) {
-              "Audio files (${filteredFiles.size} of ${sortedFiles.size})"
-            } else {
-              "Audio files (${sortedFiles.size})"
+            val countText = buildString {
+              if (fileQuery.isNotBlank() || playedFilter != FilePlayedFilter.ALL) {
+                append("Audio files (${filteredFiles.size} of ${sortedFiles.size})")
+              } else {
+                append("Audio files (${sortedFiles.size})")
+              }
+              if (playedCount > 0) {
+                append(" · $playedCount played")
+              } else if (touchedCount > 0) {
+                append(" · $touchedCount started")
+              }
             }
             Text(
               countText,
               style = MaterialTheme.typography.titleMedium,
-              modifier = Modifier.testTag("torrent-file-count"),
+              modifier = Modifier.weight(1f).testTag("torrent-file-count"),
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
               FilterChip(
@@ -398,6 +430,32 @@ internal fun TorrentDetailContent(
                 selected = sortOrder == FileSortOrder.NATURAL_PATH,
                 onClick = { sortOrder = FileSortOrder.NATURAL_PATH },
                 label = { Text("Path / Name") },
+              )
+            }
+          }
+        }
+
+        if (touchedCount > 0) {
+          item(key = "played-filter", contentType = "filter") {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              FilterChip(
+                selected = playedFilter == FilePlayedFilter.ALL,
+                onClick = { playedFilter = FilePlayedFilter.ALL },
+                label = { Text("All (${sortedFiles.size})") },
+              )
+              FilterChip(
+                selected = playedFilter == FilePlayedFilter.UNPLAYED,
+                onClick = { playedFilter = FilePlayedFilter.UNPLAYED },
+                label = { Text("Unplayed (${sortedFiles.size - touchedCount})") },
+              )
+              FilterChip(
+                selected = playedFilter == FilePlayedFilter.PLAYED,
+                onClick = { playedFilter = FilePlayedFilter.PLAYED },
+                label = { Text("Played ($touchedCount)") },
               )
             }
           }
@@ -477,6 +535,7 @@ internal fun TorrentDetailContent(
             onToggleDownload = { wanted -> onToggleFileDownload(file.index, wanted) },
             onDeleteLocal = { pendingDeleteFile = file },
             onPlay = { onPlayFile(file, sortedFiles) },
+            onLongClick = { pendingPlayedActionFile = file },
           )
         }
       }
@@ -611,6 +670,53 @@ internal fun TorrentDetailContent(
     )
   }
 
+  pendingPlayedActionFile?.let { file ->
+    AlertDialog(
+      onDismissRequest = { pendingPlayedActionFile = null },
+      title = { Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+      text = {
+        Text(
+          if (file.isPlayed) {
+            "This file is marked as played. Reset its playback progress to unplayed?"
+          } else if (file.isTouched) {
+            "Mark this file as fully played, or reset its progress to unplayed?"
+          } else {
+            "Mark this file as played so you can track it in this list?"
+          }
+        )
+      },
+      confirmButton = {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          if (file.isTouched) {
+            TextButton(
+              onClick = {
+                val target = file
+                pendingPlayedActionFile = null
+                onToggleFilePlayed(target, false)
+              }
+            ) {
+              Text("Mark unplayed")
+            }
+          }
+          if (!file.isPlayed) {
+            TextButton(
+              onClick = {
+                val target = file
+                pendingPlayedActionFile = null
+                onToggleFilePlayed(target, true)
+              }
+            ) {
+              Text("Mark played")
+            }
+          }
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { pendingPlayedActionFile = null }) { Text("Cancel") }
+      },
+    )
+  }
+
   errorMessage?.let { message ->
     AlertDialog(
       onDismissRequest = onDismissError,
@@ -625,6 +731,7 @@ private val FileRowShape = RoundedCornerShape(12.dp)
 private val DirBadgeShape = RoundedCornerShape(4.dp)
 private val ActionChipShape = RoundedCornerShape(8.dp)
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileRow(
   file: AudioFile,
@@ -635,16 +742,29 @@ private fun FileRow(
   onToggleDownload: (Boolean) -> Unit,
   onDeleteLocal: () -> Unit,
   onPlay: () -> Unit,
+  onLongClick: () -> Unit = {},
 ) {
   val colors = MaterialTheme.colorScheme
+  val isDarkSurface = remember(colors.surface) { colors.surface.luminance() < 0.5f }
+  val playedFillColor = remember(colors.primary, isDarkSurface) {
+    colors.primary.copy(alpha = if (isDarkSurface) 0.20f else 0.14f)
+  }
+  val playedBorderColor = remember(colors.primary, isDarkSurface) {
+    colors.primary.copy(alpha = if (isDarkSurface) 0.80f else 0.72f)
+  }
   val borderColor = remember(colors.outlineVariant) { colors.outlineVariant.copy(alpha = 0.65f) }
   val disabledTint = remember(colors.onSurface) { colors.onSurface.copy(alpha = 0.38f) }
+  val playbackProgress = file.playbackProgress
+  val progressPath = remember { Path() }
+  val borderPath = remember { Path() }
   val statusText = remember(
     file.index,
     file.size,
     file.downloadedBytes,
     file.isWanted,
     file.savedPositionMs,
+    file.savedDurationMs,
+    file.isPlayed,
     isDirectHttp,
   ) {
     buildString {
@@ -664,8 +784,13 @@ private fun FileRow(
       } else if (file.isWanted) {
         append(" · Downloading")
       }
-      if (file.savedPositionMs > 3000L) {
-        append(" · Resume from ${formatDuration(file.savedPositionMs)}")
+      if (file.isPlayed) {
+        append(" · Played")
+      } else if (file.savedPositionMs > 3000L) {
+        val pct = if (file.savedDurationMs > 0L) {
+          " (${((file.savedPositionMs.toFloat() / file.savedDurationMs) * 100).toInt().coerceIn(1, 99)}%)"
+        } else ""
+        append(" · Resume ${formatDuration(file.savedPositionMs)}$pct")
       }
     }
   }
@@ -675,6 +800,53 @@ private fun FileRow(
       .clip(FileRowShape)
       .background(colors.surfaceContainerLow)
       .border(0.75.dp, borderColor, FileRowShape)
+      .drawBehind {
+        if (playbackProgress > 0f) {
+          val fillWidth = (size.width * playbackProgress).coerceIn(0f, size.width)
+          val strokePx = 1.5.dp.toPx()
+          val halfStroke = strokePx * 0.5f
+          val leftRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx())
+          val rightRadiusPx = if (playbackProgress >= 0.98f) 12.dp.toPx() else 2.dp.toPx()
+          val rightRadius = CornerRadius(rightRadiusPx, rightRadiusPx)
+
+          progressPath.rewind()
+          progressPath.addRoundRect(
+            RoundRect(
+              rect = Rect(0f, 0f, fillWidth, size.height),
+              topLeft = leftRadius,
+              bottomLeft = leftRadius,
+              topRight = rightRadius,
+              bottomRight = rightRadius,
+            )
+          )
+          drawPath(path = progressPath, color = playedFillColor)
+
+          if (fillWidth > strokePx && size.height > strokePx) {
+            val insetLeftRadius = CornerRadius((12.dp.toPx() - halfStroke).coerceAtLeast(0f))
+            val insetRightRadius = CornerRadius((rightRadiusPx - halfStroke).coerceAtLeast(0f))
+            borderPath.rewind()
+            borderPath.addRoundRect(
+              RoundRect(
+                rect = Rect(halfStroke, halfStroke, fillWidth - halfStroke, size.height - halfStroke),
+                topLeft = insetLeftRadius,
+                bottomLeft = insetLeftRadius,
+                topRight = insetRightRadius,
+                bottomRight = insetRightRadius,
+              )
+            )
+            drawPath(
+              path = borderPath,
+              color = playedBorderColor,
+              style = Stroke(width = strokePx),
+            )
+          }
+        }
+      }
+      .combinedClickable(
+        enabled = actionsEnabled,
+        onClick = {},
+        onLongClick = onLongClick,
+      )
       .padding(12.dp)
       .testTag("torrent-file-row-${file.index}"),
     verticalAlignment = Alignment.CenterVertically,
@@ -780,4 +952,10 @@ enum class FileSortOrder {
   TORRENT_ORDER,
   NATURAL_PATH,
   SIZE_DESC,
+}
+
+enum class FilePlayedFilter {
+  ALL,
+  UNPLAYED,
+  PLAYED,
 }

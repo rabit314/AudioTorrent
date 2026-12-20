@@ -163,6 +163,7 @@ class PlaybackController(
       updateTickState()
     }
   var trackPreparer: (suspend (infoHash: String, fileIndex: Int) -> PreparedPlayback)? = null
+  var onPlaybackProgressPersisted: ((infoHash: String) -> Unit)? = null
   private var requestSequence = 0L
   private var requestOwner: Job? = null
 
@@ -230,7 +231,7 @@ class PlaybackController(
 
         override fun onPlaybackStateChanged(playbackState: Int) {
           if (playbackState == Player.STATE_ENDED) {
-            saveCurrentPosition()
+            markCurrentTrackCompleted()
             if (hasNext()) {
               playNext()
             }
@@ -767,6 +768,26 @@ class PlaybackController(
     updateTickState()
   }
 
+  private fun markCurrentTrackCompleted() {
+    val hash = currentInfoHash ?: return
+    val index = currentFileIndex
+    if (index < 0) return
+    val duration = player.duration
+    val durationMs = if (duration > 0 && duration != C.TIME_UNSET) duration else player.currentPosition.coerceAtLeast(0L)
+    val fileName = currentSubtitle.ifBlank { "Chapter ${index + 1}" }
+    scope.launch(dbWriteDispatcher) {
+      runCatching {
+        database.setFilePlayed(hash, index, played = true, durationMs = durationMs)
+        if (durationMs > 0L) {
+          database.recordPlaybackHistory(hash, index, fileName, durationMs, durationMs)
+        }
+        onPlaybackProgressPersisted?.invoke(hash)
+      }.onFailure { err ->
+        Log.w(TAG, "Failed to mark track completed for $hash/$index", err)
+      }
+    }
+  }
+
   private fun saveCurrentPosition() {
     val hash = currentInfoHash ?: return
     val index = currentFileIndex
@@ -780,6 +801,7 @@ class PlaybackController(
         runCatching {
           database.savePlaybackPosition(hash, index, pos, durationMs)
           database.recordPlaybackHistory(hash, index, fileName, pos, durationMs)
+          onPlaybackProgressPersisted?.invoke(hash)
         }.onFailure { err ->
           Log.w(TAG, "Failed to persist playback position for $hash/$index", err)
         }

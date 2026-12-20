@@ -7,7 +7,9 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import java.io.File
+import com.example.audiotorrent.data.PreviewFile
 import com.example.audiotorrent.data.TorrentDatabase
+import com.example.audiotorrent.data.TorrentPreview
 import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.audiobookbay.AudioBookBayClient
 import com.example.audiotorrent.data.audiobookbay.AudioBookDetail
@@ -26,6 +28,7 @@ import com.example.audiotorrent.torrent.TorrentEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -59,6 +62,110 @@ class AppContainer(context: Context) {
 
   fun findBook(infoHash: String?): TorrentUi? =
     if (infoHash == null) null else library.value.firstOrNull { it.infoHash == infoHash }
+
+  suspend fun inspectAudiobook(detail: AudioBookDetail): Result<TorrentPreview> = try {
+    when (detail.source) {
+      AudioBookSource.HDAUDIOBOOKS -> {
+        val files = detail.directTracks.map { t ->
+          PreviewFile(
+            index = t.index,
+            path = "${detail.title}/${t.title}.mp3",
+            name = t.title,
+            sizeBytes = t.sizeBytes,
+            isAudio = true,
+          )
+        }
+        Result.success(
+          TorrentPreview(
+            title = detail.title,
+            infoHash = detail.infoHash,
+            sourceLabel = detail.source.label,
+            coverUrl = detail.coverUrl,
+            totalBytes = files.sumOf { it.sizeBytes },
+            files = files,
+            audioBookDetail = detail,
+          )
+        )
+      }
+      AudioBookSource.LIBRIVOX -> {
+        val chapters = detail.catalogBook?.chapters.orEmpty()
+        if (chapters.isNotEmpty()) {
+          val files = chapters.mapIndexed { idx, ch ->
+            PreviewFile(
+              index = idx,
+              path = "${detail.title}/${ch.title}.mp3",
+              name = ch.title,
+              sizeBytes = 0L,
+              isAudio = true,
+            )
+          }
+          Result.success(
+            TorrentPreview(
+              title = detail.title,
+              infoHash = detail.infoHash.ifBlank { null },
+              sourceLabel = detail.source.label,
+              coverUrl = detail.coverUrl,
+              totalBytes = 0L,
+              files = files,
+              audioBookDetail = detail,
+            )
+          )
+        } else {
+          val bytes = librivox.torrent(detail)
+          engine.inspectTorrentBytes(
+            bytes = bytes,
+            sourceLabel = detail.source.label,
+            coverUrl = detail.coverUrl,
+            titleHint = detail.title,
+          ).map { it.copy(audioBookDetail = detail) }
+        }
+      }
+      AudioBookSource.AUDIOBOOKBAY -> {
+        engine.inspectMagnet(
+          uri = detail.magnetUri,
+          coverUrl = detail.coverUrl,
+          titleHint = detail.title,
+          sourceLabel = detail.source.label,
+        ).map { it.copy(audioBookDetail = detail) }
+      }
+    }
+  } catch (error: kotlinx.coroutines.CancellationException) {
+    throw error
+  } catch (error: Exception) {
+    Result.failure(error)
+  }
+
+  suspend fun addPreview(preview: TorrentPreview): Result<String> = try {
+    val bytes = preview.torrentBytes
+    val detail = preview.audioBookDetail
+    when {
+      bytes != null -> engine.addPreparedTorrent(
+        bytes = bytes,
+        magnetUri = preview.magnetUri,
+        coverUrl = preview.coverUrl,
+        catalogTitle = preview.title,
+        catalogBook = detail?.catalogBook,
+      )
+      detail != null -> addAudiobook(detail)
+      !preview.magnetUri.isNullOrBlank() -> engine.addMagnet(preview.magnetUri, preview.coverUrl, preview.title)
+      else -> Result.failure(IllegalStateException("Nothing to add from this preview."))
+    }
+  } catch (error: kotlinx.coroutines.CancellationException) {
+    throw error
+  } catch (error: Exception) {
+    Result.failure(error)
+  }
+
+  fun setFilePlayed(infoHash: String, fileIndex: Int, played: Boolean, durationMs: Long = 0L) {
+    appScope.launch(Dispatchers.IO) {
+      database.setFilePlayed(infoHash, fileIndex, played, durationMs)
+      if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+        directEngine.notifyPlaybackStateChanged()
+      } else {
+        engine.notifyPlaybackStateChanged()
+      }
+    }
+  }
 
   suspend fun addAudiobook(detail: AudioBookDetail): Result<String> = try {
     when (detail.source) {
@@ -110,7 +217,17 @@ class AppContainer(context: Context) {
   /** Set when a torrent is added from an external intent; consumed by the library screen. */
   val pendingTorrent = MutableStateFlow<String?>(null)
 
+  /** Set when an external .torrent intent is inspected before adding; consumed by the library screen. */
+  val pendingPreview = MutableStateFlow<TorrentPreview?>(null)
+
   init {
+    playback.onPlaybackProgressPersisted = { infoHash ->
+      if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+        directEngine.notifyPlaybackStateChanged()
+      } else {
+        engine.notifyPlaybackStateChanged()
+      }
+    }
     playback.analysisDataSource = { track ->
       if (track.infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
         directEngine.analysisDataSource(track.infoHash, track.fileIndex)

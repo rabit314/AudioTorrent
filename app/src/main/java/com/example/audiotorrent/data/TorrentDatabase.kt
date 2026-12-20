@@ -132,6 +132,7 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
         position_ms INTEGER NOT NULL,
         duration_ms INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
+        completed INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (info_hash, file_index)
       )
       """.trimIndent()
@@ -408,6 +409,11 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
     if (oldVersion < 10) {
       runCatching { ReadAlongStore.createImagesSchema(db) }
     }
+    if (oldVersion < 11) {
+      runCatching {
+        db.execSQL("ALTER TABLE playback_state ADD COLUMN completed INTEGER NOT NULL DEFAULT 0")
+      }
+    }
   }
 
   fun saveTorrent(torrent: SavedTorrent) {
@@ -542,16 +548,70 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
   fun savePlaybackPosition(infoHash: String, fileIndex: Int, positionMs: Long, durationMs: Long) {
     if (positionMs <= 0L && durationMs <= 0L) return
     try {
+      val db = writableDatabase
+      val existingCompleted = isFileCompletedInternal(db, infoHash, fileIndex)
+      val reachedThreshold =
+        durationMs > 0L && positionMs >= (durationMs * AudioFile.PLAYED_COMPLETION_RATIO).toLong()
+      val completed = existingCompleted || reachedThreshold
       val cv = ContentValues().apply {
         put("info_hash", infoHash)
         put("file_index", fileIndex)
         put("position_ms", positionMs)
         put("duration_ms", durationMs)
         put("updated_at", System.currentTimeMillis())
+        put("completed", if (completed) 1 else 0)
       }
-      writableDatabase.insertWithOnConflict("playback_state", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+      db.insertWithOnConflict("playback_state", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     } catch (t: Throwable) {
       Log.e(TAG, "Error saving playback position for $infoHash/$fileIndex", t)
+    }
+  }
+
+  private fun isFileCompletedInternal(db: SQLiteDatabase, infoHash: String, fileIndex: Int): Boolean {
+    return try {
+      db.query(
+        "playback_state",
+        arrayOf("completed"),
+        "info_hash = ? AND file_index = ?",
+        arrayOf(infoHash, fileIndex.toString()),
+        null,
+        null,
+        null,
+      ).use { cursor ->
+        cursor.moveToFirst() && cursor.getInt(0) == 1
+      }
+    } catch (_: Throwable) {
+      false
+    }
+  }
+
+  /**
+   * Manually or automatically marks a file as played (`completed = 1`) or resets it to unplayed
+   * (removes its `playback_state` row so progress resets to 0%).
+   */
+  fun setFilePlayed(infoHash: String, fileIndex: Int, played: Boolean, durationMs: Long = 0L) {
+    try {
+      val db = writableDatabase
+      if (!played) {
+        db.delete(
+          "playback_state",
+          "info_hash = ? AND file_index = ?",
+          arrayOf(infoHash, fileIndex.toString()),
+        )
+        return
+      }
+      val existingDuration = if (durationMs > 0L) durationMs else getPlaybackDuration(infoHash, fileIndex)
+      val cv = ContentValues().apply {
+        put("info_hash", infoHash)
+        put("file_index", fileIndex)
+        put("position_ms", existingDuration)
+        put("duration_ms", existingDuration)
+        put("updated_at", System.currentTimeMillis())
+        put("completed", 1)
+      }
+      db.insertWithOnConflict("playback_state", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    } catch (t: Throwable) {
+      Log.e(TAG, "Error setting played=$played for $infoHash/$fileIndex", t)
     }
   }
 
@@ -615,6 +675,37 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
       }
     } catch (t: Throwable) {
       Log.e(TAG, "Error getting playback positions for $infoHash", t)
+    }
+    return map
+  }
+
+  fun getAllPlaybackStates(infoHash: String): Map<Int, FilePlaybackState> {
+    val map = HashMap<Int, FilePlaybackState>()
+    try {
+      readableDatabase.query(
+        "playback_state",
+        arrayOf("file_index", "position_ms", "duration_ms", "completed"),
+        "info_hash = ?",
+        arrayOf(infoHash),
+        null,
+        null,
+        null
+      ).use { cursor ->
+        while (cursor.moveToNext()) {
+          val fileIndex = cursor.getInt(0)
+          val positionMs = cursor.getLong(1)
+          val durationMs = cursor.getLong(2)
+          val completed = cursor.getInt(3) == 1 ||
+            (durationMs > 0L && positionMs >= (durationMs * AudioFile.PLAYED_COMPLETION_RATIO).toLong())
+          map[fileIndex] = FilePlaybackState(
+            positionMs = positionMs,
+            durationMs = durationMs,
+            completed = completed,
+          )
+        }
+      }
+    } catch (t: Throwable) {
+      Log.e(TAG, "Error getting playback states for $infoHash", t)
     }
     return map
   }
@@ -1105,6 +1196,6 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
   companion object {
     private const val TAG = "AudioTorrentDB"
     private const val DATABASE_NAME = "audiotorrent.db"
-    private const val DATABASE_VERSION = 10
+    private const val DATABASE_VERSION = 11
   }
 }

@@ -31,8 +31,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.audiotorrent.AppContainer
+import com.example.audiotorrent.data.TorrentPreview
 import com.example.audiotorrent.data.audiobookbay.*
 import com.example.audiotorrent.data.catalog.AudioCatalogSearch
+import com.example.audiotorrent.ui.common.TorrentPreviewSheet
 import kotlinx.coroutines.*
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -218,6 +220,25 @@ fun AudiobookSearchScreen(
       }
     }
   }
+  var inspecting by remember { mutableStateOf(false) }
+  var previewDetail by remember { mutableStateOf<AudioBookDetail?>(null) }
+  var previewData by remember { mutableStateOf<TorrentPreview?>(null) }
+  var previewError by remember { mutableStateOf<String?>(null) }
+  var previewAdding by remember { mutableStateOf(false) }
+
+  fun startInspect(loaded: AudioBookDetail) {
+    previewDetail = loaded
+    previewData = null
+    previewError = null
+    inspecting = true
+    scope.launch {
+      container.inspectAudiobook(loaded)
+        .onSuccess { previewData = it }
+        .onFailure { previewError = it.message ?: "Could not inspect files." }
+      inspecting = false
+    }
+  }
+
   selected?.let { item ->
     ModalBottomSheet(onDismissRequest = { if (!adding) selected = null }) {
       Column(Modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -261,6 +282,22 @@ fun AudiobookSearchScreen(
               adding = false
             }
           }, enabled = !adding, modifier = Modifier.fillMaxWidth()) { Text(if (adding) "Adding audiobook…" else "Stream & Download Audiobook") }
+          OutlinedButton(
+            onClick = { startInspect(loaded) },
+            enabled = !adding,
+            modifier = Modifier.fillMaxWidth().testTag("inspect-files-button"),
+          ) {
+            Text(
+              when (loaded.source) {
+                AudioBookSource.HDAUDIOBOOKS -> "Inspect chapters (${loaded.directTracks.size})"
+                AudioBookSource.LIBRIVOX -> {
+                  val count = loaded.catalogBook?.chapters?.size ?: 0
+                  if (count > 0) "Inspect chapters ($count)" else "Inspect files"
+                }
+                AudioBookSource.AUDIOBOOKBAY -> "Inspect files before adding"
+              }
+            )
+          }
           if (loaded.source == AudioBookSource.AUDIOBOOKBAY) OutlinedButton(onClick = {
             scope.launch {
               withContext(Dispatchers.IO) {
@@ -273,5 +310,42 @@ fun AudiobookSearchScreen(
         TextButton(onClick = { selected = null }, enabled = !adding) { Text("Close") }
       }
     }
+  }
+
+  previewDetail?.let { loaded ->
+    TorrentPreviewSheet(
+      title = loaded.title,
+      sourceLabel = loaded.source.label,
+      coverUrl = loaded.coverUrl,
+      preview = previewData,
+      loading = inspecting,
+      error = previewError,
+      adding = previewAdding,
+      onAdd = { preview ->
+        previewAdding = true
+        previewError = null
+        scope.launch {
+          container.addPreview(preview)
+            .onSuccess { hash ->
+              previewAdding = false
+              previewDetail = null
+              previewData = null
+              selected = null
+              onOpenTorrent(hash)
+            }
+            .onFailure {
+              previewAdding = false
+              previewError = it.message ?: "Could not add this audiobook."
+            }
+        }
+      },
+      onRetry = { startInspect(loaded) },
+      onDismiss = {
+        previewDetail = null
+        previewData = null
+        previewError = null
+        inspecting = false
+      },
+    )
   }
 }

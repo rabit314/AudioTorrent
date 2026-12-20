@@ -204,8 +204,132 @@ class TorrentEngine(
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Adding torrents
+  // Previewing & Adding torrents
   // ---------------------------------------------------------------------------------------------
+
+  suspend fun inspectTorrentBytes(
+    bytes: ByteArray,
+    sourceLabel: String = "Torrent file",
+    coverUrl: String? = null,
+    titleHint: String? = null,
+    magnetUri: String? = null,
+  ): Result<com.example.audiotorrent.data.TorrentPreview> = withContext(Dispatchers.IO) {
+    runCatching {
+      val info = TorrentInfo(bytes)
+      buildPreviewFromInfo(
+        info = info,
+        bytes = bytes,
+        sourceLabel = sourceLabel,
+        coverUrl = coverUrl,
+        titleHint = titleHint,
+        magnetUri = magnetUri,
+      )
+    }
+  }
+
+  suspend fun inspectMagnet(
+    uri: String,
+    coverUrl: String? = null,
+    titleHint: String? = null,
+    sourceLabel: String = "Magnet link",
+  ): Result<com.example.audiotorrent.data.TorrentPreview> = withContext(Dispatchers.IO) {
+    addLock.withLock {
+      runCatching {
+        ensureReady()
+        val trimmed = uri.trim()
+        require(trimmed.startsWith("magnet:", ignoreCase = true)) {
+          "That doesn't look like a magnet link."
+        }
+        val bytes =
+          session.fetchMagnet(trimmed, MAGNET_TIMEOUT_SECONDS, magnetTempDir)
+            ?: error("Couldn't fetch metadata. The swarm may be empty or the link may be dead.")
+        val info = TorrentInfo(bytes)
+        buildPreviewFromInfo(
+          info = info,
+          bytes = bytes,
+          sourceLabel = sourceLabel,
+          coverUrl = coverUrl,
+          titleHint = titleHint,
+          magnetUri = trimmed,
+        )
+      }
+    }
+  }
+
+  private fun buildPreviewFromInfo(
+    info: TorrentInfo,
+    bytes: ByteArray,
+    sourceLabel: String,
+    coverUrl: String?,
+    titleHint: String?,
+    magnetUri: String?,
+  ): com.example.audiotorrent.data.TorrentPreview {
+    val storage = info.files()
+    val count = storage.numFiles()
+    val files = List(count) { idx ->
+      val path = storage.filePath(idx)
+      com.example.audiotorrent.data.PreviewFile(
+        index = idx,
+        path = path,
+        name = storage.fileName(idx),
+        sizeBytes = storage.fileSize(idx),
+        isAudio = isAudioFile(path),
+      )
+    }
+    return com.example.audiotorrent.data.TorrentPreview(
+      title = titleHint?.takeIf { it.isNotBlank() } ?: info.name().ifBlank { info.infoHash().toHex() },
+      infoHash = info.infoHash().toHex(),
+      sourceLabel = sourceLabel,
+      coverUrl = coverUrl,
+      totalBytes = info.totalSize(),
+      files = files,
+      torrentBytes = bytes,
+      magnetUri = magnetUri,
+    )
+  }
+
+  suspend fun addPreparedTorrent(
+    bytes: ByteArray,
+    magnetUri: String? = null,
+    coverUrl: String? = null,
+    catalogTitle: String? = null,
+    catalogBook: com.example.audiotorrent.data.CatalogBook? = null,
+  ): Result<String> = withContext(Dispatchers.IO) {
+    addLock.withLock {
+      runCatching {
+        ensureReady()
+        val info = TorrentInfo(bytes)
+        val hash = info.infoHash().toHex()
+        val name = catalogTitle?.takeIf { it.isNotBlank() } ?: info.name()
+        val resolved = catalogBook?.resolve((0 until info.numFiles()).map { it to info.files().filePath(it) })
+        database.saveTorrent(
+          SavedTorrent(
+            infoHash = hash,
+            name = name,
+            addedAt = System.currentTimeMillis(),
+            magnetUri = magnetUri,
+            torrentBytes = bytes,
+            coverUrl = coverUrl,
+          )
+        )
+        if (resolved != null) {
+          catalogMetadata.saveBook(hash, resolved)
+        } else {
+          catalogTitle?.takeIf { it.isNotBlank() }?.let { catalogMetadata.save(hash, it) }
+        }
+        if (coverUrl != null) {
+          coverCache[hash] = coverUrl
+          database.updateTorrentCover(hash, coverUrl)
+        }
+        addTorrentInfo(info)
+      }
+    }
+  }
+
+  fun notifyPlaybackStateChanged() {
+    stateDirty.set(true)
+    scope.launch { refresh(logStats = false) }
+  }
 
   suspend fun addMagnet(uri: String, coverUrl: String? = null, catalogTitle: String? = null): Result<String> = withContext(Dispatchers.IO) {
     addLock.withLock {
@@ -828,8 +952,9 @@ class TorrentEngine(
     }
     val progress = runCatching { handle.fileProgress() }.getOrDefault(LongArray(0))
     val wantedMap = database.getFilePriorities(hash)
-    val positionsMap = database.getAllPlaybackPositions(hash)
+    val playbackStates = database.getAllPlaybackStates(hash)
     return metas.map { meta ->
+      val pb = playbackStates[meta.index]
       AudioFile(
         index = meta.index,
         path = meta.path,
@@ -838,7 +963,9 @@ class TorrentEngine(
         downloadedBytes = progress.getOrElse(meta.index) { 0L },
         isAudio = meta.isAudio,
         isWanted = wantedMap[meta.index] == true,
-        savedPositionMs = positionsMap[meta.index] ?: 0L,
+        savedPositionMs = pb?.positionMs ?: 0L,
+        savedDurationMs = pb?.durationMs ?: 0L,
+        isPlayed = pb?.completed == true,
       )
     }
   }

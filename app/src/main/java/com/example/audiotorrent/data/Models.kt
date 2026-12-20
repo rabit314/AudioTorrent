@@ -1,5 +1,12 @@
 package com.example.audiotorrent.data
 
+/** Persisted playback position, duration, and completion flag for one file. */
+data class FilePlaybackState(
+  val positionMs: Long = 0L,
+  val durationMs: Long = 0L,
+  val completed: Boolean = false,
+)
+
 /** A single file inside a torrent. */
 data class AudioFile(
   val index: Int,
@@ -11,12 +18,21 @@ data class AudioFile(
   val isWanted: Boolean = false,
   val savedPositionMs: Long = 0L,
   val chapterTitle: String? = null,
+  val savedDurationMs: Long = 0L,
+  val isPlayed: Boolean = false,
 ) {
   val progress: Float
     get() = if (size <= 0L) 0f else (downloadedBytes.toFloat() / size).coerceIn(0f, 1f)
 
   val isDownloaded: Boolean
     get() = size > 0L && downloadedBytes >= size
+
+  /** True if the user has started, touched, or completed this file. */
+  val isTouched: Boolean
+    get() = isPlayed || savedPositionMs > 0L
+
+  /** Precomputed playback fill ratio in [0f, 1f] for zero-allocation row rendering. */
+  val playbackProgress: Float = computePlaybackProgress(savedPositionMs, savedDurationMs, isPlayed)
 
   /** Subdirectory path inside the torrent (excluding root folder name), e.g. "[01] Soul Hunter". */
   val directory: String = computeDirectory(path)
@@ -25,7 +41,21 @@ data class AudioFile(
   val displayTitle: String = chapterTitle ?: if (directory.isNotBlank()) "$directory / $name" else name
 
   companion object {
-    private fun computeDirectory(rawPath: String): String {
+    const val PLAYED_COMPLETION_RATIO = 0.95f
+    private const val UNKNOWN_DURATION_TOUCHED_FILL = 0.08f
+    private const val MIN_VISIBLE_PLAYED_FILL = 0.04f
+
+    fun computePlaybackProgress(positionMs: Long, durationMs: Long, isPlayed: Boolean): Float = when {
+      isPlayed -> 1f
+      durationMs > 0L && positionMs > 0L -> {
+        val ratio = (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        if (ratio >= PLAYED_COMPLETION_RATIO) 1f else ratio.coerceAtLeast(MIN_VISIBLE_PLAYED_FILL)
+      }
+      positionMs > 0L -> UNKNOWN_DURATION_TOUCHED_FILL
+      else -> 0f
+    }
+
+    internal fun computeDirectory(rawPath: String): String {
       val len = rawPath.length
       if (len == 0) return ""
       var firstSep = -1
@@ -218,6 +248,101 @@ fun filterTorrentFiles(files: List<AudioFile>, rawQuery: String): List<AudioFile
         token in dirLower ||
         token in pathLower ||
         (chapterLower.isNotEmpty() && token in chapterLower) ||
+        token == trackTag ||
+        (token.startsWith("#") && trackTag.startsWith(token))
+    }
+  }
+}
+
+/** A single file entry shown in the pre-add preview sheet before adding a torrent/audiobook. */
+data class PreviewFile(
+  val index: Int,
+  val path: String,
+  val name: String,
+  val sizeBytes: Long,
+  val isAudio: Boolean,
+) {
+  val directory: String = AudioFile.computeDirectory(path)
+  val extension: String = name.substringAfterLast('.', "").uppercase()
+}
+
+/**
+ * Read-only preview of a torrent or catalog audiobook before it is added to the library.
+ * Carries optional pre-fetched [torrentBytes] or [audioBookDetail] so confirming Add is instant.
+ */
+data class TorrentPreview(
+  val title: String,
+  val infoHash: String? = null,
+  val sourceLabel: String,
+  val coverUrl: String? = null,
+  val totalBytes: Long,
+  val files: List<PreviewFile>,
+  val torrentBytes: ByteArray? = null,
+  val magnetUri: String? = null,
+  val audioBookDetail: com.example.audiotorrent.data.audiobookbay.AudioBookDetail? = null,
+) {
+  val audioFiles: List<PreviewFile> = files.filter { it.isAudio }
+  val nonAudioCount: Int = files.size - audioFiles.size
+
+  /** Concise audio format summary, e.g. "1 M4B" or "10 MP3 · 2 M4A". */
+  val formatSummary: String = buildFormatSummary(audioFiles)
+
+  override fun equals(other: Any?): Boolean {
+    if (this === other) return true
+    if (javaClass != other?.javaClass) return false
+    other as TorrentPreview
+    return title == other.title &&
+      infoHash == other.infoHash &&
+      sourceLabel == other.sourceLabel &&
+      coverUrl == other.coverUrl &&
+      totalBytes == other.totalBytes &&
+      files == other.files &&
+      magnetUri == other.magnetUri &&
+      audioBookDetail == other.audioBookDetail &&
+      ((torrentBytes == null && other.torrentBytes == null) ||
+        (torrentBytes != null && other.torrentBytes != null && torrentBytes.contentEquals(other.torrentBytes)))
+  }
+
+  override fun hashCode(): Int {
+    var result = title.hashCode()
+    result = 31 * result + (infoHash?.hashCode() ?: 0)
+    result = 31 * result + sourceLabel.hashCode()
+    result = 31 * result + totalBytes.hashCode()
+    result = 31 * result + files.hashCode()
+    return result
+  }
+
+  companion object {
+    fun buildFormatSummary(audioFiles: List<PreviewFile>): String {
+      if (audioFiles.isEmpty()) return "No audio files"
+      val counts = LinkedHashMap<String, Int>()
+      for (f in audioFiles) {
+        val ext = f.extension.ifBlank { "AUDIO" }
+        counts[ext] = (counts[ext] ?: 0) + 1
+      }
+      return counts.entries
+        .sortedByDescending { it.value }
+        .take(3)
+        .joinToString(" · ") { (ext, count) -> "$count $ext" }
+    }
+  }
+}
+
+/** Filters preview files case-insensitively across filename, folder, full path, and #trackNumber. */
+fun filterPreviewFiles(files: List<PreviewFile>, rawQuery: String): List<PreviewFile> {
+  val trimmed = rawQuery.trim()
+  if (trimmed.isEmpty()) return files
+  val tokens = trimmed.lowercase().split(FILE_QUERY_WS_REGEX).filter { it.isNotEmpty() }
+  if (tokens.isEmpty()) return files
+  return files.filter { file ->
+    val trackTag = "#${file.index + 1}"
+    val nameLower = file.name.lowercase()
+    val dirLower = file.directory.lowercase()
+    val pathLower = file.path.lowercase()
+    tokens.all { token ->
+      token in nameLower ||
+        token in dirLower ||
+        token in pathLower ||
         token == trackTag ||
         (token.startsWith("#") && trackTag.startsWith(token))
     }

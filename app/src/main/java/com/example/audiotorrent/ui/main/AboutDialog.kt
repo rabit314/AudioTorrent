@@ -68,8 +68,18 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.6.0 (Build 11)",
+    subtitle = "Current · Pre-Add File Preview & Theme-Matched Playback Progress",
+    highlights = listOf(
+      "Inspect torrent and audiobook file lists before adding them to your library — across Search, Homepage Discover, manual .torrent/magnet dialogs, and external .torrent opens.",
+      "Pre-fetched magnet metadata is cached during preview so tapping Add to Library is instant with no double wait.",
+      "Added zero-jank, theme-matched proportional progress fill and borders directly on file rows so you can see at a glance which chapters or books in large collections you have started or finished.",
+      "Long-press any file row to manually mark it as played or unplayed, and filter large lists by All, Unplayed, or Played.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.5.4 (Build 10)",
-    subtitle = "Current · Homepage & File List Scroll Speedup + R8 Native Compilation",
+    subtitle = "Dec 20, 2026 · Homepage & File List Scroll Speedup + R8 Native Compilation",
     highlights = listOf(
       "Stopped 1.5-second background torrent refresh storms on idle finished torrents and preserved unchanged torrent/file list references for Compose skipping.",
       "Precomputed AudioFile subfolder paths and replaced regex-based natural filename sorting with a zero-allocation comparator.",

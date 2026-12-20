@@ -34,6 +34,7 @@ val excludedAndroidFiles = setOf(
   "com/example/audiotorrent/playback/PlaybackController.kt",
   "com/example/audiotorrent/torrent/TorrentEngine.kt",
   "com/example/audiotorrent/ui/catalog/AudiobookSearchScreen.kt",
+  "com/example/audiotorrent/ui/common/TorrentPreviewSheet.kt",
   "com/example/audiotorrent/ui/history/HistoryScreen.kt",
   "com/example/audiotorrent/ui/library/LibraryScreen.kt",
   "com/example/audiotorrent/ui/main/AboutDialog.kt",

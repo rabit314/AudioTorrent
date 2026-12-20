@@ -430,13 +430,17 @@ class DirectAudioEngine(
     }
   }
 
+  fun notifyPlaybackStateChanged() {
+    scope.launch { refresh() }
+  }
+
   internal fun refresh() {
     val saved = database.getAllTorrents().filter { it.infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX) }
     val list = ArrayList<TorrentUi>(saved.size)
     for (st in saved) {
       val tracks = database.getDirectTracks(st.infoHash)
       if (tracks.isEmpty()) continue
-      val positions = database.getAllPlaybackPositions(st.infoHash)
+      val playbackStates = database.getAllPlaybackStates(st.infoHash)
       val catalogBook = catalogMetadata.book(st.infoHash)
       var bookRate = 0L
       var anyDownloading = false
@@ -459,6 +463,7 @@ class DirectAudioEngine(
           anyDownloading = true
           bookRate += liveRates[st.infoHash to t.trackIndex] ?: 0L
         }
+        val pb = playbackStates[t.trackIndex]
         AudioFile(
           index = t.trackIndex,
           path = "${st.name}/${t.title}.mp3",
@@ -467,8 +472,10 @@ class DirectAudioEngine(
           downloadedBytes = effectiveDone,
           isAudio = true,
           isWanted = t.wanted || isActiveJob,
-          savedPositionMs = positions[t.trackIndex] ?: 0L,
+          savedPositionMs = pb?.positionMs ?: 0L,
           chapterTitle = t.title,
+          savedDurationMs = pb?.durationMs ?: 0L,
+          isPlayed = pb?.completed == true,
         )
       }
       val totalBytes = files.sumOf { it.size }

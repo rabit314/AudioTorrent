@@ -118,8 +118,8 @@ class MainActivity : ComponentActivity() {
               }
               if (bytes != null) {
                 container.engine
-                  .addTorrentFile(bytes)
-                  .onSuccess { container.pendingTorrent.value = it }
+                  .inspectTorrentBytes(bytes)
+                  .onSuccess { container.pendingPreview.value = it }
               }
             }
           }

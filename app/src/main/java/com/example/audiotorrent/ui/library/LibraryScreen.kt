@@ -103,8 +103,10 @@ import com.example.audiotorrent.AppContainer
 import com.example.audiotorrent.BuildConfig
 import com.example.audiotorrent.R
 import com.example.audiotorrent.data.ListeningHistoryItem
+import com.example.audiotorrent.data.TorrentPreview
 import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.WishlistBook
+import com.example.audiotorrent.ui.common.TorrentPreviewSheet
 import com.example.audiotorrent.data.audiobookbay.AudioBookItem
 import com.example.audiotorrent.data.audiobookbay.AudioBookSource
 import com.example.audiotorrent.data.catalog.HomeDiscoveryFeed
@@ -166,6 +168,67 @@ fun LibraryScreen(
   var busy by remember { mutableStateOf(false) }
   var error by remember { mutableStateOf<String?>(null) }
 
+  var previewSheetOpen by remember { mutableStateOf(false) }
+  var previewTitle by remember { mutableStateOf("") }
+  var previewSourceLabel by remember { mutableStateOf("") }
+  var previewCoverUrl by remember { mutableStateOf<String?>(null) }
+  var previewData by remember { mutableStateOf<TorrentPreview?>(null) }
+  var previewLoading by remember { mutableStateOf(false) }
+  var previewError by remember { mutableStateOf<String?>(null) }
+  var previewAdding by remember { mutableStateOf(false) }
+  var previewRetryAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+  fun closePreview() {
+    previewSheetOpen = false
+    previewData = null
+    previewError = null
+    previewLoading = false
+    previewAdding = false
+    previewRetryAction = null
+  }
+
+  fun openDiscoverPreview(book: AudioBookItem) {
+    previewTitle = book.title
+    previewSourceLabel = book.source.label
+    previewCoverUrl = book.coverUrl
+    previewData = null
+    previewError = null
+    previewLoading = true
+    previewSheetOpen = true
+    previewRetryAction = { openDiscoverPreview(book) }
+    scope.launch {
+      try {
+        val detail = container.catalog.detail(book)
+        container.inspectAudiobook(detail)
+          .onSuccess { previewData = it }
+          .onFailure { previewError = it.message ?: "Could not inspect this audiobook." }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        previewError = e.message ?: "Could not load this audiobook."
+      } finally {
+        previewLoading = false
+      }
+    }
+  }
+
+  fun openMagnetPreview(link: String) {
+    previewTitle = "Torrent preview"
+    previewSourceLabel = "Magnet link"
+    previewCoverUrl = null
+    previewData = null
+    previewError = null
+    previewLoading = true
+    previewSheetOpen = true
+    previewRetryAction = { openMagnetPreview(link) }
+    scope.launch {
+      container.engine.inspectMagnet(link)
+        .onSuccess { previewData = it }
+        .onFailure { previewError = it.message ?: "Couldn't inspect that magnet link." }
+      previewLoading = false
+    }
+  }
+
   val totalStorageUsed = remember(torrents) { torrents.sumOf { it.doneBytes } }
   val displayedTorrents = remember(torrents, filterOfflineOnly) {
     if (filterOfflineOnly) torrents.filter { it.isFullyDownloaded } else torrents
@@ -210,31 +273,52 @@ fun LibraryScreen(
     }
   }
 
+  LaunchedEffect(container) {
+    container.pendingPreview.collect { preview ->
+      if (preview != null) {
+        container.pendingPreview.value = null
+        previewTitle = preview.title
+        previewSourceLabel = preview.sourceLabel
+        previewCoverUrl = preview.coverUrl
+        previewData = preview
+        previewError = null
+        previewLoading = false
+        previewAdding = false
+        previewRetryAction = null
+        previewSheetOpen = true
+      }
+    }
+  }
+
   val filePicker =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
       if (uri == null) return@rememberLauncherForActivityResult
       showAddDialog = false
       scope.launch {
-        busy = true
         val bytes = withContext(Dispatchers.IO) {
           runCatching {
             context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
           }.getOrNull()
         }
         if (bytes == null) {
-          busy = false
           error = "Couldn't read that file."
           return@launch
         }
         container.engine
-          .addTorrentFile(bytes)
-          .onSuccess {
-            busy = false
-            onOpenTorrent(it)
+          .inspectTorrentBytes(bytes)
+          .onSuccess { preview ->
+            previewTitle = preview.title
+            previewSourceLabel = preview.sourceLabel
+            previewCoverUrl = preview.coverUrl
+            previewData = preview
+            previewError = null
+            previewLoading = false
+            previewAdding = false
+            previewRetryAction = null
+            previewSheetOpen = true
           }
           .onFailure {
-            busy = false
-            error = it.message ?: "Couldn't add that torrent."
+            error = it.message ?: "Couldn't read that .torrent file."
           }
       }
     }
@@ -623,21 +707,7 @@ fun LibraryScreen(
                     enabled = streamingItemId == null,
                     onStream = {
                       if (streamingItemId != null) return@DiscoverBookCard
-                      scope.launch {
-                        streamingItemId = bookKey
-                        try {
-                          val detail = container.catalog.detail(book)
-                          container.addAudiobook(detail)
-                            .onSuccess { id -> onOpenTorrent(id) }
-                            .onFailure { error = it.message ?: "Could not open this audiobook." }
-                        } catch (e: CancellationException) {
-                          throw e
-                        } catch (e: Exception) {
-                          error = e.message ?: "Could not load this audiobook."
-                        } finally {
-                          streamingItemId = null
-                        }
-                      }
+                      openDiscoverPreview(book)
                     },
                   )
                 }
@@ -772,33 +842,75 @@ fun LibraryScreen(
         }
       },
       confirmButton = {
-        TextButton(
-          enabled = magnet.isNotBlank() && !busy,
-          onClick = {
-            val link = magnet.trim()
-            scope.launch {
-              busy = true
-              container.engine
-                .addMagnet(link)
-                .onSuccess {
-                  busy = false
-                  showAddDialog = false
-                  magnet = ""
-                  onOpenTorrent(it)
-                }
-                .onFailure {
-                  busy = false
-                  error = it.message ?: "Couldn't add that magnet link."
-                }
-            }
-          },
-        ) {
-          Text("Add")
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          TextButton(
+            enabled = magnet.isNotBlank() && !busy,
+            onClick = {
+              val link = magnet.trim()
+              showAddDialog = false
+              magnet = ""
+              openMagnetPreview(link)
+            },
+          ) {
+            Text("Inspect")
+          }
+          TextButton(
+            enabled = magnet.isNotBlank() && !busy,
+            onClick = {
+              val link = magnet.trim()
+              scope.launch {
+                busy = true
+                container.engine
+                  .addMagnet(link)
+                  .onSuccess {
+                    busy = false
+                    showAddDialog = false
+                    magnet = ""
+                    onOpenTorrent(it)
+                  }
+                  .onFailure {
+                    busy = false
+                    error = it.message ?: "Couldn't add that magnet link."
+                  }
+              }
+            },
+          ) {
+            Text("Add")
+          }
         }
       },
       dismissButton = {
         TextButton(onClick = { showAddDialog = false }, enabled = !busy) { Text("Cancel") }
       },
+    )
+  }
+
+  if (previewSheetOpen) {
+    TorrentPreviewSheet(
+      title = previewTitle,
+      sourceLabel = previewSourceLabel,
+      coverUrl = previewCoverUrl,
+      preview = previewData,
+      loading = previewLoading,
+      error = previewError,
+      adding = previewAdding,
+      onAdd = { preview ->
+        previewAdding = true
+        previewError = null
+        scope.launch {
+          container.addPreview(preview)
+            .onSuccess { hash ->
+              closePreview()
+              onOpenTorrent(hash)
+            }
+            .onFailure {
+              previewAdding = false
+              previewError = it.message ?: "Could not add this torrent."
+            }
+        }
+      },
+      onRetry = previewRetryAction,
+      onDismiss = { closePreview() },
     )
   }
 
