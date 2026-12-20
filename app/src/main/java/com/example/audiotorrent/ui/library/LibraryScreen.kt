@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -92,6 +93,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -153,6 +155,10 @@ fun LibraryScreen(
   var showChangelogDialog by remember { mutableStateOf(false) }
   var showThemeDialog by remember { mutableStateOf(false) }
   val drawerState = rememberDrawerState(DrawerValue.Closed)
+  val historyRowState = rememberLazyListState()
+  val wishlistRowState = rememberLazyListState()
+  val sourceChipsRowState = rememberLazyListState()
+  val discoverRowState = rememberLazyListState()
   val uriHandler = LocalUriHandler.current
   var deleteCandidate by remember { mutableStateOf<TorrentUi?>(null) }
   var deleteDiskFiles by remember { mutableStateOf(false) }
@@ -237,37 +243,46 @@ fun LibraryScreen(
     drawerState = drawerState,
     gesturesEnabled = drawerState.isOpen,
     drawerContent = {
-      AppDrawerSheet(
-        currentTheme = activeTheme,
-        onOpenTheme = {
-          scope.launch { drawerState.close() }
-          showThemeDialog = true
-        },
-        onOpenHistory = {
-          scope.launch { drawerState.close() }
-          onOpenHistory()
-        },
-        onOpenSearch = {
-          scope.launch { drawerState.close() }
-          onOpenAudioBookBay(null)
-        },
-        onAddTorrent = {
-          scope.launch { drawerState.close() }
-          showAddDialog = true
-        },
-        onOpenChangelog = {
-          scope.launch { drawerState.close() }
-          showChangelogDialog = true
-        },
-        onOpenAbout = {
-          scope.launch { drawerState.close() }
-          showAboutDialog = true
-        },
-        onOpenUrl = { url ->
-          scope.launch { drawerState.close() }
-          uriHandler.openUri(url)
-        },
-      )
+      if (drawerState.currentValue != DrawerValue.Closed || drawerState.targetValue != DrawerValue.Closed || drawerState.isAnimationRunning) {
+        AppDrawerSheet(
+          currentTheme = activeTheme,
+          onOpenTheme = {
+            scope.launch { drawerState.close() }
+            showThemeDialog = true
+          },
+          onOpenHistory = {
+            scope.launch { drawerState.close() }
+            onOpenHistory()
+          },
+          onOpenSearch = {
+            scope.launch { drawerState.close() }
+            onOpenAudioBookBay(null)
+          },
+          onAddTorrent = {
+            scope.launch { drawerState.close() }
+            showAddDialog = true
+          },
+          onOpenChangelog = {
+            scope.launch { drawerState.close() }
+            showChangelogDialog = true
+          },
+          onOpenAbout = {
+            scope.launch { drawerState.close() }
+            showAboutDialog = true
+          },
+          onOpenUrl = { url ->
+            scope.launch { drawerState.close() }
+            uriHandler.openUri(url)
+          },
+        )
+      } else {
+        ModalDrawerSheet(
+          modifier = Modifier.widthIn(max = 312.dp),
+          windowInsets = DrawerDefaults.windowInsets,
+          drawerContainerColor = MaterialTheme.colorScheme.surface,
+          drawerContentColor = MaterialTheme.colorScheme.onSurface,
+        ) {}
+      }
     },
   ) {
     Scaffold(
@@ -438,10 +453,11 @@ fun LibraryScreen(
               }
             }
             LazyRow(
+              state = historyRowState,
               contentPadding = PaddingValues(horizontal = 16.dp),
               horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-              items(historyItems, key = { it.infoHash }) { hist ->
+              items(historyItems, key = { it.infoHash }, contentType = { "history-book" }) { hist ->
                 HistoryBookCard(
                   item = hist,
                   onClick = { onOpenTorrent(hist.infoHash) },
@@ -462,10 +478,11 @@ fun LibraryScreen(
               modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             )
             LazyRow(
+              state = wishlistRowState,
               contentPadding = PaddingValues(horizontal = 16.dp),
               horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-              items(wishlistItems, key = { it.infoHash }) { item ->
+              items(wishlistItems, key = { it.infoHash }, contentType = { "wishlist-book" }) { item ->
                 WishlistBookCard(
                   item = item,
                   onStart = {
@@ -512,11 +529,12 @@ fun LibraryScreen(
           }
 
           LazyRow(
+            state = sourceChipsRowState,
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.padding(bottom = 8.dp),
           ) {
-            items(HomeDiscoveryFeed.ORDERED_SOURCES, key = { it.name }) { source ->
+            items(HomeDiscoveryFeed.ORDERED_SOURCES, key = { it.name }, contentType = { "source-chip" }) { source ->
               FilterChip(
                 selected = activeSource == source,
                 onClick = { container.homeDiscovery.selectSource(source) },
@@ -592,10 +610,11 @@ fun LibraryScreen(
             }
             else -> {
               LazyRow(
+                state = discoverRowState,
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
               ) {
-                items(activeBooks, key = { "${it.source.name}:${it.providerId}" }) { book ->
+                items(activeBooks, key = { "${it.source.name}:${it.providerId}" }, contentType = { "discover-book" }) { book ->
                   val bookKey = "${book.source.name}:${book.providerId}"
                   val isStreaming = streamingItemId == bookKey
                   DiscoverBookCard(
@@ -1092,6 +1111,12 @@ private fun AppThemeDialog(
   )
 }
 
+private val CardShape12 = RoundedCornerShape(12.dp)
+private val CardShape16 = RoundedCornerShape(16.dp)
+private val CoverShape8 = RoundedCornerShape(8.dp)
+private val CoverShape10 = RoundedCornerShape(10.dp)
+private val BadgeShape4 = RoundedCornerShape(4.dp)
+
 @Composable
 private fun HeroContinueListeningCard(
   item: ListeningHistoryItem,
@@ -1100,74 +1125,78 @@ private fun HeroContinueListeningCard(
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  Card(
-    modifier = modifier.fillMaxWidth().clickable(onClick = onClick),
-    shape = RoundedCornerShape(16.dp),
-    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+  val colors = MaterialTheme.colorScheme
+  val borderColor = remember(colors.outlineVariant) { colors.outlineVariant.copy(alpha = 0.7f) }
+  Row(
+    modifier = modifier
+      .fillMaxWidth()
+      .clip(CardShape16)
+      .background(colors.surfaceContainerLow)
+      .border(0.75.dp, borderColor, CardShape16)
+      .clickable(onClick = onClick)
+      .padding(16.dp),
+    verticalAlignment = Alignment.CenterVertically,
   ) {
-    Row(
-      modifier = Modifier.fillMaxWidth().padding(16.dp),
-      verticalAlignment = Alignment.CenterVertically,
+    Box(
+      modifier = Modifier.size(width = 80.dp, height = 110.dp).clip(CoverShape10).background(colors.surface),
+      contentAlignment = Alignment.Center,
     ) {
-      Box(
-        modifier = Modifier.size(width = 80.dp, height = 110.dp).clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.surface),
-        contentAlignment = Alignment.Center,
-      ) {
-        if (!item.coverUrl.isNullOrBlank()) {
-          AsyncImage(
-            model = item.coverUrl,
-            contentDescription = item.bookTitle,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-          )
-        } else {
-          Icon(Icons.Default.PlayArrow, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-        }
+      if (!item.coverUrl.isNullOrBlank()) {
+        AsyncImage(
+          model = item.coverUrl,
+          contentDescription = item.bookTitle,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier.fillMaxSize(),
+        )
+      } else {
+        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = colors.primary)
       }
+    }
 
-      Spacer(Modifier.width(16.dp))
+    Spacer(Modifier.width(16.dp))
 
-      Column(modifier = Modifier.weight(1f)) {
-        Text(
-          "Continue Listening",
-          style = MaterialTheme.typography.labelSmall,
-          color = MaterialTheme.colorScheme.primary,
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-          item.bookTitle,
-          style = MaterialTheme.typography.titleMedium,
-          maxLines = 2,
-          overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.height(8.dp))
-        LinearProgressIndicator(
-          progress = { item.progress },
-          modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
-        )
-        Spacer(Modifier.height(6.dp))
+    Column(modifier = Modifier.weight(1f)) {
+      Text(
+        "Continue Listening",
+        style = MaterialTheme.typography.labelSmall,
+        color = colors.primary,
+      )
+      Spacer(Modifier.height(4.dp))
+      Text(
+        item.bookTitle,
+        style = MaterialTheme.typography.titleMedium,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Spacer(Modifier.height(8.dp))
+      LinearProgressIndicator(
+        progress = { item.progress },
+        modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+      )
+      Spacer(Modifier.height(6.dp))
+      val progressSummary = remember(item.progress, item.remainingMs) {
         val percent = (item.progress * 100).toInt()
         val remainingText = if (item.remainingMs > 0) "${formatDuration(item.remainingMs)} left" else ""
-        Text(
-          "$percent% completed ${if (remainingText.isNotBlank()) "· $remainingText" else ""}",
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        "$percent% completed ${if (remainingText.isNotBlank()) "· $remainingText" else ""}"
       }
+      Text(
+        progressSummary,
+        style = MaterialTheme.typography.bodySmall,
+        color = colors.onSurfaceVariant,
+      )
+    }
 
-      Spacer(Modifier.width(8.dp))
+    Spacer(Modifier.width(8.dp))
 
-      FilledIconButton(
-        onClick = onResume,
-        modifier = Modifier.size(52.dp),
-      ) {
-        Icon(
-          if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-          contentDescription = if (isPlaying) "Pause" else "Play",
-          modifier = Modifier.size(28.dp),
-        )
-      }
+    FilledIconButton(
+      onClick = onResume,
+      modifier = Modifier.size(52.dp),
+    ) {
+      Icon(
+        if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+        contentDescription = if (isPlaying) "Pause" else "Play",
+        modifier = Modifier.size(28.dp),
+      )
     }
   }
 }
@@ -1177,41 +1206,44 @@ private fun HistoryBookCard(
   item: ListeningHistoryItem,
   onClick: () -> Unit,
 ) {
-  Card(
-    modifier = Modifier.width(100.dp).clickable(onClick = onClick),
-    shape = RoundedCornerShape(12.dp),
-    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+  val colors = MaterialTheme.colorScheme
+  val borderColor = remember(colors.outlineVariant) { colors.outlineVariant.copy(alpha = 0.6f) }
+  Column(
+    modifier = Modifier
+      .width(100.dp)
+      .clip(CardShape12)
+      .background(colors.surfaceContainerLow)
+      .border(0.75.dp, borderColor, CardShape12)
+      .clickable(onClick = onClick)
+      .padding(8.dp),
   ) {
-    Column(modifier = Modifier.padding(8.dp)) {
-      Box(
-        modifier = Modifier.fillMaxWidth().height(120.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surface),
-        contentAlignment = Alignment.Center,
-      ) {
-        if (!item.coverUrl.isNullOrBlank()) {
-          AsyncImage(
-            model = item.coverUrl,
-            contentDescription = item.bookTitle,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-          )
-        } else {
-          Icon(Icons.Default.PlayArrow, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-        }
+    Box(
+      modifier = Modifier.fillMaxWidth().height(120.dp).clip(CoverShape8).background(colors.surface),
+      contentAlignment = Alignment.Center,
+    ) {
+      if (!item.coverUrl.isNullOrBlank()) {
+        AsyncImage(
+          model = item.coverUrl,
+          contentDescription = item.bookTitle,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier.fillMaxSize(),
+        )
+      } else {
+        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = colors.primary)
       }
-      Spacer(Modifier.height(6.dp))
-      LinearProgressIndicator(
-        progress = { item.progress },
-        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
-      )
-      Spacer(Modifier.height(4.dp))
-      Text(
-        item.bookTitle,
-        style = MaterialTheme.typography.labelMedium,
-        maxLines = 2,
-        overflow = TextOverflow.Ellipsis,
-      )
     }
+    Spacer(Modifier.height(6.dp))
+    LinearProgressIndicator(
+      progress = { item.progress },
+      modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+    )
+    Spacer(Modifier.height(4.dp))
+    Text(
+      item.bookTitle,
+      style = MaterialTheme.typography.labelMedium,
+      maxLines = 2,
+      overflow = TextOverflow.Ellipsis,
+    )
   }
 }
 
@@ -1222,6 +1254,8 @@ private fun DiscoverBookCard(
   enabled: Boolean,
   onStream: () -> Unit,
 ) {
+  val colors = MaterialTheme.colorScheme
+  val borderColor = remember(colors.outlineVariant) { colors.outlineVariant.copy(alpha = 0.6f) }
   val badgeLabel = remember(book.format, book.source) {
     when {
       book.format.isNotBlank() -> book.format
@@ -1229,85 +1263,86 @@ private fun DiscoverBookCard(
       else -> ""
     }
   }
-  Card(
+  Column(
     modifier = Modifier
       .width(136.dp)
-      .clip(RoundedCornerShape(12.dp))
-      .clickable(enabled = enabled, onClick = onStream),
-    shape = RoundedCornerShape(12.dp),
-    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+      .clip(CardShape12)
+      .background(colors.surfaceContainerLow)
+      .border(0.75.dp, borderColor, CardShape12)
+      .clickable(enabled = enabled, onClick = onStream)
+      .padding(8.dp),
   ) {
-    Column(modifier = Modifier.padding(8.dp)) {
-      Box(
-        modifier = Modifier
-          .fillMaxWidth()
-          .height(150.dp)
-          .clip(RoundedCornerShape(8.dp))
-          .background(MaterialTheme.colorScheme.surface),
-        contentAlignment = Alignment.Center,
-      ) {
-        if (!book.coverUrl.isNullOrBlank()) {
-          AsyncImage(
-            model = book.coverUrl,
-            contentDescription = book.title,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize(),
-          )
-        } else {
-          Icon(
-            Icons.AutoMirrored.Filled.MenuBook,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-          )
-        }
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .height(150.dp)
+        .clip(CoverShape8)
+        .background(colors.surface),
+      contentAlignment = Alignment.Center,
+    ) {
+      if (!book.coverUrl.isNullOrBlank()) {
+        AsyncImage(
+          model = book.coverUrl,
+          contentDescription = book.title,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier.fillMaxSize(),
+        )
+      } else {
+        Icon(
+          Icons.AutoMirrored.Filled.MenuBook,
+          contentDescription = null,
+          tint = colors.primary,
+        )
       }
-      Spacer(Modifier.height(6.dp))
-      Text(
-        book.title,
-        style = MaterialTheme.typography.labelMedium,
-        minLines = 2,
-        maxLines = 2,
-        overflow = TextOverflow.Ellipsis,
-      )
-      Text(
-        book.author.ifBlank { " " },
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
-      Spacer(Modifier.height(4.dp))
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        if (badgeLabel.isNotBlank()) {
-          Surface(
-            shape = RoundedCornerShape(4.dp),
-            color = MaterialTheme.colorScheme.primaryContainer,
-            modifier = Modifier.weight(1f, fill = false),
-          ) {
-            Text(
-              badgeLabel,
-              modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onPrimaryContainer,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
-          }
-        } else {
-          Spacer(Modifier.width(1.dp))
-        }
-        Spacer(Modifier.width(4.dp))
-        if (isStreaming) {
-          CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-        } else {
-          IconButton(onClick = onStream, enabled = enabled, modifier = Modifier.size(24.dp)) {
-            Icon(Icons.Default.PlayArrow, contentDescription = "Stream", tint = MaterialTheme.colorScheme.primary)
-          }
+    }
+    Spacer(Modifier.height(6.dp))
+    Text(
+      book.title,
+      style = MaterialTheme.typography.labelMedium,
+      minLines = 2,
+      maxLines = 2,
+      overflow = TextOverflow.Ellipsis,
+    )
+    Text(
+      book.author.ifBlank { " " },
+      style = MaterialTheme.typography.labelSmall,
+      color = colors.onSurfaceVariant,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
+    Spacer(Modifier.height(4.dp))
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      if (badgeLabel.isNotBlank()) {
+        Text(
+          text = badgeLabel,
+          modifier = Modifier
+            .weight(1f, fill = false)
+            .background(colors.primaryContainer, BadgeShape4)
+            .padding(horizontal = 5.dp, vertical = 2.dp),
+          style = MaterialTheme.typography.labelSmall,
+          color = colors.onPrimaryContainer,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      } else {
+        Spacer(Modifier.width(1.dp))
+      }
+      Spacer(Modifier.width(4.dp))
+      if (isStreaming) {
+        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+      } else {
+        Box(
+          modifier = Modifier
+            .size(24.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onStream),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(Icons.Default.PlayArrow, contentDescription = "Stream", tint = colors.primary)
         }
       }
     }
@@ -1321,80 +1356,100 @@ private fun TorrentCard(
   onDelete: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  Card(
-    modifier = modifier.fillMaxWidth().clickable(onClick = onClick),
-    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+  val colors = MaterialTheme.colorScheme
+  val borderColor = remember(colors.outlineVariant) { colors.outlineVariant.copy(alpha = 0.65f) }
+  val status = remember(
+    torrent.state,
+    torrent.isDirectHttp,
+    torrent.totalBytes,
+    torrent.doneBytes,
+    torrent.peers,
+    torrent.downloadRate,
   ) {
-    Column(Modifier.padding(14.dp)) {
-      Row(verticalAlignment = Alignment.Top) {
-        if (!torrent.coverUrl.isNullOrBlank()) {
-          AsyncImage(
-            model = torrent.coverUrl,
-            contentDescription = torrent.name,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.size(54.dp).clip(RoundedCornerShape(8.dp)),
-          )
-          Spacer(Modifier.width(12.dp))
-        }
-        Column(modifier = Modifier.weight(1f)) {
-          Text(
-            torrent.name,
-            style = MaterialTheme.typography.titleMedium,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-          )
-        }
-        Spacer(Modifier.size(8.dp))
-        Text(
-          "${(torrent.progress * 100).toInt()}%",
-          style = MaterialTheme.typography.labelLarge,
-          color = MaterialTheme.colorScheme.primary,
+    buildString {
+      append(torrent.state)
+      if (!torrent.isDirectHttp || torrent.totalBytes > 0L) {
+        append(" · ${formatBytes(torrent.doneBytes)} / ${formatBytes(torrent.totalBytes)}")
+      } else if (torrent.doneBytes > 0L) {
+        append(" · ${formatBytes(torrent.doneBytes)} offline")
+      }
+      if (torrent.peers > 0) append(" · ${torrent.peers} peers")
+      if (torrent.downloadRate > 0) append(" · ↓ ${formatRate(torrent.downloadRate)}")
+    }
+  }
+  Column(
+    modifier = modifier
+      .fillMaxWidth()
+      .clip(CardShape12)
+      .background(colors.surfaceContainerLow)
+      .border(0.75.dp, borderColor, CardShape12)
+      .clickable(onClick = onClick)
+      .padding(14.dp),
+  ) {
+    Row(verticalAlignment = Alignment.Top) {
+      if (!torrent.coverUrl.isNullOrBlank()) {
+        AsyncImage(
+          model = torrent.coverUrl,
+          contentDescription = torrent.name,
+          contentScale = ContentScale.Crop,
+          modifier = Modifier.size(54.dp).clip(CoverShape8),
         )
-        IconButton(onClick = onDelete, modifier = Modifier.size(24.dp)) {
-          Icon(
-            Icons.Default.Delete,
-            contentDescription = "Delete",
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
-        }
+        Spacer(Modifier.width(12.dp))
       }
-
-      Spacer(Modifier.height(8.dp))
-      LinearProgressIndicator(
-        progress = { torrent.progress },
-        modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
-      )
-      Spacer(Modifier.height(8.dp))
-
-      val status = buildString {
-        append(torrent.state)
-        if (!torrent.isDirectHttp || torrent.totalBytes > 0L) {
-          append(" · ${formatBytes(torrent.doneBytes)} / ${formatBytes(torrent.totalBytes)}")
-        } else if (torrent.doneBytes > 0L) {
-          append(" · ${formatBytes(torrent.doneBytes)} offline")
-        }
-        if (torrent.peers > 0) append(" · ${torrent.peers} peers")
-        if (torrent.downloadRate > 0) append(" · ↓ ${formatRate(torrent.downloadRate)}")
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          torrent.name,
+          style = MaterialTheme.typography.titleMedium,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
       }
+      Spacer(Modifier.size(8.dp))
       Text(
-        status,
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        "${(torrent.progress * 100).toInt()}%",
+        style = MaterialTheme.typography.labelLarge,
+        color = colors.primary,
       )
-
-      if (torrent.hasMetadata) {
-        Text(
-          "${torrent.audioFiles.size} audio chapter${if (torrent.audioFiles.size == 1) "" else "s"}",
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
+      Box(
+        modifier = Modifier
+          .size(28.dp)
+          .clip(CircleShape)
+          .clickable(role = Role.Button, onClick = onDelete),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+          Icons.Default.Delete,
+          contentDescription = "Delete",
+          tint = colors.onSurfaceVariant,
+          modifier = Modifier.size(20.dp),
         )
       }
+    }
 
-      torrent.error?.let {
-        Spacer(Modifier.height(6.dp))
-        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-      }
+    Spacer(Modifier.height(8.dp))
+    LinearProgressIndicator(
+      progress = { torrent.progress },
+      modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+    )
+    Spacer(Modifier.height(8.dp))
+
+    Text(
+      status,
+      style = MaterialTheme.typography.bodySmall,
+      color = colors.onSurfaceVariant,
+    )
+
+    if (torrent.hasMetadata) {
+      Text(
+        "${torrent.audioFiles.size} audio chapter${if (torrent.audioFiles.size == 1) "" else "s"}",
+        style = MaterialTheme.typography.bodySmall,
+        color = colors.onSurfaceVariant,
+      )
+    }
+
+    torrent.error?.let {
+      Spacer(Modifier.height(6.dp))
+      Text(it, style = MaterialTheme.typography.bodySmall, color = colors.error)
     }
   }
 }

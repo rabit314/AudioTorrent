@@ -15,10 +15,11 @@ import com.example.audiotorrent.ui.torrent.TorrentScreen
 fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
   val initialKeys = if (startInPlayer) arrayOf(Main, Player) else arrayOf(Main)
   val backStack = rememberNavBackStack(*initialKeys)
+  val popBack: () -> Unit = { if (backStack.size > 1) backStack.removeLastOrNull() }
 
   NavDisplay(
     backStack = backStack,
-    onBack = { backStack.removeLastOrNull() },
+    onBack = popBack,
     entryProvider =
       entryProvider {
         entry<Main> {
@@ -33,14 +34,14 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
         entry<History> {
           HistoryScreen(
             container = container,
-            onBack = { backStack.removeLastOrNull() },
+            onBack = popBack,
             onOpenPlayer = { backStack.add(Player) },
           )
         }
         entry<AudioBookBay> { key ->
           AudiobookSearchScreen(
             container = container,
-            onBack = { backStack.removeLastOrNull() },
+            onBack = popBack,
             onOpenTorrent = { infoHash -> backStack.add(TorrentDetail(infoHash)) },
             onOpenPlayer = { backStack.add(Player) },
             initialSource = AudioBookSource.entries.firstOrNull { it.name == key.sourceName },
@@ -50,12 +51,12 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
           TorrentScreen(
             container = container,
             infoHash = key.infoHash,
-            onBack = { backStack.removeLastOrNull() },
+            onBack = popBack,
             onPlay = { backStack.add(Player) },
           )
         }
         entry<Player> {
-          PlayerScreen(container = container, onBack = { backStack.removeLastOrNull() })
+          PlayerScreen(container = container, onBack = popBack)
         }
       },
   )

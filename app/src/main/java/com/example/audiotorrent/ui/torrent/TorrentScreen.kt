@@ -1,6 +1,9 @@
 package com.example.audiotorrent.ui.torrent
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -63,6 +67,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -366,7 +372,7 @@ internal fun TorrentDetailContent(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.fillMaxSize(),
       ) {
-        item(key = "file-header") {
+        item(key = "file-header", contentType = "header") {
           Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -398,7 +404,7 @@ internal fun TorrentDetailContent(
         }
 
         if (sortedFiles.isNotEmpty()) {
-          item(key = "file-search") {
+          item(key = "file-search", contentType = "search") {
             OutlinedTextField(
               value = fileQuery,
               onValueChange = { fileQuery = it },
@@ -432,7 +438,7 @@ internal fun TorrentDetailContent(
         }
 
         if (sortedFiles.isEmpty()) {
-          item(key = "no-audio") {
+          item(key = "no-audio", contentType = "empty") {
             Text(
               "This torrent has no playable audio files.",
               style = MaterialTheme.typography.bodyMedium,
@@ -440,7 +446,7 @@ internal fun TorrentDetailContent(
             )
           }
         } else if (filteredFiles.isEmpty()) {
-          item(key = "no-filter-matches") {
+          item(key = "no-filter-matches", contentType = "empty") {
             Column(
               modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
               horizontalAlignment = Alignment.CenterHorizontally,
@@ -461,7 +467,7 @@ internal fun TorrentDetailContent(
           }
         }
 
-        items(filteredFiles, key = { it.index }) { file ->
+        items(filteredFiles, key = { it.index }, contentType = { "file-row" }) { file ->
           FileRow(
             file = file,
             isDirectHttp = torrent.isDirectHttp,
@@ -615,6 +621,10 @@ internal fun TorrentDetailContent(
   }
 }
 
+private val FileRowShape = RoundedCornerShape(12.dp)
+private val DirBadgeShape = RoundedCornerShape(4.dp)
+private val ActionChipShape = RoundedCornerShape(8.dp)
+
 @Composable
 private fun FileRow(
   file: AudioFile,
@@ -626,111 +636,141 @@ private fun FileRow(
   onDeleteLocal: () -> Unit,
   onPlay: () -> Unit,
 ) {
-  Card(
-    modifier = Modifier.fillMaxWidth().testTag("torrent-file-row-${file.index}"),
-    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+  val colors = MaterialTheme.colorScheme
+  val borderColor = remember(colors.outlineVariant) { colors.outlineVariant.copy(alpha = 0.65f) }
+  val disabledTint = remember(colors.onSurface) { colors.onSurface.copy(alpha = 0.38f) }
+  val statusText = remember(
+    file.index,
+    file.size,
+    file.downloadedBytes,
+    file.isWanted,
+    file.savedPositionMs,
+    isDirectHttp,
   ) {
-    Row(
-      modifier = Modifier.fillMaxWidth().padding(12.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      Column(Modifier.weight(1f)) {
-        if (file.directory.isNotBlank()) {
-          Surface(
-            shape = RoundedCornerShape(4.dp),
-            color = MaterialTheme.colorScheme.secondaryContainer,
-            modifier = Modifier.padding(bottom = 4.dp),
-          ) {
-            Text(
-              file.directory,
-              modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSecondaryContainer,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
-          }
+    buildString {
+      append("#${file.index + 1}")
+      if (file.size > 0L) {
+        append(" · ${formatBytes(file.size)}")
+        if (!isDirectHttp || file.downloadedBytes > 0L) {
+          append(" · ${(file.progress * 100).toInt()}%")
         }
+      } else if (isDirectHttp) {
+        append(" · Direct stream")
+      } else {
+        append(" · ${formatBytes(file.size)} · ${(file.progress * 100).toInt()}%")
+      }
+      if (file.isDownloaded) {
+        append(" · Downloaded")
+      } else if (file.isWanted) {
+        append(" · Downloading")
+      }
+      if (file.savedPositionMs > 3000L) {
+        append(" · Resume from ${formatDuration(file.savedPositionMs)}")
+      }
+    }
+  }
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(FileRowShape)
+      .background(colors.surfaceContainerLow)
+      .border(0.75.dp, borderColor, FileRowShape)
+      .padding(12.dp)
+      .testTag("torrent-file-row-${file.index}"),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Column(Modifier.weight(1f)) {
+      if (file.directory.isNotBlank()) {
         Text(
-          file.name,
-          style = MaterialTheme.typography.bodyLarge,
-          maxLines = 2,
+          text = file.directory,
+          modifier = Modifier
+            .padding(bottom = 4.dp)
+            .background(colors.secondaryContainer, DirBadgeShape)
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+          style = MaterialTheme.typography.labelSmall,
+          color = colors.onSecondaryContainer,
+          maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
-        Spacer(Modifier.height(4.dp))
-        val statusText = buildString {
-          append("#${file.index + 1}")
-          if (file.size > 0L) {
-            append(" · ${formatBytes(file.size)}")
-            if (!isDirectHttp || file.downloadedBytes > 0L) {
-              append(" · ${(file.progress * 100).toInt()}%")
-            }
-          } else if (isDirectHttp) {
-            append(" · Direct stream")
-          } else {
-            append(" · ${formatBytes(file.size)} · ${(file.progress * 100).toInt()}%")
-          }
-          if (file.isDownloaded) {
-            append(" · Downloaded")
-          } else if (file.isWanted) {
-            append(" · Downloading")
-          }
-          if (file.savedPositionMs > 3000L) {
-            append(" · Resume from ${formatDuration(file.savedPositionMs)}")
-          }
-        }
-        Text(
-          statusText,
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
+      }
+      Text(
+        file.name,
+        style = MaterialTheme.typography.bodyLarge,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Spacer(Modifier.height(4.dp))
+      Text(
+        statusText,
+        style = MaterialTheme.typography.bodySmall,
+        color = colors.onSurfaceVariant,
+      )
+      if (file.progress > 0f && file.progress < 1f) {
+        Spacer(Modifier.height(6.dp))
+        LinearProgressIndicator(
+          progress = { file.progress },
+          modifier = Modifier.fillMaxWidth(),
         )
-        if (file.progress > 0f && file.progress < 1f) {
-          Spacer(Modifier.height(6.dp))
-          LinearProgressIndicator(
-            progress = { file.progress },
-            modifier = Modifier.fillMaxWidth(),
+      }
+    }
+
+    Spacer(Modifier.width(4.dp))
+
+    if (deleting) {
+      CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+    } else {
+      if (file.downloadedBytes > 0L) {
+        Box(
+          modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable(enabled = actionsEnabled, role = Role.Button, onClick = onDeleteLocal)
+            .testTag("delete-file-${file.index}"),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            Icons.Default.DeleteOutline,
+            contentDescription = "Delete local file ${file.name}",
+            tint = if (actionsEnabled) colors.onSurfaceVariant else disabledTint,
           )
         }
       }
 
-      Spacer(Modifier.size(4.dp))
-
-      if (deleting) {
-        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-      } else {
-        // Per-file local data deletion (retains torrent/book entry and sibling files)
-        if (file.downloadedBytes > 0L) {
-          IconButton(
-            onClick = onDeleteLocal,
-            enabled = actionsEnabled,
-            modifier = Modifier.testTag("delete-file-${file.index}"),
-          ) {
-            Icon(
-              Icons.Default.DeleteOutline,
-              contentDescription = "Delete local file ${file.name}",
-              tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-          }
-        }
-
-        // Offline download toggle
-        if (!file.isDownloaded) {
-          TextButton(
-            onClick = { onToggleDownload(!file.isWanted) },
-            enabled = actionsEnabled,
-          ) {
-            Text(if (file.isWanted) "Stop" else "Get")
-          }
+      if (!file.isDownloaded) {
+        Box(
+          modifier = Modifier
+            .clip(ActionChipShape)
+            .clickable(enabled = actionsEnabled, role = Role.Button) { onToggleDownload(!file.isWanted) }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+          contentAlignment = Alignment.Center,
+        ) {
+          Text(
+            text = if (file.isWanted) "Stop" else "Get",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Medium,
+            color = if (actionsEnabled) colors.primary else disabledTint,
+          )
         }
       }
+    }
 
-      if (preparing) {
+    if (preparing) {
+      Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
         CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-      } else {
-        IconButton(onClick = onPlay, enabled = actionsEnabled) {
-          Icon(Icons.Default.PlayArrow, contentDescription = "Play ${file.name}")
-        }
+      }
+    } else {
+      Box(
+        modifier = Modifier
+          .size(40.dp)
+          .clip(CircleShape)
+          .clickable(enabled = actionsEnabled, role = Role.Button, onClick = onPlay),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+          Icons.Default.PlayArrow,
+          contentDescription = "Play ${file.name}",
+          tint = if (actionsEnabled) colors.onSurface else disabledTint,
+        )
       }
     }
   }

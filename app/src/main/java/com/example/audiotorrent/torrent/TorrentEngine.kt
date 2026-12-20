@@ -133,7 +133,7 @@ class TorrentEngine(
             if (!it.isValid) false
             else {
               val st = it.status()
-              st.downloadRate() > 0 || st.uploadRate() > 0 ||
+              st.downloadRate() > 0 ||
                 st.state() == TorrentStatus.State.DOWNLOADING_METADATA ||
                 st.state() == TorrentStatus.State.CHECKING_FILES ||
                 st.state() == TorrentStatus.State.CHECKING_RESUME_DATA
@@ -720,19 +720,23 @@ class TorrentEngine(
 
   private fun refresh(logStats: Boolean = false): Unit = synchronized(metadataLock) {
     if (stopping) return
-    val list = ArrayList<TorrentUi>()
+    val previousByHash = _torrents.value.associateBy { it.infoHash }
+    val list = ArrayList<TorrentUi>(handles.size)
     val currentHashes = HashSet(handles.keys)
+    var anyChanged = currentHashes.size != previousByHash.size
     for (hash in currentHashes) {
       try {
         val handle = getLiveHandle(hash) ?: continue
         if (!handle.isValid) continue
 
+        val prev = previousByHash[hash]
         val status = handle.status(true)
         val info = handle.torrentFile()
-        val files = if (info != null) readFiles(hash, handle, info) else emptyList()
+        val freshFiles = if (info != null) readFiles(hash, handle, info) else emptyList()
+        val files = if (prev != null && prev.files == freshFiles) prev.files else freshFiles
         val catalogBook = catalogMetadata.book(hash)
         val chapterIndices = catalogBook?.chapters?.map { it.fileIndex }?.toSet()
-        val selectedFiles = files.filter { chapterIndices != null && it.index in chapterIndices }
+        val selectedFiles = if (chapterIndices != null) files.filter { it.index in chapterIndices } else emptyList()
         val catalogTotal = selectedFiles.sumOf { it.size }
         val catalogDone = selectedFiles.sumOf { it.downloadedBytes }
         val name = catalogBook?.title?.takeIf { it.isNotBlank() }
@@ -743,38 +747,68 @@ class TorrentEngine(
         val peers = status.numPeers()
         val seeds = status.numSeeds()
         val downRate = status.downloadRate().toLong()
+        val state = stateLabel(status.state())
+        val progress = if (catalogTotal > 0) (catalogDone.toFloat() / catalogTotal).coerceIn(0f, 1f) else status.progress().coerceIn(0f, 1f)
+        val totalBytes = if (catalogBook != null) catalogTotal else info?.totalSize() ?: status.total()
+        val doneBytes = if (catalogBook != null) catalogDone else status.totalDone()
+        val hasMetadata = info != null
+        val error = errors[hash]
+        val coverUrl = coverCache[hash] ?: database.getTorrent(hash)?.coverUrl?.also { coverCache[hash] = it }
+        val catalogTitle = catalogMetadata.title(hash)
 
         if (logStats) {
           Log.d(TAG, "Torrent '$name': peers=$peers, seeds=$seeds, downRate=${downRate / 1024} KB/s, progress=${(status.progress() * 100).toInt()}%")
         }
 
-        val coverUrl = coverCache[hash] ?: database.getTorrent(hash)?.coverUrl?.also { coverCache[hash] = it }
-
-        list.add(
-          TorrentUi(
-            infoHash = hash,
-            name = name,
-            state = stateLabel(status.state()),
-            progress = if (catalogTotal > 0) (catalogDone.toFloat() / catalogTotal).coerceIn(0f, 1f) else status.progress().coerceIn(0f, 1f),
-            downloadRate = downRate,
-            uploadRate = status.uploadRate().toLong(),
-            peers = peers,
-            seeds = seeds,
-            totalBytes = if (catalogBook != null) catalogTotal else info?.totalSize() ?: status.total(),
-            doneBytes = if (catalogBook != null) catalogDone else status.totalDone(),
-            hasMetadata = info != null,
-            files = files,
-            error = errors[hash],
-            coverUrl = coverUrl,
-            catalogTitle = catalogMetadata.title(hash),
-            catalogBook = catalogBook,
+        if (
+          prev != null &&
+          prev.name == name &&
+          prev.state == state &&
+          prev.progress == progress &&
+          prev.downloadRate == downRate &&
+          prev.uploadRate == 0L &&
+          prev.peers == peers &&
+          prev.seeds == seeds &&
+          prev.totalBytes == totalBytes &&
+          prev.doneBytes == doneBytes &&
+          prev.hasMetadata == hasMetadata &&
+          prev.files === files &&
+          prev.error == error &&
+          prev.coverUrl == coverUrl &&
+          prev.catalogTitle == catalogTitle &&
+          prev.catalogBook == catalogBook
+        ) {
+          list.add(prev)
+        } else {
+          anyChanged = true
+          list.add(
+            TorrentUi(
+              infoHash = hash,
+              name = name,
+              state = state,
+              progress = progress,
+              downloadRate = downRate,
+              uploadRate = 0L,
+              peers = peers,
+              seeds = seeds,
+              totalBytes = totalBytes,
+              doneBytes = doneBytes,
+              hasMetadata = hasMetadata,
+              files = files,
+              error = error,
+              coverUrl = coverUrl,
+              catalogTitle = catalogTitle,
+              catalogBook = catalogBook,
+            )
           )
-        )
+        }
       } catch (t: Throwable) {
         Log.w(TAG, "Error refreshing torrent $hash", t)
       }
     }
-    _torrents.value = list.sortedBy { it.name.lowercase() }
+    if (anyChanged || list.size != _torrents.value.size) {
+      _torrents.value = list.sortedBy { it.name.lowercase() }
+    }
   }
 
   private fun readFiles(hash: String, handle: TorrentHandle, info: TorrentInfo): List<AudioFile> {

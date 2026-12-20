@@ -68,8 +68,18 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.5.4 (Build 10)",
+    subtitle = "Current · Homepage & File List Scroll Speedup + R8 Native Compilation",
+    highlights = listOf(
+      "Stopped 1.5-second background torrent refresh storms on idle finished torrents and preserved unchanged torrent/file list references for Compose skipping.",
+      "Precomputed AudioFile subfolder paths and replaced regex-based natural filename sorting with a zero-allocation comparator.",
+      "Lightened Homepage cards and Torrent file rows (~3× fewer Compose nodes per row) with hoisted LazyRow scroll states, lazy drawer composition, and full 32-bit cover quality.",
+      "Enabled R8 optimization & resource shrinking for release APKs so Android AOT-compiles Compose to native ARM64 machine code instead of running uncompiled DEX.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.5.3 (Build 9)",
-    subtitle = "Current · UI Responsiveness & Smooth Scrolling",
+    subtitle = "Dec 20, 2026 · UI Responsiveness & Smooth Scrolling",
     highlights = listOf(
       "Eliminated main-thread SQLite stalls during playback and chapter switching by enabling WAL mode and offloading position/history writes.",
       "Stopped 350ms full-screen recomposition storms across Library, Player, Torrent Detail, and Search by isolating live seek-bar progress into leaf components.",

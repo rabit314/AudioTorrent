@@ -19,22 +19,32 @@ data class AudioFile(
     get() = size > 0L && downloadedBytes >= size
 
   /** Subdirectory path inside the torrent (excluding root folder name), e.g. "[01] Soul Hunter". */
-  val directory: String
-    get() {
-      val normalized = path.replace('\\', '/')
-      val parts = normalized.split('/')
-      return if (parts.size > 2) {
-        parts.subList(1, parts.size - 1).joinToString("/")
-      } else if (parts.size == 2) {
-        parts[0]
-      } else {
-        ""
-      }
-    }
+  val directory: String = computeDirectory(path)
 
   /** Formatted title showing folder context if inside subfolders, e.g. "[01] Soul Hunter / Soul Hunter.m4b". */
-  val displayTitle: String
-    get() = chapterTitle ?: if (directory.isNotBlank()) "$directory / $name" else name
+  val displayTitle: String = chapterTitle ?: if (directory.isNotBlank()) "$directory / $name" else name
+
+  companion object {
+    private fun computeDirectory(rawPath: String): String {
+      val len = rawPath.length
+      if (len == 0) return ""
+      var firstSep = -1
+      var lastSep = -1
+      for (i in 0 until len) {
+        val c = rawPath[i]
+        if (c == '/' || c == '\\') {
+          if (firstSep < 0) firstSep = i
+          lastSep = i
+        }
+      }
+      if (lastSep < 0) return ""
+      if (firstSep == lastSep) return rawPath.substring(0, firstSep)
+      val start = firstSep + 1
+      if (start >= lastSep) return ""
+      val sub = rawPath.substring(start, lastSep)
+      return if ('\\' in sub) sub.replace('\\', '/') else sub
+    }
+  }
 }
 
 /** UI snapshot of one torrent. */
@@ -79,29 +89,58 @@ data class TorrentUi(
   }
 }
 
-private val NATURAL_TOKEN_REGEX = Regex("(\\d+)|(\\D+)")
-
-/** Natural alphanumeric comparator for chapters and filenames (e.g., Chapter 2 before Chapter 10). */
+/** Zero-allocation natural alphanumeric comparator for chapters and filenames (e.g., Chapter 2 before Chapter 10). */
 val NATURAL_NAME_COMPARATOR = Comparator<String> { s1, s2 ->
-  val m1 = NATURAL_TOKEN_REGEX.findAll(s1).map { it.value }.toList()
-  val m2 = NATURAL_TOKEN_REGEX.findAll(s2).map { it.value }.toList()
-  val minLen = minOf(m1.size, m2.size)
-  for (i in 0 until minLen) {
-    val p1 = m1[i]
-    val p2 = m2[i]
-    if (p1 != p2) {
-      val n1 = p1.toLongOrNull()
-      val n2 = p2.toLongOrNull()
-      if (n1 != null && n2 != null) {
-        val cmp = n1.compareTo(n2)
+  val len1 = s1.length
+  val len2 = s2.length
+  var i1 = 0
+  var i2 = 0
+  while (i1 < len1 && i2 < len2) {
+    val d1 = s1[i1] in '0'..'9'
+    val d2 = s2[i2] in '0'..'9'
+    var e1 = i1 + 1
+    while (e1 < len1 && (s1[e1] in '0'..'9') == d1) e1++
+    var e2 = i2 + 1
+    while (e2 < len2 && (s2[e2] in '0'..'9') == d2) e2++
+    if (d1 && d2) {
+      var nz1 = i1
+      while (nz1 < e1 && s1[nz1] == '0') nz1++
+      var nz2 = i2
+      while (nz2 < e2 && s2[nz2] == '0') nz2++
+      val sig1 = e1 - nz1
+      val sig2 = e2 - nz2
+      if (sig1 != sig2) return@Comparator sig1.compareTo(sig2)
+      var k = 0
+      while (k < sig1) {
+        val cmp = s1[nz1 + k].compareTo(s2[nz2 + k])
         if (cmp != 0) return@Comparator cmp
-      } else {
-        val cmp = p1.compareTo(p2, ignoreCase = true)
-        if (cmp != 0) return@Comparator cmp
+        k++
       }
+    } else {
+      val run1 = e1 - i1
+      val run2 = e2 - i2
+      val minRun = minOf(run1, run2)
+      var k = 0
+      while (k < minRun) {
+        val c1 = s1[i1 + k]
+        val c2 = s2[i2 + k]
+        if (c1 != c2) {
+          val u1 = c1.uppercaseChar()
+          val u2 = c2.uppercaseChar()
+          if (u1 != u2) {
+            val l1 = u1.lowercaseChar()
+            val l2 = u2.lowercaseChar()
+            if (l1 != l2) return@Comparator l1.compareTo(l2)
+          }
+        }
+        k++
+      }
+      if (run1 != run2) return@Comparator run1.compareTo(run2)
     }
+    i1 = e1
+    i2 = e2
   }
-  m1.size.compareTo(m2.size)
+  (len1 - i1).compareTo(len2 - i2)
 }
 
 /** Alphanumeric comparator that respects directory paths and natural numbering (e.g. [01] before [02]). */

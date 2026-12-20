@@ -171,6 +171,5 @@ class AudioTorrentApp : Application(), ImageLoaderFactory {
           .build()
       }
       .respectCacheHeaders(false)
-      .crossfade(150)
       .build()
 }
