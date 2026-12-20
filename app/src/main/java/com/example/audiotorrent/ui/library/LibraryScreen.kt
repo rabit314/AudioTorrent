@@ -327,46 +327,37 @@ fun LibraryScreen(
     drawerState = drawerState,
     gesturesEnabled = drawerState.isOpen,
     drawerContent = {
-      if (drawerState.currentValue != DrawerValue.Closed || drawerState.targetValue != DrawerValue.Closed || drawerState.isAnimationRunning) {
-        AppDrawerSheet(
-          currentTheme = activeTheme,
-          onOpenTheme = {
-            scope.launch { drawerState.close() }
-            showThemeDialog = true
-          },
-          onOpenHistory = {
-            scope.launch { drawerState.close() }
-            onOpenHistory()
-          },
-          onOpenSearch = {
-            scope.launch { drawerState.close() }
-            onOpenAudioBookBay(null)
-          },
-          onAddTorrent = {
-            scope.launch { drawerState.close() }
-            showAddDialog = true
-          },
-          onOpenChangelog = {
-            scope.launch { drawerState.close() }
-            showChangelogDialog = true
-          },
-          onOpenAbout = {
-            scope.launch { drawerState.close() }
-            showAboutDialog = true
-          },
-          onOpenUrl = { url ->
-            scope.launch { drawerState.close() }
-            uriHandler.openUri(url)
-          },
-        )
-      } else {
-        ModalDrawerSheet(
-          modifier = Modifier.widthIn(max = 312.dp),
-          windowInsets = DrawerDefaults.windowInsets,
-          drawerContainerColor = MaterialTheme.colorScheme.surface,
-          drawerContentColor = MaterialTheme.colorScheme.onSurface,
-        ) {}
-      }
+      AppDrawerSheet(
+        currentTheme = activeTheme,
+        onOpenTheme = {
+          scope.launch { drawerState.close() }
+          showThemeDialog = true
+        },
+        onOpenHistory = {
+          scope.launch { drawerState.close() }
+          onOpenHistory()
+        },
+        onOpenSearch = {
+          scope.launch { drawerState.close() }
+          onOpenAudioBookBay(null)
+        },
+        onAddTorrent = {
+          scope.launch { drawerState.close() }
+          showAddDialog = true
+        },
+        onOpenChangelog = {
+          scope.launch { drawerState.close() }
+          showChangelogDialog = true
+        },
+        onOpenAbout = {
+          scope.launch { drawerState.close() }
+          showAboutDialog = true
+        },
+        onOpenUrl = { url ->
+          scope.launch { drawerState.close() }
+          uriHandler.openUri(url)
+        },
+      )
     },
   ) {
     Scaffold(

@@ -68,8 +68,16 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.6.1 (Build 12)",
+    subtitle = "Current · Smooth Navigation Drawer Fix",
+    highlights = listOf(
+      "Fixed the hamburger navigation drawer flashing ~72 dp onto the screen, snapping back off-screen, and stalling on open (removed the lazy drawer placeholder whose 240 dp minimum width clashed with the 312 dp drawer anchor).",
+      "Always mounts the drawer sheet so opening and closing slides smoothly from the very first frame.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.6.0 (Build 11)",
-    subtitle = "Current · Pre-Add File Preview & Theme-Matched Playback Progress",
+    subtitle = "Pre-Add File Preview & Theme-Matched Playback Progress",
     highlights = listOf(
       "Inspect torrent and audiobook file lists before adding them to your library — across Search, Homepage Discover, manual .torrent/magnet dialogs, and external .torrent opens.",
       "Pre-fetched magnet metadata is cached during preview so tapping Add to Library is instant with no double wait.",
