@@ -46,7 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.ImageLoader
-import coil.compose.SubcomposeAsyncImage
+import coil.compose.AsyncImage
 import coil.imageLoader
 import com.example.audiotorrent.data.AudioFile
 import com.example.audiotorrent.data.lyrics.*
@@ -117,7 +117,7 @@ fun LyricsView(
   var following by rememberSaveable(state.track, state.bookId, state.source) { mutableStateOf(true) }
   var followingBeforeCorrection by rememberSaveable(state.track, state.bookId, state.source) { mutableStateOf(true) }
   var handledCorrectionEvent by rememberSaveable(state.track, state.bookId, state.source) { mutableLongStateOf(-1L) }
-  val suggestedQuery = BookIdentity(cleanBookTitle, searchAuthor).query
+  val suggestedQuery = remember(cleanBookTitle, searchAuthor) { BookIdentity(cleanBookTitle, searchAuthor).query }
   var previousSuggestion by rememberSaveable(state.track) { mutableStateOf(suggestedQuery) }
   var query by rememberSaveable(state.track) { mutableStateOf(suggestedQuery) }
   var textProvider by rememberSaveable(state.track) { mutableStateOf(TextProvider.ALL) }
@@ -568,7 +568,7 @@ fun LyricsView(
         }
       }
       LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false)) {
-        items(state.editions, key = { "${it.provider.name}:${it.url}" }) { edition ->
+        items(state.editions, key = { "${it.provider.name}:${it.url}" }, contentType = { "edition-row" }) { edition ->
           BookEditionRow(
             edition = edition,
             onSelect = {
@@ -1256,11 +1256,34 @@ fun ReadAlongStatus(
 fun BookEditionRow(edition: BookEdition, onSelect: () -> Unit, enabled: Boolean = true, imageLoader: ImageLoader? = null) {
   OutlinedCard(onClick = onSelect, enabled = enabled, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).testTag("edition-row")) {
     Row(Modifier.padding(10.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-      val placeholder: @Composable () -> Unit = { Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Icon(Icons.AutoMirrored.Filled.MenuBook, "Cover unavailable", tint = MaterialTheme.colorScheme.onSurfaceVariant) } }
-      SubcomposeAsyncImage(model = edition.coverUrl, imageLoader = imageLoader ?: LocalContext.current.imageLoader,
-        contentDescription = "Cover of ${edition.title}", contentScale = ContentScale.Fit,
-        loading = { placeholder() }, error = { placeholder() },
-        modifier = Modifier.size(width = 56.dp, height = 84.dp).background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(4.dp)).testTag("edition-cover"))
+      var coverLoaded by remember(edition.coverUrl) { mutableStateOf(false) }
+      Box(
+        modifier = Modifier
+          .size(width = 56.dp, height = 84.dp)
+          .clip(RoundedCornerShape(4.dp))
+          .background(MaterialTheme.colorScheme.surfaceVariant)
+          .testTag("edition-cover"),
+        contentAlignment = Alignment.Center,
+      ) {
+        if (!coverLoaded) {
+          Icon(
+            Icons.AutoMirrored.Filled.MenuBook,
+            contentDescription = "Cover unavailable",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+        if (!edition.coverUrl.isNullOrBlank()) {
+          AsyncImage(
+            model = edition.coverUrl,
+            imageLoader = imageLoader ?: LocalContext.current.imageLoader,
+            contentDescription = "Cover of ${edition.title}",
+            contentScale = ContentScale.Fit,
+            onSuccess = { coverLoaded = true },
+            onError = { coverLoaded = false },
+            modifier = Modifier.fillMaxSize(),
+          )
+        }
+      }
       Column(Modifier.weight(1f)) {
         Text(edition.title, fontWeight = FontWeight.Bold, maxLines = 3, overflow = TextOverflow.Ellipsis)
         val formattedSize = edition.sizeBytes?.takeIf { it > 0L }?.let(::formatBytes)

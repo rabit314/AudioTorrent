@@ -78,6 +78,8 @@ import com.example.audiotorrent.ui.formatBytes
 import com.example.audiotorrent.ui.formatDuration
 import com.example.audiotorrent.ui.formatRate
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -89,9 +91,13 @@ fun TorrentScreen(
   onPlay: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val torrents by container.library.collectAsStateWithLifecycle()
-  val playbackState by container.playback.state.collectAsStateWithLifecycle()
-  val torrent = torrents.firstOrNull { it.infoHash == infoHash }
+  val torrentFlow = remember(container, infoHash) {
+    container.library.map { list -> list.firstOrNull { it.infoHash == infoHash } }.distinctUntilChanged()
+  }
+  val torrent by torrentFlow.collectAsStateWithLifecycle(
+    initialValue = remember(container, infoHash) { container.findBook(infoHash) }
+  )
+  val playbackState by container.playback.metaState.collectAsStateWithLifecycle()
   val scope = rememberCoroutineScope()
 
   LaunchedEffect(infoHash) {

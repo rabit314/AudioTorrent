@@ -160,7 +160,7 @@ fun HistoryScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
       ) {
         historyMap.forEach { (group, entries) ->
-          item(key = "header_${group.name}") {
+          item(key = "header_${group.name}", contentType = "header") {
             Text(
               text = group.title,
               style = MaterialTheme.typography.titleSmall,
@@ -170,7 +170,7 @@ fun HistoryScreen(
             )
           }
 
-          items(entries, key = { it.id }) { entry ->
+          items(entries, key = { it.id }, contentType = { "history-card" }) { entry ->
             HistoryCard(
               entry = entry,
               timeString = timeFormat.format(Date(entry.playedAt)),

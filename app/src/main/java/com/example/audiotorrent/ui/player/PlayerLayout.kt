@@ -30,9 +30,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import com.example.audiotorrent.playback.PlaybackProgress
 import com.example.audiotorrent.playback.PlaybackUi
 import com.example.audiotorrent.ui.formatDuration
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 enum class PlayerContentMode { COVER, TEXT }
 data class PlayerTrackKey(val hash: String?, val index: Int)
@@ -61,6 +66,7 @@ fun PlayerLayout(
   onSpeed: () -> Unit,
   onBoost: () -> Unit,
   modifier: Modifier = Modifier,
+  progressFlow: StateFlow<PlaybackProgress>? = null,
   textContent: @Composable (Modifier, Boolean) -> Unit,
 ) {
   val pager = rememberPagerState { PlayerContentMode.entries.size }
@@ -124,7 +130,7 @@ fun PlayerLayout(
         }
       }
       val controls: @Composable (Modifier) -> Unit = { controlsModifier ->
-        PlayerControls(state, title, subtitle, onPrevious, onBackTen, onPlayPause, onForwardThirty, onNext, onSeek, onSpeed, onBoost, landscape, controlsModifier)
+        PlayerControls(state, progressFlow, title, subtitle, onPrevious, onBackTen, onPlayPause, onForwardThirty, onNext, onSeek, onSpeed, onBoost, landscape, controlsModifier)
       }
       // Move the same media composition between Column and Row; keep pager/reader slots alive.
       val latestMedia by rememberUpdatedState(media)
@@ -143,34 +149,29 @@ fun PlayerLayout(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PlayerControls(
-  state: PlaybackUi, title: String, subtitle: String,
+  state: PlaybackUi, progressFlow: StateFlow<PlaybackProgress>?, title: String, subtitle: String,
   onPrevious: () -> Unit, onBackTen: () -> Unit, onPlayPause: () -> Unit,
   onForwardThirty: () -> Unit, onNext: () -> Unit, onSeek: (Long) -> Unit,
   onSpeed: () -> Unit, onBoost: () -> Unit, compact: Boolean, modifier: Modifier,
 ) {
-  val track = PlayerTrackKey(state.infoHash, state.fileIndex)
-  val latestTrack by rememberUpdatedState(track)
-  var drag by remember(track) { mutableStateOf<PlayerSeekGesture?>(null) }
-  val duration = state.durationMs.coerceAtLeast(1)
-  val fraction = drag?.fraction ?: (state.positionMs.toFloat() / duration).coerceIn(0f, 1f)
+  val track = remember(state.infoHash, state.fileIndex) { PlayerTrackKey(state.infoHash, state.fileIndex) }
+  val canRewindFromProgress by remember(progressFlow) {
+    progressFlow?.map { it.positionMs > 3000L }?.distinctUntilChanged()
+  }?.collectAsStateWithLifecycle(initialValue = state.positionMs > 3000L)
+    ?: remember(state.positionMs) { mutableStateOf(state.positionMs > 3000L) }
   Column(modifier.padding(top = if (compact) 0.dp else 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
     Text(title.ifBlank { "Nothing playing" }, style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
     if (subtitle.isNotBlank() && subtitle != title) Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())
-    key(track) {
-      val interaction = remember { MutableInteractionSource() }
-      Slider(value = fraction, onValueChange = { drag = PlayerSeekGesture(track, it) }, onValueChangeFinished = {
-        drag?.positionFor(latestTrack, state.durationMs)?.let(onSeek); drag = null
-      }, enabled = state.hasMedia && state.durationMs > 0, interactionSource = interaction,
-        thumb = { SliderDefaults.Thumb(interactionSource = interaction, enabled = state.hasMedia && state.durationMs > 0,
-          thumbSize = DpSize(4.dp, 22.dp), modifier = Modifier.testTag("player-seek-thumb")) },
-        modifier = Modifier.fillMaxWidth().testTag("player-seek"))
-    }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-      Text(formatDuration(drag?.positionFor(track, state.durationMs) ?: state.positionMs), style = MaterialTheme.typography.labelMedium)
-      Text(formatDuration(state.durationMs), style = MaterialTheme.typography.labelMedium)
-    }
+    PlayerSeekSection(
+      track = track,
+      hasMedia = state.hasMedia,
+      fallbackPositionMs = state.positionMs,
+      fallbackDurationMs = state.durationMs,
+      progressFlow = progressFlow,
+      onSeek = onSeek,
+    )
     Row(Modifier.fillMaxWidth().widthIn(max = 420.dp).padding(vertical = if (compact) 0.dp else 2.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-      TransportButton(Icons.Default.SkipPrevious, "Previous chapter", state.hasPrevious || state.positionMs > 3000, onPrevious)
+      TransportButton(Icons.Default.SkipPrevious, "Previous chapter", state.hasPrevious || canRewindFromProgress, onPrevious)
       TransportButton(Icons.Default.Replay10, "Back 10 seconds", state.hasMedia, onBackTen, tonal = true)
       TransportButton(if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, if (state.isPlaying) "Pause" else "Play",
         state.hasMedia, onPlayPause, primarySize = if (compact) 44.8.dp else 51.2.dp)
@@ -211,6 +212,52 @@ private fun PlayerControls(
         }
       }
     }
+  }
+}
+
+/** Isolated leaf composable for the seek slider and time labels so 350ms ticks don't recompose the whole player. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PlayerSeekSection(
+  track: PlayerTrackKey,
+  hasMedia: Boolean,
+  fallbackPositionMs: Long,
+  fallbackDurationMs: Long,
+  progressFlow: StateFlow<PlaybackProgress>?,
+  onSeek: (Long) -> Unit,
+) {
+  val liveProgress = progressFlow?.collectAsStateWithLifecycle()?.value
+  val positionMs = liveProgress?.positionMs ?: fallbackPositionMs
+  val durationMs = liveProgress?.durationMs ?: fallbackDurationMs
+  val latestTrack by rememberUpdatedState(track)
+  var drag by remember(track) { mutableStateOf<PlayerSeekGesture?>(null) }
+  val safeDuration = durationMs.coerceAtLeast(1L)
+  val fraction = drag?.fraction ?: (positionMs.toFloat() / safeDuration).coerceIn(0f, 1f)
+  key(track) {
+    val interaction = remember { MutableInteractionSource() }
+    Slider(
+      value = fraction,
+      onValueChange = { drag = PlayerSeekGesture(track, it) },
+      onValueChangeFinished = {
+        drag?.positionFor(latestTrack, durationMs)?.let(onSeek)
+        drag = null
+      },
+      enabled = hasMedia && durationMs > 0,
+      interactionSource = interaction,
+      thumb = {
+        SliderDefaults.Thumb(
+          interactionSource = interaction,
+          enabled = hasMedia && durationMs > 0,
+          thumbSize = DpSize(4.dp, 22.dp),
+          modifier = Modifier.testTag("player-seek-thumb"),
+        )
+      },
+      modifier = Modifier.fillMaxWidth().testTag("player-seek"),
+    )
+  }
+  Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+    Text(formatDuration(drag?.positionFor(track, durationMs) ?: positionMs), style = MaterialTheme.typography.labelMedium)
+    Text(formatDuration(durationMs), style = MaterialTheme.typography.labelMedium)
   }
 }
 

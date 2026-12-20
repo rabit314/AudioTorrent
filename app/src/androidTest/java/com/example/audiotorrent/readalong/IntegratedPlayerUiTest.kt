@@ -40,7 +40,7 @@ class IntegratedPlayerUiTest {
 
   @Composable private fun player(state: PlaybackUi = playing, modifier: Modifier = Modifier, onSeek: (Long) -> Unit = {}, text: @Composable (Modifier, Boolean) -> Unit = { _, _ -> }) {
     PlayerLayout(state, "An audiobook with a deliberately long title that should wrap elegantly", "Chapter twenty · Fixture author", "Chapter 20 of 80",
-      {}, {}, {}, {}, {}, {}, {}, {}, onSeek, {}, {}, modifier, text)
+      {}, {}, {}, {}, {}, {}, {}, {}, onSeek, {}, {}, modifier, textContent = text)
   }
 
   @Test fun transportFitsNarrowLargeFontAndLandscapeLayouts() {

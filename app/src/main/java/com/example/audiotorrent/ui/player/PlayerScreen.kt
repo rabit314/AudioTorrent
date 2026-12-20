@@ -18,30 +18,46 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audiotorrent.AppContainer
 import com.example.audiotorrent.ui.formatDuration
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun PlayerScreen(container: AppContainer, onBack: () -> Unit, modifier: Modifier = Modifier) {
-  val state by container.playback.state.collectAsStateWithLifecycle()
+  val state by container.playback.metaState.collectAsStateWithLifecycle()
   val queueTracks by container.playback.currentQueue.collectAsStateWithLifecycle()
   val currentQueueIndex by container.playback.currentQueueIndex.collectAsStateWithLifecycle()
   val bookmarks by container.playback.bookmarks.collectAsStateWithLifecycle()
-  val torrents by container.library.collectAsStateWithLifecycle()
-  val readAlongState by container.playback.readAlong.state.collectAsStateWithLifecycle()
+  val currentTorrentFlow = remember(container, state.infoHash) {
+    container.library.map { list -> list.firstOrNull { it.infoHash == state.infoHash } }.distinctUntilChanged()
+  }
+  val torrent by currentTorrentFlow.collectAsStateWithLifecycle(
+    initialValue = remember(container, state.infoHash) { container.findBook(state.infoHash) }
+  )
   var showSpeedDialog by remember { mutableStateOf(false) }
   var showChaptersSheet by remember { mutableStateOf(false) }
   var showAddBookmarkDialog by remember { mutableStateOf(false) }
   var newBookmarkNote by remember { mutableStateOf("") }
   var selectedChaptersTab by remember { mutableStateOf(0) }
   val coroutineScope = rememberCoroutineScope()
-  val torrent = torrents.firstOrNull { it.infoHash == state.infoHash }
-  val file = torrent?.audioFiles?.firstOrNull { it.index == state.fileIndex }
-  val identity = torrent?.catalogBook?.let { com.example.audiotorrent.data.lyrics.BookIdentity(it.title, it.author) }
-    ?: com.example.audiotorrent.data.lyrics.BookIdentityResolver.resolve(
-    file?.name ?: state.title, file?.directory, torrent?.name ?: state.subtitle,
-    torrent?.catalogTitle, chapterTrack = (torrent?.audioFiles?.size ?: 0) > 1)
+  val audioFiles = torrent?.audioFiles ?: emptyList()
+  val file = remember(audioFiles, state.fileIndex) { audioFiles.firstOrNull { it.index == state.fileIndex } }
+  val identity = remember(torrent?.catalogBook, file?.name, file?.directory, state.title, torrent?.name, state.subtitle, torrent?.catalogTitle, audioFiles.size) {
+    torrent?.catalogBook?.let { com.example.audiotorrent.data.lyrics.BookIdentity(it.title, it.author) }
+      ?: com.example.audiotorrent.data.lyrics.BookIdentityResolver.resolve(
+        file?.name ?: state.title,
+        file?.directory,
+        torrent?.name ?: state.subtitle,
+        torrent?.catalogTitle,
+        chapterTrack = audioFiles.size > 1,
+      )
+  }
   val cleanBook = identity.title
+  val bookIdentityTrack = remember(state.infoHash, state.fileIndex) {
+    state.infoHash?.let { com.example.audiotorrent.data.lyrics.ReadAlongTrack(it, state.fileIndex) }
+  }
+  val trackTitlesByIndex = remember(queueTracks) { queueTracks.associate { it.fileIndex to it.title } }
   PlayerLayout(
     state = state, title = cleanBook.ifBlank { state.title }, subtitle = state.title,
     chapterLabel = if (currentQueueIndex >= 0) "Chapter ${currentQueueIndex + 1} of ${queueTracks.size}" else null,
@@ -52,21 +68,23 @@ fun PlayerScreen(container: AppContainer, onBack: () -> Unit, modifier: Modifier
       val current = container.playback.state.value
       if (current.infoHash == state.infoHash && current.fileIndex == state.fileIndex) container.playback.seekTo(position)
     },
-    onSpeed = { showSpeedDialog = true }, onBoost = { container.playback.toggleVoiceBoost() }, modifier = modifier,
+    onSpeed = { showSpeedDialog = true }, onBoost = { container.playback.toggleVoiceBoost() },
+    modifier = modifier,
+    progressFlow = container.playback.progress,
   ) { readerModifier, readerVisible ->
     LyricsView(
       repository = container.playback.readAlong,
-      audioFiles = torrents.firstOrNull { it.infoHash == state.infoHash }?.audioFiles ?: emptyList(),
+      audioFiles = audioFiles,
       cleanBookTitle = cleanBook,
       onSeekToLine = { container.playback.seekToLine(it) },
       modifier = readerModifier,
       onSyncNow = { container.playback.syncReadAlongNow(it) },
       searchAuthor = identity.author,
       bookIdentityReady = file != null,
-      bookIdentityTrack = state.infoHash?.let { com.example.audiotorrent.data.lyrics.ReadAlongTrack(it, state.fileIndex) },
+      bookIdentityTrack = bookIdentityTrack,
       isVisible = readerVisible,
       trackTitle = file?.displayTitle ?: state.title,
-      trackTitlesByIndex = queueTracks.associate { it.fileIndex to it.title },
+      trackTitlesByIndex = trackTitlesByIndex,
       onPrepareAudioForScript = { container.playback.prepareCurrentTrackPaused() },
     )
   }
@@ -241,12 +259,14 @@ fun PlayerScreen(container: AppContainer, onBack: () -> Unit, modifier: Modifier
 
   // Add Bookmark Dialog
   if (showAddBookmarkDialog) {
+    val readAlongState by container.playback.readAlong.state.collectAsStateWithLifecycle()
+    val bookmarkProgress by container.playback.progress.collectAsStateWithLifecycle()
     val activeQuote = (readAlongState.correction.target?.sentenceId?.let { id ->
       readAlongState.lines.firstOrNull { it.id == id }?.text
     } ?: readAlongState.lines.getOrNull(readAlongState.activeLineIndex)?.text)?.takeIf { it.isNotBlank() }
     AlertDialog(
       onDismissRequest = { showAddBookmarkDialog = false; newBookmarkNote = "" },
-      title = { Text("Add Bookmark at ${formatDuration(state.positionMs)}") },
+      title = { Text("Add Bookmark at ${formatDuration(bookmarkProgress.positionMs)}") },
       text = {
         Column {
           Text("Save this moment with an optional note:", style = MaterialTheme.typography.bodyMedium)

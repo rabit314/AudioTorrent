@@ -46,7 +46,7 @@ fun AudiobookSearchScreen(
   initialSource: AudioBookSource? = null,
 ) {
   val state by search.state.collectAsStateWithLifecycle()
-  val player by container.playback.state.collectAsStateWithLifecycle()
+  val player by container.playback.metaState.collectAsStateWithLifecycle()
   val scope = rememberCoroutineScope()
   val focus = LocalFocusManager.current
   var query by rememberSaveable { mutableStateOf(state.query) }
@@ -178,7 +178,7 @@ fun AudiobookSearchScreen(
           Text("${source.label}: $message", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
           TextButton(onClick = { search.retry(source) }) { Text("Retry ${source.label}") }
         } }
-        items(state.books, key = { "${it.source}:${it.providerId}" }) { book ->
+        items(state.books, key = { "${it.source}:${it.providerId}" }, contentType = { "book-result" }) { book ->
           OutlinedCard(
             onClick = { selected = book },
             colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),

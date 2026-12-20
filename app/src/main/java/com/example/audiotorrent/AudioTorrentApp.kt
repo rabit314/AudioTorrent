@@ -2,6 +2,11 @@ package com.example.audiotorrent
 
 import android.app.Application
 import android.content.Context
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
+import java.io.File
 import com.example.audiotorrent.data.TorrentDatabase
 import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.audiobookbay.AudioBookBayClient
@@ -51,6 +56,9 @@ class AppContainer(context: Context) {
   val library: StateFlow<List<TorrentUi>> = combine(engine.torrents, directEngine.books) { torrents, direct ->
     (torrents + direct).sortedBy { it.name.lowercase() }
   }.stateIn(appScope, SharingStarted.Eagerly, emptyList())
+
+  fun findBook(infoHash: String?): TorrentUi? =
+    if (infoHash == null) null else library.value.firstOrNull { it.infoHash == infoHash }
 
   suspend fun addAudiobook(detail: AudioBookDetail): Result<String> = try {
     when (detail.source) {
@@ -140,7 +148,7 @@ class AppContainer(context: Context) {
   }
 }
 
-class AudioTorrentApp : Application() {
+class AudioTorrentApp : Application(), ImageLoaderFactory {
   lateinit var container: AppContainer
     private set
 
@@ -148,4 +156,21 @@ class AudioTorrentApp : Application() {
     super.onCreate()
     container = AppContainer(this)
   }
+
+  override fun newImageLoader(): ImageLoader =
+    ImageLoader.Builder(this)
+      .memoryCache {
+        MemoryCache.Builder(this)
+          .maxSizePercent(0.20)
+          .build()
+      }
+      .diskCache {
+        DiskCache.Builder()
+          .directory(File(cacheDir, "image_cache"))
+          .maxSizeBytes(64L * 1024L * 1024L)
+          .build()
+      }
+      .respectCacheHeaders(false)
+      .crossfade(150)
+      .build()
 }

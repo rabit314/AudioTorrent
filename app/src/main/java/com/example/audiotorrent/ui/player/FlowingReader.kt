@@ -9,7 +9,7 @@ import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -70,6 +70,13 @@ internal fun FlowingReader(
   scrollTargetNonce: Long = 0L,
 ) {
   val layouts = remember(paragraphs) { mutableStateMapOf<String, TextLayoutResult>() }
+  val sentenceToParagraphIndex = remember(paragraphs) {
+    buildMap<Long, Int> {
+      paragraphs.forEachIndexed { index, block ->
+        block.ranges.forEach { range -> put(range.sentenceId, index) }
+      }
+    }
+  }
   var viewportWidth by remember { mutableIntStateOf(0) }
   var anchorKey by rememberSaveable { mutableStateOf<String?>(null) }
   var anchorCharacter by rememberSaveable { mutableIntStateOf(0) }
@@ -108,8 +115,7 @@ internal fun FlowingReader(
   }
   LaunchedEffect(paragraphs, activeId, following, editing, visible, textSize, fontScale, density, viewportWidth, fontFamily, lineSpacingExtraSp) {
     if (!visible || !following || editing || activeId == null) return@LaunchedEffect
-    val index = paragraphs.indexOfFirst { block -> block.ranges.any { it.sentenceId == activeId } }
-    if (index < 0) return@LaunchedEffect
+    val index = sentenceToParagraphIndex[activeId] ?: return@LaunchedEffect
     val block = paragraphs[index]
     if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
     val layout = snapshotFlow { layouts[block.key]?.takeIf { it.size.width == viewportWidth && it.layoutInput.style.fontSize == textSize.sp &&
@@ -126,8 +132,7 @@ internal fun FlowingReader(
   LaunchedEffect(scrollTargetNonce, scrollTargetSentenceId, paragraphs) {
     val targetId = scrollTargetSentenceId ?: return@LaunchedEffect
     if (scrollTargetNonce <= 0L) return@LaunchedEffect
-    val index = paragraphs.indexOfFirst { block -> block.ranges.any { it.sentenceId == targetId } }
-    if (index < 0) return@LaunchedEffect
+    val index = sentenceToParagraphIndex[targetId] ?: return@LaunchedEffect
     val block = paragraphs[index]
     if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
     val layout = snapshotFlow { layouts[block.key] }.filterNotNull().first()
@@ -137,7 +142,11 @@ internal fun FlowingReader(
   }
   LazyColumn(state = list, modifier = modifier.onSizeChanged { viewportWidth = it.width }.testTag("readalong-lines"),
     contentPadding = PaddingValues(top = 4.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    items(paragraphs, key = { it.key }) { paragraph ->
+    itemsIndexed(
+      items = paragraphs,
+      key = { _, it -> it.key },
+      contentType = { _, it -> if (it.image != null) "image" else "paragraph" },
+    ) { index, paragraph ->
       val inlineImage = paragraph.image
       if (inlineImage != null) {
         ReaderInlineImage(
@@ -146,7 +155,9 @@ internal fun FlowingReader(
           onClick = { expandedImage = inlineImage },
         )
       } else {
-        ReaderParagraphText(paragraph, textSize, activeId, selectedId, editing, palette, fontFamily, lineSpacingExtraSp, onTap, onLongPress,
+        val localActiveId = activeId?.takeIf { sentenceToParagraphIndex[it] == index }
+        val localSelectedId = selectedId?.takeIf { sentenceToParagraphIndex[it] == index }
+        ReaderParagraphText(paragraph, textSize, localActiveId, localSelectedId, editing, palette, fontFamily, lineSpacingExtraSp, onTap, onLongPress,
           onLayout = { layouts[paragraph.key] = it })
         DisposableEffect(paragraph.key) { onDispose { layouts.remove(paragraph.key) } }
       }
@@ -294,19 +305,26 @@ private fun ReaderParagraphText(
     if (point.x < result.getLineLeft(line) || point.x > result.getLineRight(line)) return null
     return paragraph.sentenceAt(result.getOffsetForPosition(point))
   }
+  val highlightPaths = remember(layout, activeId, selectedId, paragraph.ranges) {
+    val measured = layout ?: return@remember emptyList()
+    if (activeId == null && selectedId == null) return@remember emptyList()
+    paragraph.ranges.mapNotNull { range ->
+      if (range.sentenceId == activeId || range.sentenceId == selectedId) {
+        range to measured.getPathForRange(range.start, range.end)
+      } else null
+    }
+  }
   Text(paragraph.text, fontSize = textSize.sp, lineHeight = (textSize + lineSpacingExtraSp).sp,
     fontFamily = fontFamily,
     fontWeight = if (palette.isLight) FontWeight.Normal else FontWeight.Medium,
     color = palette.bodyText, onTextLayout = { layout = it; onLayout(it) },
     modifier = Modifier.fillMaxWidth().testTag("reader-paragraph-${paragraph.key}").drawWithContent {
       val measured = layout
-      val highlights = if (measured == null) emptyList() else paragraph.ranges.filter { it.sentenceId == activeId || it.sentenceId == selectedId }
-        .map { range -> range to measured.getPathForRange(range.start, range.end) }
-      highlights.forEach { (range, path) ->
+      highlightPaths.forEach { (range, path) ->
         drawPath(path, if (range.sentenceId == selectedId) palette.selectedHighlightFill else palette.activeHighlightFill)
       }
       drawContent()
-      if (measured != null) highlights.forEach { (range, path) ->
+      if (measured != null) highlightPaths.forEach { (range, path) ->
         clipPath(path) { drawText(measured, color = palette.activeText) }
         if (range.sentenceId == selectedId) drawPath(path, palette.selectedBorder, style = Stroke(1.dp.toPx()))
       }

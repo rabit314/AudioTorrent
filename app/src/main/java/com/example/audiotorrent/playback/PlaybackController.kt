@@ -48,6 +48,12 @@ data class QueueTrack(
   val coverUrl: String? = null,
 )
 
+data class PlaybackProgress(
+  val positionMs: Long = 0L,
+  val durationMs: Long = 0L,
+  val bufferedMs: Long = 0L,
+)
+
 data class PlaybackUi(
   val title: String = "",
   val subtitle: String = "",
@@ -65,7 +71,10 @@ data class PlaybackUi(
   val hasNext: Boolean = false,
   val hasPrevious: Boolean = false,
   val error: String? = null,
-)
+) {
+  /** Snapshot without fast-ticking [positionMs]/[bufferedMs] for UI containers that don't render the seek bar. */
+  fun withoutTicks(): PlaybackUi = copy(positionMs = 0L, bufferedMs = 0L)
+}
 
 /**
  * App-scoped ExoPlayer with background MediaSessionService coordination,
@@ -109,9 +118,25 @@ class PlaybackController(
       }
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+  private val dbWriteDispatcher = Dispatchers.IO.limitedParallelism(1)
   private val catalogMetadata = BookCatalogMetadata(context.applicationContext)
   private val _state = MutableStateFlow(PlaybackUi())
   val state: StateFlow<PlaybackUi> = _state.asStateFlow()
+  private val _metaState = MutableStateFlow(PlaybackUi())
+  val metaState: StateFlow<PlaybackUi> = _metaState.asStateFlow()
+  private val _progress = MutableStateFlow(PlaybackProgress())
+  val progress: StateFlow<PlaybackProgress> = _progress.asStateFlow()
+
+  private fun emitState(next: PlaybackUi) {
+    _state.value = next
+    _progress.value = PlaybackProgress(
+      positionMs = next.positionMs,
+      durationMs = next.durationMs,
+      bufferedMs = next.bufferedMs,
+    )
+    _metaState.value = next.withoutTicks()
+  }
 
   private val tickActive = MutableStateFlow(false)
 
@@ -168,7 +193,7 @@ class PlaybackController(
         val savedSpeed = catalogMetadata.speed(latest.infoHash)
         if (savedSpeed != 1.0f) player.playbackParameters = PlaybackParameters(savedSpeed)
         readAlong.activate(com.example.audiotorrent.data.lyrics.ReadAlongTrack(latest.infoHash, latest.fileIndex), latest.positionMs, latest.durationMs)
-        _state.value =
+        emitState(
           PlaybackUi(
             title = latest.bookTitle,
             subtitle = "Resume chapter",
@@ -180,6 +205,7 @@ class PlaybackController(
             durationMs = latest.durationMs,
             speed = savedSpeed,
           )
+        )
         refreshRestoredMetadata()
         refreshBookmarks()
         updateTickState()
@@ -247,7 +273,7 @@ class PlaybackController(
           syncReadAlongSnapshot()
           delay(350)
           ticks++
-          if (ticks % 10 == 0 && player.isPlaying) {
+          if (ticks % 28 == 0 && player.isPlaying) {
             saveCurrentPosition()
           }
           updateTickState()
@@ -382,7 +408,13 @@ class PlaybackController(
       val tracks = queueOverride ?: queueProvider?.invoke(infoHash)?.takeIf { it.isNotEmpty() }
         ?: queue.takeIf { it.firstOrNull()?.infoHash == infoHash }.orEmpty()
       val targetIdx = tracks.indexOfFirst { it.infoHash == infoHash && it.fileIndex == fileIndex }
-      val saved = withContext(Dispatchers.IO) { database.getTorrent(infoHash) }
+      val (saved, preloadedPos, preloadedDur) = withContext(Dispatchers.IO) {
+        Triple(
+          database.getTorrent(infoHash),
+          if (fileIndex >= 0) database.getPlaybackPosition(infoHash, fileIndex) else 0L,
+          if (fileIndex >= 0) database.getPlaybackDuration(infoHash, fileIndex) else 0L,
+        )
+      }
       val track = tracks.getOrNull(targetIdx)
       val trackTitle = track?.title ?: saved?.name ?: "Chapter ${fileIndex + 1}"
       val bookTitle = track?.subtitle ?: saved?.name ?: "Audiobook"
@@ -394,7 +426,19 @@ class PlaybackController(
       if (tracks.isNotEmpty()) setQueue(tracks, targetIdx.coerceAtLeast(0))
       // No suspension between accepting the preparation and handing it to ExoPlayer.
       requestOwner = null
-      play(prepared.url, trackTitle, bookTitle, infoHash, fileIndex, coverUrl, startPositionMs, autoplay)
+      play(
+        url = prepared.url,
+        title = trackTitle,
+        subtitle = bookTitle,
+        infoHash = infoHash,
+        fileIndex = fileIndex,
+        coverUrl = coverUrl,
+        overridePositionMs = startPositionMs,
+        autoplay = autoplay,
+        preloadedPositionMs = preloadedPos,
+        preloadedDurationMs = preloadedDur,
+        skipCoverDbLookup = true,
+      )
       handedOff = true
       Result.success(Unit)
     } catch (cancelled: CancellationException) {
@@ -438,13 +482,16 @@ class PlaybackController(
     coverUrl: String? = null,
     overridePositionMs: Long? = null,
     autoplay: Boolean = true,
+    preloadedPositionMs: Long? = null,
+    preloadedDurationMs: Long? = null,
+    skipCoverDbLookup: Boolean = false,
   ) {
     if (requestOwner != null) { requestOwner?.cancel(); requestOwner = null; requestSequence++ }
     // Save previous position before switching
     saveCurrentPosition()
 
     val previousInfoHash = currentInfoHash
-    val resolvedCover = coverUrl ?: infoHash?.let { database.getTorrent(it)?.coverUrl }
+    val resolvedCover = coverUrl ?: if (!skipCoverDbLookup) infoHash?.let { database.getTorrent(it)?.coverUrl } else null
 
     currentTitle = title
     currentSubtitle = subtitle
@@ -479,15 +526,15 @@ class PlaybackController(
 
     player.setMediaItem(item)
 
-    // Check saved resume position & duration
+    // Check saved resume position & duration (preloaded off main thread when started via requestPlayback)
     val savedPos =
-      if (infoHash != null && fileIndex >= 0) {
+      preloadedPositionMs ?: if (infoHash != null && fileIndex >= 0) {
         database.getPlaybackPosition(infoHash, fileIndex)
       } else {
         0L
       }
     val savedDuration =
-      if (infoHash != null && fileIndex >= 0) {
+      preloadedDurationMs ?: if (infoHash != null && fileIndex >= 0) {
         database.getPlaybackDuration(infoHash, fileIndex)
       } else {
         0L
@@ -706,13 +753,15 @@ class PlaybackController(
     player.clearMediaItems()
     readAlong.releaseAudioDecoder()
     lastError = null
-    _state.value = _state.value.copy(
-      isPlaying = false,
-      isBuffering = false,
-      positionMs = savedPos,
-      durationMs = savedDur,
-      bufferedMs = 0L,
-      error = null,
+    emitState(
+      _state.value.copy(
+        isPlaying = false,
+        isBuffering = false,
+        positionMs = savedPos,
+        durationMs = savedDur,
+        bufferedMs = 0L,
+        error = null,
+      )
     )
     publish()
     updateTickState()
@@ -726,20 +775,15 @@ class PlaybackController(
     val duration = player.duration
     val durationMs = if (duration > 0 && duration != C.TIME_UNSET) duration else 0L
     if (pos > 0L) {
-      database.savePlaybackPosition(
-        hash,
-        index,
-        pos,
-        durationMs,
-      )
       val fileName = currentSubtitle.ifBlank { "Chapter ${index + 1}" }
-      database.recordPlaybackHistory(
-        hash,
-        index,
-        fileName,
-        pos,
-        durationMs,
-      )
+      scope.launch(dbWriteDispatcher) {
+        runCatching {
+          database.savePlaybackPosition(hash, index, pos, durationMs)
+          database.recordPlaybackHistory(hash, index, fileName, pos, durationMs)
+        }.onFailure { err ->
+          Log.w(TAG, "Failed to persist playback position for $hash/$index", err)
+        }
+      }
     }
   }
 
@@ -794,7 +838,7 @@ class PlaybackController(
   private fun publish() {
     val duration = player.duration
     val restored = _state.value.takeIf { player.mediaItemCount == 0 && it.infoHash == currentInfoHash && it.fileIndex == currentFileIndex }
-    _state.value =
+    emitState(
       PlaybackUi(
         title = currentTitle,
         subtitle = currentSubtitle,
@@ -813,6 +857,7 @@ class PlaybackController(
         hasPrevious = hasPrevious(),
         error = lastError,
       )
+    )
   }
 
   private companion object {

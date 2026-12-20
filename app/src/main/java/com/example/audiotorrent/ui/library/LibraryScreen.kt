@@ -106,6 +106,7 @@ import com.example.audiotorrent.data.WishlistBook
 import com.example.audiotorrent.data.audiobookbay.AudioBookItem
 import com.example.audiotorrent.data.audiobookbay.AudioBookSource
 import com.example.audiotorrent.data.catalog.HomeDiscoveryFeed
+import com.example.audiotorrent.playback.PlaybackProgress
 import com.example.audiotorrent.theme.ReaderThemePreset
 import com.example.audiotorrent.theme.TextContrast
 import com.example.audiotorrent.theme.ThemeAccent
@@ -120,6 +121,7 @@ import com.example.audiotorrent.ui.main.AppLinks
 import com.example.audiotorrent.ui.main.ChangelogDialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -134,7 +136,7 @@ fun LibraryScreen(
   modifier: Modifier = Modifier,
 ) {
   val torrents by container.library.collectAsStateWithLifecycle()
-  val playbackState by container.playback.state.collectAsStateWithLifecycle()
+  val playbackState by container.playback.metaState.collectAsStateWithLifecycle()
   val discoveryState by container.homeDiscovery.state.collectAsStateWithLifecycle()
   val themeAppearance by container.playback.readAlong.readerPreferences.themeAppearance.collectAsStateWithLifecycle()
   val activeTheme = themeAppearance.resolvePreset(isSystemInDarkTheme())
@@ -158,7 +160,10 @@ fun LibraryScreen(
   var busy by remember { mutableStateOf(false) }
   var error by remember { mutableStateOf<String?>(null) }
 
-  val totalStorageUsed = torrents.sumOf { it.doneBytes }
+  val totalStorageUsed = remember(torrents) { torrents.sumOf { it.doneBytes } }
+  val displayedTorrents = remember(torrents, filterOfflineOnly) {
+    if (filterOfflineOnly) torrents.filter { it.isFullyDownloaded } else torrents
+  }
 
   fun refreshHistory() {
     scope.launch(Dispatchers.IO) {
@@ -332,15 +337,7 @@ fun LibraryScreen(
               contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
             ),
         ) {
-          if (playbackState.durationMs > 0L) {
-            val progress = (playbackState.positionMs.toFloat() / playbackState.durationMs.toFloat()).coerceIn(0f, 1f)
-            LinearProgressIndicator(
-              progress = { progress },
-              modifier = Modifier.fillMaxWidth().height(2.dp),
-              color = MaterialTheme.colorScheme.primary,
-              trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.18f),
-            )
-          }
+          MiniPlayerProgressBar(progressFlow = container.playback.progress)
           Row(
             modifier = Modifier.fillMaxWidth().padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -401,7 +398,7 @@ fun LibraryScreen(
       // 1. Hero Card: Continue Listening
       val latestHistory = historyItems.firstOrNull()
       if (latestHistory != null) {
-        item {
+        item(key = "hero-continue", contentType = "hero") {
           HeroContinueListeningCard(
             item = latestHistory,
             isPlaying = playbackState.isPlaying && playbackState.infoHash == latestHistory.infoHash,
@@ -425,7 +422,7 @@ fun LibraryScreen(
 
       // 2. Listening History Carousel
       if (historyItems.size > 1) {
-        item {
+        item(key = "history-carousel", contentType = "carousel") {
           Column(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
             Row(
               modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
@@ -457,7 +454,7 @@ fun LibraryScreen(
 
       // 2.5. Want to Listen (Wishlist) Shelf
       if (wishlistItems.isNotEmpty()) {
-        item {
+        item(key = "wishlist-carousel", contentType = "carousel") {
           Column(modifier = Modifier.fillMaxWidth().padding(top = 16.dp)) {
             Text(
               "Want to Listen",
@@ -491,7 +488,7 @@ fun LibraryScreen(
       }
 
       // 3. Multi-Source Discovery Shelf (AudiobookBay, HDAudiobooks, LibriVox)
-      item {
+      item(key = "discover-shelf", contentType = "discover") {
         val activeSource = discoveryState.selectedSource
         val activeBooks = discoveryState.activeItems
         val isActiveLoading = discoveryState.isActiveLoading
@@ -632,7 +629,7 @@ fun LibraryScreen(
       }
 
       // 5. My Audiobooks & Downloads
-      item {
+      item(key = "library-header", contentType = "section-header") {
         Column(modifier = Modifier.fillMaxWidth().padding(top = 20.dp, start = 16.dp, end = 16.dp)) {
           Row(
             modifier = Modifier.fillMaxWidth(),
@@ -649,14 +646,8 @@ fun LibraryScreen(
         }
       }
 
-      val displayedTorrents = if (filterOfflineOnly) {
-        torrents.filter { it.isFullyDownloaded }
-      } else {
-        torrents
-      }
-
       if (displayedTorrents.isEmpty()) {
-        item {
+        item(key = "library-empty", contentType = "empty") {
           Box(
             modifier = Modifier.fillMaxWidth().padding(32.dp),
             contentAlignment = Alignment.Center,
@@ -670,7 +661,7 @@ fun LibraryScreen(
           }
         }
       } else {
-        items(displayedTorrents, key = { it.infoHash }) { torrent ->
+        items(displayedTorrents, key = { it.infoHash }, contentType = { "torrent-card" }) { torrent ->
           TorrentCard(
             torrent = torrent,
             onClick = { onOpenTorrent(torrent.infoHash) },
@@ -1466,5 +1457,19 @@ private fun WishlistBookCard(
         }
       }
     }
+  }
+}
+
+@Composable
+private fun MiniPlayerProgressBar(progressFlow: StateFlow<PlaybackProgress>) {
+  val progressState by progressFlow.collectAsStateWithLifecycle()
+  if (progressState.durationMs > 0L) {
+    val fraction = (progressState.positionMs.toFloat() / progressState.durationMs.toFloat()).coerceIn(0f, 1f)
+    LinearProgressIndicator(
+      progress = { fraction },
+      modifier = Modifier.fillMaxWidth().height(2.dp),
+      color = MaterialTheme.colorScheme.primary,
+      trackColor = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.18f),
+    )
   }
 }

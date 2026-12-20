@@ -68,8 +68,18 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.5.3 (Build 9)",
+    subtitle = "Current · UI Responsiveness & Smooth Scrolling",
+    highlights = listOf(
+      "Eliminated main-thread SQLite stalls during playback and chapter switching by enabling WAL mode and offloading position/history writes.",
+      "Stopped 350ms full-screen recomposition storms across Library, Player, Torrent Detail, and Search by isolating live seek-bar progress into leaf components.",
+      "Optimized FlowingReader scrolling and highlighting with O(1) sentence lookup, per-paragraph active-state scoping, cached highlight paths, and faster book-search cards.",
+      "Added a full-quality Coil image cache (20% memory cache + 64 MB disk cache) and LazyList content-type reuse for smoother scrolling without reducing cover quality.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.5.2 (Build 8)",
-    subtitle = "Current · Read-Along Sync Stability Fix",
+    subtitle = "Dec 19, 2026 · Read-Along Sync Stability Fix",
     highlights = listOf(
       "Fixed read-along highlighting jumping ahead too early by removing narration prompt priming that caused upcoming lines to echo early.",
       "Added speaking-rate checks, stricter midpoint window stitching, and monotonic timestamp bounds so bad matches are ignored.",

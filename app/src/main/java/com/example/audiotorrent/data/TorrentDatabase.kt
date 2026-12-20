@@ -101,6 +101,15 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
 
   internal val readAlongImagesDir: File = File(context.applicationContext.filesDir, "readalong_images")
 
+  init {
+    setWriteAheadLoggingEnabled(true)
+  }
+
+  override fun onConfigure(db: SQLiteDatabase) {
+    super.onConfigure(db)
+    db.enableWriteAheadLogging()
+  }
+
   override fun onCreate(db: SQLiteDatabase) {
     db.execSQL(
       """
