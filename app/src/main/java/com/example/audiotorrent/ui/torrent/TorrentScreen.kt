@@ -226,6 +226,12 @@ internal fun TorrentDetailContent(
   val touchedCount = remember(sortedFiles) { sortedFiles.count { it.isTouched } }
   val playedCount = remember(sortedFiles) { sortedFiles.count { it.isPlayed } }
 
+  LaunchedEffect(touchedCount) {
+    if (touchedCount == 0 && playedFilter != FilePlayedFilter.ALL) {
+      playedFilter = FilePlayedFilter.ALL
+    }
+  }
+
   val filteredFiles = remember(sortedFiles, fileQuery, playedFilter) {
     val byQuery = filterTorrentFiles(sortedFiles, fileQuery)
     when (playedFilter) {
@@ -351,7 +357,7 @@ internal fun TorrentDetailContent(
         if (torrent.audioFiles.isNotEmpty()) {
           Spacer(Modifier.height(12.dp))
           val allWanted = torrent.audioFiles.all { it.isWanted || it.isDownloaded }
-          val resumeFile = sortedFiles.firstOrNull { it.savedPositionMs > 3000L } ?: sortedFiles.firstOrNull()
+          val resumeFile = pickResumeFile(sortedFiles)
           FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -363,8 +369,13 @@ internal fun TorrentDetailContent(
                 onClick = { onPlayFile(resumeFile, sortedFiles) },
               ) {
                 Text(
-                  if (resumeFile.savedPositionMs > 3000L) "Resume #${resumeFile.index + 1} · ${formatDuration(resumeFile.savedPositionMs)}"
-                  else "Play from start",
+                  when {
+                    !resumeFile.isPlayed && resumeFile.savedPositionMs > 3000L ->
+                      "Resume #${resumeFile.index + 1} · ${formatDuration(resumeFile.savedPositionMs)}"
+                    resumeFile != sortedFiles.firstOrNull() ->
+                      "Play #${resumeFile.index + 1}"
+                    else -> "Play from start"
+                  },
                   maxLines = 1,
                 )
               }
@@ -435,7 +446,7 @@ internal fun TorrentDetailContent(
           }
         }
 
-        if (touchedCount > 0) {
+        if (touchedCount > 0 || playedFilter != FilePlayedFilter.ALL) {
           item(key = "played-filter", contentType = "filter") {
             Row(
               modifier = Modifier.fillMaxWidth(),
@@ -511,12 +522,19 @@ internal fun TorrentDetailContent(
               verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
               Text(
-                "No files match \"${fileQuery.trim()}\".",
+                when {
+                  fileQuery.isNotBlank() -> "No files match \"${fileQuery.trim()}\"."
+                  playedFilter == FilePlayedFilter.UNPLAYED -> "All files in this book have been started or played."
+                  else -> "No played files in this book."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
               TextButton(
-                onClick = { fileQuery = "" },
+                onClick = {
+                  fileQuery = ""
+                  playedFilter = FilePlayedFilter.ALL
+                },
                 modifier = Modifier.testTag("torrent-file-search-reset"),
               ) {
                 Text("Clear filter")
@@ -726,6 +744,11 @@ internal fun TorrentDetailContent(
     )
   }
 }
+
+internal fun pickResumeFile(sortedFiles: List<AudioFile>): AudioFile? =
+  sortedFiles.firstOrNull { !it.isPlayed && it.savedPositionMs > 3000L }
+    ?: sortedFiles.firstOrNull { !it.isPlayed }
+    ?: sortedFiles.firstOrNull()
 
 private val FileRowShape = RoundedCornerShape(12.dp)
 private val DirBadgeShape = RoundedCornerShape(4.dp)

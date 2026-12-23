@@ -249,8 +249,16 @@ class AudioTorrentMediaService : MediaSessionService() {
   }
 
   private fun updateNotification() {
-    val notification = buildNotification()
+    val app = application as? AudioTorrentApp
+    val playback = app?.container?.playback
+    val rawPlayer = playback?.player
     val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+    if (rawPlayer?.mediaItemCount == 0 && playback.state.value.hasMedia != true) {
+      runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+      manager?.cancel(NOTIFICATION_ID)
+      return
+    }
+    val notification = buildNotification()
     manager?.notify(NOTIFICATION_ID, notification)
   }
 

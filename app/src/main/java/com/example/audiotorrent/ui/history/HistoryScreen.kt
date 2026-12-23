@@ -73,6 +73,8 @@ fun HistoryScreen(
 ) {
   var historyMap by remember { mutableStateOf<Map<HistoryDateGroup, List<HistoryEntry>>>(emptyMap()) }
   var showClearDialog by remember { mutableStateOf(false) }
+  var resumingEntryId by remember { mutableStateOf<Long?>(null) }
+  var resumeError by remember { mutableStateOf<String?>(null) }
   val scope = rememberCoroutineScope()
   val timeFormat = remember { SimpleDateFormat("h:mm a", Locale.getDefault()) }
 
@@ -175,11 +177,16 @@ fun HistoryScreen(
               entry = entry,
               timeString = timeFormat.format(Date(entry.playedAt)),
               onResume = {
+                if (resumingEntryId != null) return@HistoryCard
+                resumingEntryId = entry.id
                 scope.launch {
                   container.playback.requestPlayback(
                     infoHash = entry.infoHash,
                     fileIndex = entry.fileIndex,
-                  ).onSuccess { onOpenPlayer() }
+                  )
+                    .onSuccess { onOpenPlayer() }
+                    .onFailure { resumeError = it.message ?: "Couldn't resume this chapter." }
+                  resumingEntryId = null
                 }
               },
               onDelete = {
@@ -221,6 +228,17 @@ fun HistoryScreen(
         TextButton(onClick = { showClearDialog = false }) {
           Text("Cancel")
         }
+      },
+    )
+  }
+
+  resumeError?.let { message ->
+    AlertDialog(
+      onDismissRequest = { resumeError = null },
+      title = { Text("Playback error") },
+      text = { Text(message) },
+      confirmButton = {
+        TextButton(onClick = { resumeError = null }) { Text("OK") }
       },
     )
   }

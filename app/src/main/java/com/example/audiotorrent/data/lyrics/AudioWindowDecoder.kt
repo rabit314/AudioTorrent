@@ -18,9 +18,22 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
+
+interface BufferAwareMediaDataSource {
+  val waitingForBuffer: Boolean
+}
+
+class WaitingForAudioBufferException(
+  message: String = "Waiting for verified audio data. Playback can continue.",
+  cause: Throwable? = null,
+) : IOException(message, cause)
+
 fun interface ReadAlongAudioDecoder {
   suspend fun decode(track: ReadAlongTrack, startMs: Long, durationMs: Long): FloatArray
   fun release() {}
+  suspend fun releaseAndAwait() { release() }
 }
 
 class AudioWindowDecoder(
@@ -60,23 +73,28 @@ class AudioWindowDecoder(
 
   private val mutex = Mutex()
   private val idleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val sessionEpoch = AtomicLong(0L)
   private var session: DecoderSession? = null
   private var idleJob: Job? = null
 
   override suspend fun decode(track: ReadAlongTrack, startMs: Long, durationMs: Long): FloatArray = withContext(Dispatchers.IO) {
     require(durationMs in 1..30_000) { "Audio analysis windows must be bounded." }
-    idleJob?.cancel()
-    idleJob = null
     mutex.withLock {
+      idleJob?.cancel()
+      idleJob = null
+      sessionEpoch.incrementAndGet()
       val reusable = session?.takeIf { it.track == track }
       if (reusable != null) {
         try {
           val pcm = decodeWithSession(reusable, startMs, durationMs, reused = true)
-          scheduleIdleRelease()
+          scheduleIdleReleaseLocked()
           return@withLock pcm
         } catch (error: CancellationException) {
           closeSessionLocked()
           throw error
+        } catch (waiting: WaitingForAudioBufferException) {
+          closeSessionLocked()
+          throw waiting
         } catch (_: Throwable) {
           closeSessionLocked()
         }
@@ -88,7 +106,7 @@ class AudioWindowDecoder(
       session = fresh
       try {
         val pcm = decodeWithSession(fresh, startMs, durationMs, reused = false)
-        scheduleIdleRelease()
+        scheduleIdleReleaseLocked()
         pcm
       } catch (error: Throwable) {
         closeSessionLocked()
@@ -98,19 +116,43 @@ class AudioWindowDecoder(
   }
 
   override fun release() {
-    idleJob?.cancel()
-    idleJob = null
+    val epoch = sessionEpoch.incrementAndGet()
     idleScope.launch {
-      mutex.withLock { closeSessionLocked() }
+      mutex.withLock {
+        if (sessionEpoch.get() == epoch) {
+          idleJob?.cancel()
+          idleJob = null
+          closeSessionLocked()
+        }
+      }
     }
   }
 
-  private fun scheduleIdleRelease() {
+  override suspend fun releaseAndAwait() {
+    val epoch = sessionEpoch.incrementAndGet()
+    withContext(Dispatchers.IO) {
+      mutex.withLock {
+        if (sessionEpoch.get() == epoch) {
+          idleJob?.cancel()
+          idleJob = null
+          closeSessionLocked()
+        }
+      }
+    }
+  }
+
+  private fun scheduleIdleReleaseLocked() {
     idleJob?.cancel()
+    idleJob = null
     if (idleMillis <= 0L) return
+    val epoch = sessionEpoch.get()
     idleJob = idleScope.launch {
       delay(idleMillis)
-      mutex.withLock { closeSessionLocked() }
+      mutex.withLock {
+        if (sessionEpoch.get() == epoch) {
+          closeSessionLocked()
+        }
+      }
     }
   }
 
@@ -141,12 +183,14 @@ class AudioWindowDecoder(
       android.util.Log.d("ReadAlongPerf", "decodeOpenMs=$setupMs rate=$rate channels=$channels")
       return DecoderSession(track, extractor, decoder, source, rate, channels, AudioFormat.ENCODING_PCM_16BIT)
     } catch (error: Throwable) {
+      val bufferWait = (source as? BufferAwareMediaDataSource)?.waitingForBuffer == true
       codec?.let {
         runCatching { it.stop() }
         runCatching { it.release() }
       }
       runCatching { extractor.release() }
       runCatching { source.close() }
+      if (bufferWait) throw WaitingForAudioBufferException(cause = error)
       throw error
     }
   }
@@ -185,6 +229,9 @@ class AudioWindowDecoder(
       active.resetCursor()
       if (reused) decoder.flush()
       extractor.seekTo(startMs * 1000, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+      if ((active.source as? BufferAwareMediaDataSource)?.waitingForBuffer == true) {
+        throw WaitingForAudioBufferException()
+      }
       startNextUs = startMs * 1000.0
     }
 
@@ -220,6 +267,9 @@ class AudioWindowDecoder(
           readNs += System.nanoTime() - reading
           val timeUs = extractor.sampleTime
           if (size < 0) {
+            if ((active.source as? BufferAwareMediaDataSource)?.waitingForBuffer == true) {
+              throw WaitingForAudioBufferException()
+            }
             decoder.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             inputEnded = true
             break
@@ -266,6 +316,9 @@ class AudioWindowDecoder(
       }
     }
 
+    if ((active.source as? BufferAwareMediaDataSource)?.waitingForBuffer == true) {
+      throw WaitingForAudioBufferException()
+    }
     val decodedCount = resampler.size
     val returnedFromCodec = minOf(decodedCount, neededFromCodec)
     val totalReturned = prefixCount + returnedFromCodec

@@ -69,11 +69,14 @@ class TorrentEngine(
 
   private val handles = ConcurrentHashMap<String, TorrentHandle>()
   private val fileMetaCache = ConcurrentHashMap<String, List<CachedFileMeta>>()
+  private val prevRawDoneByHash = ConcurrentHashMap<String, Long>()
+  private val inspectingMagnets = ConcurrentHashMap.newKeySet<String>()
   private val removedHashes = ConcurrentHashMap.newKeySet<String>()
   private val errors = ConcurrentHashMap<String, String>()
   private val coverCache = ConcurrentHashMap<String, String>()
   private val ready = AtomicBoolean(false)
   private val stateDirty = AtomicBoolean(true)
+  private val fileListDirty = AtomicBoolean(true)
   private val refreshSignals = Channel<Unit>(Channel.CONFLATED)
   private val addLock = Mutex()
   private val streamLock = Mutex()
@@ -189,6 +192,7 @@ class TorrentEngine(
                     addedAt = st.addedAt,
                     magnetUri = st.magnetUri,
                     torrentBytes = bytes,
+                    coverUrl = st.coverUrl,
                   )
                 )
                 addTorrentInfo(info)
@@ -233,13 +237,15 @@ class TorrentEngine(
     titleHint: String? = null,
     sourceLabel: String = "Magnet link",
   ): Result<com.example.audiotorrent.data.TorrentPreview> = withContext(Dispatchers.IO) {
-    addLock.withLock {
-      runCatching {
-        ensureReady()
-        val trimmed = uri.trim()
-        require(trimmed.startsWith("magnet:", ignoreCase = true)) {
-          "That doesn't look like a magnet link."
-        }
+    runCatching {
+      ensureReady()
+      val trimmed = uri.trim()
+      require(trimmed.startsWith("magnet:", ignoreCase = true)) {
+        "That doesn't look like a magnet link."
+      }
+      val inspectHash = extractMagnetInfoHash(trimmed)
+      if (inspectHash != null) inspectingMagnets.add(inspectHash)
+      try {
         val bytes =
           session.fetchMagnet(trimmed, MAGNET_TIMEOUT_SECONDS, magnetTempDir)
             ?: error("Couldn't fetch metadata. The swarm may be empty or the link may be dead.")
@@ -252,6 +258,8 @@ class TorrentEngine(
           titleHint = titleHint,
           magnetUri = trimmed,
         )
+      } finally {
+        if (inspectHash != null) inspectingMagnets.remove(inspectHash)
       }
     }
   }
@@ -327,6 +335,7 @@ class TorrentEngine(
   }
 
   fun notifyPlaybackStateChanged() {
+    fileListDirty.set(true)
     stateDirty.set(true)
     scope.launch { refresh(logStats = false) }
   }
@@ -395,6 +404,8 @@ class TorrentEngine(
     val hash = info.infoHash().toHex()
     removedHashes.remove(hash)
     fileMetaCache.remove(hash)
+    prevRawDoneByHash.remove(hash)
+    fileListDirty.set(true)
     stateDirty.set(true)
     val existing = getLiveHandle(hash)
     if (existing != null && existing.isValid) {
@@ -553,9 +564,11 @@ class TorrentEngine(
       } else null
     }
     if (active != null) {
-      return@withContext object : android.media.MediaDataSource() {
+      return@withContext object : android.media.MediaDataSource(), com.example.audiotorrent.data.lyrics.BufferAwareMediaDataSource {
         private val input = RandomAccessFile(active.file, "r")
         private var closed = false
+        @Volatile override var waitingForBuffer: Boolean = false
+          private set
         @Synchronized override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
           if (closed || active.isClosed) throw java.io.IOException("Audio analysis was cancelled.")
           if (position >= active.fileSize) return -1
@@ -565,7 +578,10 @@ class TorrentEngine(
             kotlinx.coroutines.runBlocking { active.awaitRange(position, position + count - 1, 2_000) }
             input.seek(position); input.readFully(buffer, offset, count)
             return count
-          } catch (error: Exception) { throw java.io.IOException("Waiting for verified audio data. Playback can continue.", error) }
+          } catch (error: Exception) {
+            if (!closed && !active.isClosed) waitingForBuffer = true
+            throw java.io.IOException("Waiting for verified audio data. Playback can continue.", error)
+          }
         }
         override fun getSize() = active.fileSize
         @Synchronized override fun close() {
@@ -653,8 +669,10 @@ class TorrentEngine(
       return
     }
     val handle = getLiveHandle(hash) ?: return
-    handle.filePriority(fileIndex, if (wanted) Priority.DEFAULT else Priority.IGNORE)
     database.saveFileWanted(hash, fileIndex, wanted)
+    // Preserve TOP_PRIORITY on the currently playing stream so offline toggles never stall or kill playback.
+    handle.filePriority(fileIndex, calculateEffectivePriority(hash, fileIndex))
+    fileListDirty.set(true)
     stateDirty.set(true)
     refresh(logStats = true)
   }
@@ -671,10 +689,11 @@ class TorrentEngine(
     for (i in 0 until count) {
       val isAudio = isAudioFile(info.files().filePath(i))
       if (isAudio && (catalogIndices == null || i in catalogIndices)) {
-        handle.filePriority(i, if (wanted) Priority.DEFAULT else Priority.IGNORE)
         database.saveFileWanted(hash, i, wanted)
+        handle.filePriority(i, calculateEffectivePriority(hash, i))
       }
     }
+    fileListDirty.set(true)
     stateDirty.set(true)
     refresh(logStats = true)
   }
@@ -769,6 +788,8 @@ class TorrentEngine(
             runCatching { handle.resume() }
           }
         }
+        prevRawDoneByHash.remove(hash)
+        fileListDirty.set(true)
         stateDirty.set(true)
         refresh(logStats = true)
         freedBytes
@@ -786,6 +807,7 @@ class TorrentEngine(
         synchronized(metadataLock) {
           removedHashes.add(hash)
           fileMetaCache.remove(hash)
+          prevRawDoneByHash.remove(hash)
           val handle = handles.remove(hash)
           val info = handle?.let { runCatching { it.torrentFile() }.getOrNull() }
           val savePath = handle?.let { runCatching { it.savePath() }.getOrNull() }
@@ -844,6 +866,7 @@ class TorrentEngine(
 
   private fun refresh(logStats: Boolean = false): Unit = synchronized(metadataLock) {
     if (stopping) return
+    val forceFileRefresh = fileListDirty.getAndSet(false)
     val previousByHash = _torrents.value.associateBy { it.infoHash }
     val list = ArrayList<TorrentUi>(handles.size)
     val currentHashes = HashSet(handles.keys)
@@ -856,9 +879,24 @@ class TorrentEngine(
         val prev = previousByHash[hash]
         val status = handle.status(true)
         val info = handle.torrentFile()
-        val freshFiles = if (info != null) readFiles(hash, handle, info) else emptyList()
-        val files = if (prev != null && prev.files == freshFiles) prev.files else freshFiles
+        val rawDone = status.totalDone()
+        val state = stateLabel(status.state())
         val catalogBook = catalogMetadata.book(hash)
+        val canReusePrevFiles = !forceFileRefresh &&
+          prev != null &&
+          prev.hasMetadata &&
+          info != null &&
+          prev.files.isNotEmpty() &&
+          prev.state == state &&
+          prev.catalogBook == catalogBook &&
+          prevRawDoneByHash[hash] == rawDone
+        val files = if (canReusePrevFiles) {
+          prev.files
+        } else {
+          val freshFiles = if (info != null) readFiles(hash, handle, info) else emptyList()
+          prevRawDoneByHash[hash] = rawDone
+          if (prev != null && prev.files == freshFiles) prev.files else freshFiles
+        }
         val chapterIndices = catalogBook?.chapters?.map { it.fileIndex }?.toSet()
         val selectedFiles = if (chapterIndices != null) files.filter { it.index in chapterIndices } else emptyList()
         val catalogTotal = selectedFiles.sumOf { it.size }
@@ -871,10 +909,9 @@ class TorrentEngine(
         val peers = status.numPeers()
         val seeds = status.numSeeds()
         val downRate = status.downloadRate().toLong()
-        val state = stateLabel(status.state())
         val progress = if (catalogTotal > 0) (catalogDone.toFloat() / catalogTotal).coerceIn(0f, 1f) else status.progress().coerceIn(0f, 1f)
         val totalBytes = if (catalogBook != null) catalogTotal else info?.totalSize() ?: status.total()
-        val doneBytes = if (catalogBook != null) catalogDone else status.totalDone()
+        val doneBytes = if (catalogBook != null) catalogDone else rawDone
         val hasMetadata = info != null
         val error = errors[hash]
         val coverUrl = coverCache[hash] ?: database.getTorrent(hash)?.coverUrl?.also { coverCache[hash] = it }
@@ -1010,19 +1047,24 @@ class TorrentEngine(
           AlertType.ADD_TORRENT -> {
             val alertHandle = (alert as? TorrentAlert<*>)?.handle() ?: return
             val sha1 = runCatching { alertHandle.infoHash() }.getOrNull() ?: return
-            val hash = sha1.toHex()
+            val hash = sha1.toHex().lowercase()
             if (hash in removedHashes) return
+            if (hash in inspectingMagnets && !handles.containsKey(hash)) return
             val live = runCatching { session.find(sha1) }.getOrNull()
             if (live != null && live.isValid) {
               handles[hash] = live
+              fileListDirty.set(true)
             }
           }
           AlertType.METADATA_RECEIVED -> {
             val handle = (alert as? MetadataReceivedAlert)?.handle()
             if (handle != null && handle.isValid) {
-              val hash = handle.infoHash().toHex()
+              val hash = handle.infoHash().toHex().lowercase()
               if (hash in removedHashes) return
+              if (hash in inspectingMagnets && !handles.containsKey(hash)) return
               fileMetaCache.remove(hash)
+              prevRawDoneByHash.remove(hash)
+              fileListDirty.set(true)
               val info = handle.torrentFile()
               if (info != null) {
                 database.updateTorrentName(hash, info.name())
@@ -1031,16 +1073,29 @@ class TorrentEngine(
           }
           AlertType.METADATA_FAILED -> {
             val handle = (alert as? TorrentAlert<*>)?.handle()
-            if (handle != null) errors[handle.infoHash().toHex()] = "Metadata download failed."
+            if (handle != null) {
+              val hash = handle.infoHash().toHex().lowercase()
+              if (hash in inspectingMagnets && !handles.containsKey(hash)) return
+              errors[hash] = "Metadata download failed."
+            }
           }
           AlertType.TORRENT_CHECKED -> {
             val handle = (alert as? TorrentAlert<*>)?.handle()
-            if (handle != null) errors.remove(handle.infoHash().toHex())
+            if (handle != null) {
+              val hash = handle.infoHash().toHex().lowercase()
+              errors.remove(hash)
+              prevRawDoneByHash.remove(hash)
+              fileListDirty.set(true)
+            }
           }
           AlertType.TORRENT_ERROR,
           AlertType.FILE_ERROR -> {
             val handle = (alert as? TorrentAlert<*>)?.handle()
-            if (handle != null) errors[handle.infoHash().toHex()] = alert.message()
+            if (handle != null) {
+              val hash = handle.infoHash().toHex().lowercase()
+              if (hash in inspectingMagnets && !handles.containsKey(hash)) return
+              errors[hash] = alert.message()
+            }
           }
           else -> Unit
         }
@@ -1052,10 +1107,40 @@ class TorrentEngine(
     }
   }
 
-  private companion object {
-    const val TAG = "AudioTorrentEngine"
-    const val SESSION_KEY = "__session__"
-    const val MAGNET_TIMEOUT_SECONDS = 45
-    const val MIN_FREE_DISK_BUFFER_BYTES = 500L * 1024 * 1024
+  internal companion object {
+    private const val TAG = "AudioTorrentEngine"
+    private const val SESSION_KEY = "__session__"
+    private const val MAGNET_TIMEOUT_SECONDS = 45
+    private const val MIN_FREE_DISK_BUFFER_BYTES = 500L * 1024 * 1024
+    private val BTIH_HEX_REGEX = Regex("(?i)xt=urn:btih:([a-f0-9]{40})(?:&|$)")
+    private val BTIH_BASE32_REGEX = Regex("(?i)xt=urn:btih:([a-z2-7]{32})(?:&|$)")
+
+    internal fun extractMagnetInfoHash(uri: String): String? {
+      BTIH_HEX_REGEX.find(uri)?.let { return it.groupValues[1].lowercase() }
+      val b32 = BTIH_BASE32_REGEX.find(uri)?.groupValues?.get(1)?.uppercase() ?: return null
+      val bytes = decodeBase32(b32) ?: return null
+      if (bytes.size != 20) return null
+      return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun decodeBase32(input: String): ByteArray? {
+      val out = java.io.ByteArrayOutputStream(20)
+      var buffer = 0
+      var bitsLeft = 0
+      for (ch in input) {
+        val value = when (ch) {
+          in 'A'..'Z' -> ch - 'A'
+          in '2'..'7' -> ch - '2' + 26
+          else -> return null
+        }
+        buffer = (buffer shl 5) or value
+        bitsLeft += 5
+        if (bitsLeft >= 8) {
+          bitsLeft -= 8
+          out.write((buffer ushr bitsLeft) and 0xFF)
+        }
+      }
+      return out.toByteArray()
+    }
   }
 }

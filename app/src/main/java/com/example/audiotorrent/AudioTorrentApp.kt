@@ -157,13 +157,17 @@ class AppContainer(context: Context) {
   }
 
   fun setFilePlayed(infoHash: String, fileIndex: Int, played: Boolean, durationMs: Long = 0L) {
+    if (!played) {
+      playback.onFileMarkedUnplayed(infoHash, fileIndex)
+    }
     appScope.launch(Dispatchers.IO) {
-      database.setFilePlayed(infoHash, fileIndex, played, durationMs)
+      database.setFilePlayed(infoHash, fileIndex, played, durationMs, preserveOrder = true)
       if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
         directEngine.notifyPlaybackStateChanged()
       } else {
         engine.notifyPlaybackStateChanged()
       }
+      playback.notifyHistoryChanged()
     }
   }
 
@@ -186,6 +190,7 @@ class AppContainer(context: Context) {
     } else {
       engine.removeTorrent(id, deleteFiles)
     }
+    playback.notifyHistoryChanged()
   }
 
   suspend fun deleteLocalFiles(id: String, fileIndices: Set<Int>): Result<Long> {

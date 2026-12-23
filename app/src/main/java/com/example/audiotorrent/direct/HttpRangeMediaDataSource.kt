@@ -24,6 +24,7 @@ class HttpRangeMediaDataSource(
   private val maxCachedBlocks: Int = DEFAULT_MAX_BLOCKS,
 ) : MediaDataSource() {
 
+  private val callLock = Any()
   @Volatile private var closed = false
   @Volatile private var totalSize: Long = if (knownSize > 0L) knownSize else -1L
   @Volatile private var activeCall: Call? = null
@@ -70,18 +71,35 @@ class HttpRangeMediaDataSource(
   }
 
   override fun close() {
-    closed = true
-    activeCall?.cancel()
-    activeCall = null
+    val toCancel = synchronized(callLock) {
+      closed = true
+      val current = activeCall
+      activeCall = null
+      current
+    }
+    toCancel?.cancel()
     synchronized(this) {
       cache.clear()
     }
   }
 
+  private fun startCall(req: Request): Call {
+    val call = client.newCall(req)
+    synchronized(callLock) {
+      if (closed) throw IOException("Audio analysis was cancelled.")
+      activeCall = call
+    }
+    return call
+  }
+
+  private fun finishCall(call: Call) {
+    synchronized(callLock) {
+      if (activeCall === call) activeCall = null
+    }
+  }
+
   private fun probeTotalSize(): Long {
-    val headReq = requestBuilder().head().build()
-    val headCall = client.newCall(headReq)
-    activeCall = headCall
+    val headCall = startCall(requestBuilder().head().build())
     try {
       headCall.execute().use { res ->
         val len = res.header("Content-Length")?.toLongOrNull()
@@ -90,13 +108,11 @@ class HttpRangeMediaDataSource(
     } catch (_: IOException) {
       if (closed) throw IOException("Audio analysis was cancelled.")
     } finally {
-      if (activeCall === headCall) activeCall = null
+      finishCall(headCall)
     }
 
     // Fallback: 1-byte range probe to parse `Content-Range: bytes 0-0/<total>`.
-    val probeReq = requestBuilder().header("Range", "bytes=0-0").get().build()
-    val probeCall = client.newCall(probeReq)
-    activeCall = probeCall
+    val probeCall = startCall(requestBuilder().header("Range", "bytes=0-0").get().build())
     try {
       probeCall.execute().use { res ->
         if (!res.isSuccessful) throw IOException("Remote audio host returned HTTP ${res.code}.")
@@ -107,7 +123,7 @@ class HttpRangeMediaDataSource(
         throw IOException("Remote audio host did not report file size.")
       }
     } finally {
-      if (activeCall === probeCall) activeCall = null
+      finishCall(probeCall)
     }
   }
 
@@ -115,9 +131,7 @@ class HttpRangeMediaDataSource(
     val start = blockIndex * blockSize
     val end = minOf(start + blockSize - 1L, fileSize - 1L)
     val expectedLen = (end - start + 1L).toInt()
-    val req = requestBuilder().header("Range", "bytes=$start-$end").get().build()
-    val call = client.newCall(req)
-    activeCall = call
+    val call = startCall(requestBuilder().header("Range", "bytes=$start-$end").get().build())
     try {
       call.execute().use { res ->
         if (res.code != 206 && !(res.code == 200 && start == 0L)) {
@@ -139,7 +153,7 @@ class HttpRangeMediaDataSource(
         return bytes
       }
     } finally {
-      if (activeCall === call) activeCall = null
+      finishCall(call)
     }
   }
 

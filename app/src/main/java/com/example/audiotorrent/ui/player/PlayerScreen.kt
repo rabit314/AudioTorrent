@@ -210,7 +210,7 @@ fun PlayerScreen(container: AppContainer, onBack: () -> Unit, modifier: Modifier
               items(bookmarks, key = { it.id }) { bm ->
                 Card(
                   modifier = Modifier.fillMaxWidth().clickable {
-                    if (state.infoHash == bm.infoHash && state.fileIndex == bm.fileIndex) {
+                    if (container.playback.isLoadedInPlayer(bm.infoHash, bm.fileIndex)) {
                       container.playback.seekTo(bm.positionMs)
                     } else {
                       coroutineScope.launch {

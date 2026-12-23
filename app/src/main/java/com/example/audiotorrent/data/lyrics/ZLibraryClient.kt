@@ -64,8 +64,7 @@ class ZLibraryClient(
       renderedHtml
     } else null
 
-    val url = edition.downloadUrl ?: run {
-      val pageHtml = html ?: page(edition.url).first
+    fun extractDownloadUrl(pageHtml: String): String? {
       val doc = Jsoup.parse(pageHtml, edition.url)
       val link = doc.select("a[href]").firstOrNull { element ->
         val href = element.attr("href")
@@ -74,11 +73,23 @@ class ZLibraryClient(
             dl.endsWith(".epub", true) || dl.endsWith(".pdf", true) || dl.endsWith(".txt", true) || dl.endsWith(".fb2", true)
           }) &&
           !element.text().contains("send to", true)
-      } ?: run {
-        if (needsAccess(200, pageHtml)) throw SiteAccessRequired(edition.url)
+      }
+      return link?.absUrl("href")?.takeIf { it.isNotBlank() }
+    }
+
+    val url = if (html != null) {
+      extractDownloadUrl(html) ?: edition.downloadUrl ?: run {
+        if (needsAccess(200, html)) throw SiteAccessRequired(edition.url)
         throw SiteAccessRequired(edition.url, "Open Z-Library in the in-app browser to verify or sign in to download.")
       }
-      link.absUrl("href")
+    } else {
+      edition.downloadUrl ?: run {
+        val pageHtml = page(edition.url).first
+        extractDownloadUrl(pageHtml) ?: run {
+          if (needsAccess(200, pageHtml)) throw SiteAccessRequired(edition.url)
+          throw SiteAccessRequired(edition.url, "Open Z-Library in the in-app browser to verify or sign in to download.")
+        }
+      }
     }
     return CatalogHttpHelpers.downloadBinaryFile(
       client = client,
@@ -96,7 +107,7 @@ class ZLibraryClient(
     validateUrl(url)
     client.newCall(CatalogHttpHelpers.browserRequest(url, referer, USER_AGENT)).execute().use { response ->
       val body = response.body ?: throw IOException("Z-Library returned an empty response.")
-      val html = body.byteStream().use { BookImport.read(it, 4 * 1024 * 1024) }.toString(Charsets.UTF_8)
+      val html = body.byteStream().use { CatalogHttpHelpers.readOrEmpty(it, 4 * 1024 * 1024) }.toString(Charsets.UTF_8)
       val finalUrl = response.request.url.toString()
       if (needsAccess(response.code, html)) {
         throw SiteAccessRequired(finalUrl, "Z-Library needs a browser check or sign-in in the in-app browser.")
@@ -140,7 +151,15 @@ class ZLibraryClient(
       if (code == 200 && hasContentCards) return false
       if (CatalogHttpHelpers.isChallengeHtml(code, html)) return true
       val bodyText = doc.body().text().lowercase(Locale.ROOT)
-      val loginWall = doc.selectFirst("input[type=password]") != null ||
+      val hasVisiblePassword = CatalogHttpHelpers.hasVisiblePasswordInput(doc)
+      val hasExplicitNoResults = bodyText.contains("nothing found") ||
+        bodyText.contains("no books found") ||
+        bodyText.contains("no matches found") ||
+        bodyText.contains("no results found")
+      if (code == 200 && hasExplicitNoResults && !hasVisiblePassword && !bodyText.contains("daily limit")) {
+        return false
+      }
+      val loginWall = hasVisiblePassword ||
         (doc.selectFirst("a[href*=/login], form[action*=/login]") != null &&
           (bodyText.contains("sign in") || bodyText.contains("log in") || bodyText.contains("daily limit")))
       return loginWall

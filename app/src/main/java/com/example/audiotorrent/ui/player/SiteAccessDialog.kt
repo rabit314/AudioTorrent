@@ -44,16 +44,19 @@ fun SiteAccessDialog(
   var loading by remember { mutableStateOf(true) }
   var canGoBack by remember { mutableStateOf(false) }
   var completed by remember { mutableStateOf(false) }
+  var disposed by remember { mutableStateOf(false) }
+  var probeInFlight by remember { mutableStateOf(false) }
   var autoNavigatedTarget by remember { mutableStateOf(false) }
   var lastProbeSignature by remember { mutableStateOf<String?>(null) }
   var stableProbeHits by remember { mutableIntStateOf(0) }
   val ready by rememberUpdatedState(onReady)
 
   fun finish(view: WebView, resolvedOverride: String? = null) {
-    if (completed) return
+    if (completed || disposed) return
     completed = true
     CookieManager.getInstance().flush()
     view.evaluateJavascript("document.documentElement ? document.documentElement.outerHTML : ''") { value ->
+      if (disposed) return@evaluateJavascript
       val html = runCatching {
         val parsed = org.json.JSONArray("[$value]")
         if (parsed.isNull(0)) "" else parsed.getString(0)
@@ -63,8 +66,9 @@ fun SiteAccessDialog(
   }
 
   fun probeDom(view: WebView) {
-    if (completed) return
+    if (completed || disposed || probeInFlight) return
     val currentUrl = view.url ?: return
+    probeInFlight = true
     val currentHost = runCatching { currentUrl.toHttpUrl().host }.getOrDefault("")
     val isWeLib = WeLibClient.isAllowedHost(currentHost)
     val isZLib = ZLibraryClient.isAllowedHost(currentHost)
@@ -73,7 +77,7 @@ fun SiteAccessDialog(
     val js = """
       JSON.stringify([
         document.title || '',
-        Boolean(document.querySelector('input[type=password]')),
+        Array.from(document.querySelectorAll('input[type=password]')).some(function(el) { return el.offsetParent !== null; }),
         Boolean(document.querySelector('z-bookcard, .resItemBox, .bookRow, a[href*="/dl/"], a[href*="/download/"], #tablelibgen a[href*="ads.php"], a[href*="get.php"], #aarecord-list .book-card a[href*="/md5/"], .book-list .book-card a[href*="/md5/"]')),
         Boolean(/no (books|matches|results)|nothing found/i.test((document.body && document.body.innerText) || '')),
         Boolean(document.querySelector('#md5-panel-downloads, a[href*="/slow_download/"], a[href*="/fast_download/"]')),
@@ -96,7 +100,8 @@ fun SiteAccessDialog(
     """.trimIndent()
 
     view.evaluateJavascript(js) { raw ->
-      if (completed) return@evaluateJavascript
+      probeInFlight = false
+      if (completed || disposed) return@evaluateJavascript
       val probe = runCatching {
         val unquoted = org.json.JSONArray("[$raw]")
         if (unquoted.isNull(0)) return@runCatching SiteProbe("", false, false, false, false, "", 0)
@@ -203,9 +208,10 @@ fun SiteAccessDialog(
 
   DisposableEffect(Unit) {
     onDispose {
+      disposed = true
       webView?.stopLoading()
-      webView?.pauseTimers()
       webView?.destroy()
+      webView = null
     }
   }
 
@@ -261,11 +267,11 @@ fun SiteAccessDialog(
             }
             webChromeClient = object : WebChromeClient() {
               override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                if (!completed && newProgress < 100) loading = true
+                if (!completed && !disposed && newProgress < 100) loading = true
               }
             }
             setDownloadListener { downloadUrl, userAgent, contentDisposition, mimeType, _ ->
-              if (!completed && runCatching { CatalogHttpHelpers.validateHttpsUrl(downloadUrl) }.isSuccess) {
+              if (!completed && !disposed && runCatching { CatalogHttpHelpers.validateHttpsUrl(downloadUrl) }.isSuccess) {
                 CookieManager.getInstance().flush()
                 completed = true
                 val referer = webView?.url ?: url
@@ -293,6 +299,7 @@ fun SiteAccessDialog(
               }
 
               override fun onPageFinished(view: WebView, loadedUrl: String) {
+                if (disposed) return
                 canGoBack = view.canGoBack()
                 probeDom(view)
               }

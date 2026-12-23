@@ -33,13 +33,14 @@ class LibriVoxClient(private val http: PublicCatalogHttp = PublicCatalogHttp(set
       val raw = results.flatMap { it.getOrNull()?.books.orEmpty() }
       var books = raw.distinctBy { it.providerId }.filter { matches(it, query) }
       var more = results.any { it.getOrNull()?.hasMore == true }
+      var fallbackResults: List<Result<AudioCatalogPage>> = emptyList()
       if (books.isEmpty() && query.trim().contains(' ')) {
         val fallbackTokens = words(query)
           .filter { it.length >= 2 && it !in STOPWORDS }
           .sortedByDescending { it.length }
           .take(2)
         if (fallbackTokens.isNotEmpty()) {
-          val fallbackResults = fallbackTokens.flatMap { token ->
+          fallbackResults = fallbackTokens.flatMap { token ->
             listOf(
               async { result("title", token) },
               async { result("author", token) },
@@ -51,7 +52,7 @@ class LibriVoxClient(private val http: PublicCatalogHttp = PublicCatalogHttp(set
           more = more || fallbackResults.any { it.getOrNull()?.hasMore == true }
         }
       }
-      if (books.isEmpty()) results.firstOrNull { it.isFailure }?.getOrThrow()
+      if (books.isEmpty()) (results + fallbackResults).firstOrNull { it.isFailure }?.getOrThrow()
       AudioCatalogPage(books, more)
     }
   }
@@ -74,9 +75,7 @@ class LibriVoxClient(private val http: PublicCatalogHttp = PublicCatalogHttp(set
     val archive = http.validate(archiveLink)
     val parsed = archive.toHttpUrl()
     require(parsed.host == "archive.org" || parsed.host == "www.archive.org") { "Unsupported archive item." }
-    val segments = parsed.pathSegments
-    val id = segments.getOrNull(segments.indexOfFirst { it in setOf("details", "download", "compress") } + 1)
-      ?.takeIf { it.matches(Regex("[A-Za-z0-9_.-]+")) } ?: throw IOException("No Archive recording was linked.")
+    val id = extractArchiveIdentifier(parsed) ?: throw IOException("No Archive recording was linked.")
     coroutineContext.ensureActive()
     val metadata = JSONObject(http.textAsync("https://archive.org/metadata/$id"))
     val files = metadata.optJSONArray("files") ?: throw IOException("The Archive file list is unavailable.")
@@ -97,6 +96,12 @@ class LibriVoxClient(private val http: PublicCatalogHttp = PublicCatalogHttp(set
   companion object {
     const val BASE = "https://librivox.org/api/feed"
     const val PAGE_SIZE = 25
+    internal fun extractArchiveIdentifier(parsed: okhttp3.HttpUrl): String? {
+      val segments = parsed.pathSegments
+      val markerIdx = segments.indexOfFirst { it in setOf("details", "download", "compress") }
+      if (markerIdx < 0) return null
+      return segments.getOrNull(markerIdx + 1)?.takeIf { it.matches(Regex("[A-Za-z0-9_.-]+")) }
+    }
     fun archiveWebSeeds(metadata: JSONObject, id: String): List<String> {
       val directory = metadata.optString("dir")
       if (!directory.matches(Regex("/\\d+/items/${Regex.escape(id)}"))) return emptyList()

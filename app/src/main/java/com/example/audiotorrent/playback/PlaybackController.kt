@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -127,6 +128,18 @@ class PlaybackController(
   val metaState: StateFlow<PlaybackUi> = _metaState.asStateFlow()
   private val _progress = MutableStateFlow(PlaybackProgress())
   val progress: StateFlow<PlaybackProgress> = _progress.asStateFlow()
+  private val _historyRevision = MutableStateFlow(0L)
+  val historyRevision: StateFlow<Long> = _historyRevision.asStateFlow()
+
+  fun notifyHistoryChanged() {
+    _historyRevision.update { it + 1L }
+  }
+
+  fun isLoadedInPlayer(infoHash: String?, fileIndex: Int): Boolean =
+    infoHash != null &&
+      player.mediaItemCount > 0 &&
+      currentInfoHash == infoHash &&
+      currentFileIndex == fileIndex
 
   private fun emitState(next: PlaybackUi) {
     _state.value = next
@@ -337,7 +350,7 @@ class PlaybackController(
     val hash = currentInfoHash ?: return
     val fileIdx = currentFileIndex
     val title = currentTitle.ifBlank { "Chapter ${fileIdx + 1}" }
-    val pos = player.currentPosition
+    val pos = (if (player.mediaItemCount > 0) player.currentPosition else _state.value.positionMs).coerceAtLeast(0L)
     scope.launch(Dispatchers.IO) {
       database.addBookmark(
         BookmarkEntry(
@@ -374,7 +387,8 @@ class PlaybackController(
   }
 
   fun playPrevious() {
-    if (player.currentPosition > 3000L) {
+    val curPos = if (player.mediaItemCount > 0) player.currentPosition else _state.value.positionMs
+    if (curPos > 3000L) {
       seekTo(0L)
       return
     }
@@ -660,6 +674,25 @@ class PlaybackController(
 
   fun seekTo(positionMs: Long) {
     readAlong.playbackDiscontinuity()
+    if (player.mediaItemCount == 0 && currentInfoHash != null && currentFileIndex >= 0) {
+      val hash = currentInfoHash!!
+      val index = currentFileIndex
+      val dur = _state.value.durationMs
+      val max = if (dur > 0L) dur else positionMs.coerceAtLeast(0L)
+      val clamped = positionMs.coerceIn(0L, max)
+      emitState(_state.value.copy(positionMs = clamped))
+      val chapterName = currentTitle.ifBlank { "Chapter ${index + 1}" }
+      scope.launch(dbWriteDispatcher) {
+        runCatching {
+          database.savePlaybackPosition(hash, index, clamped, dur)
+          database.recordPlaybackHistory(hash, index, chapterName, clamped, dur)
+          onPlaybackProgressPersisted?.invoke(hash)
+          notifyHistoryChanged()
+        }
+      }
+      syncReadAlongSnapshot()
+      return
+    }
     val duration = player.duration
     val max = if (duration > 0 && duration != C.TIME_UNSET) duration else positionMs
     player.seekTo(positionMs.coerceIn(0L, max))
@@ -668,14 +701,27 @@ class PlaybackController(
   }
 
   fun seekBy(offsetMs: Long) {
-    readAlong.playbackDiscontinuity()
-    val cur = player.currentPosition
-    val duration = player.duration
+    val cur = if (player.mediaItemCount > 0) player.currentPosition else _state.value.positionMs
+    val duration = if (player.mediaItemCount > 0) player.duration else _state.value.durationMs
     val max = if (duration > 0 && duration != C.TIME_UNSET) duration else Long.MAX_VALUE
     val target = (cur + offsetMs).coerceIn(0L, max)
-    player.seekTo(target)
-    publish()
-    syncReadAlongSnapshot()
+    seekTo(target)
+  }
+
+  fun onFileMarkedUnplayed(infoHash: String, fileIndex: Int) {
+    scope.launch(Dispatchers.Main.immediate) {
+      if (currentInfoHash == infoHash && currentFileIndex == fileIndex) {
+        if (player.mediaItemCount > 0) {
+          // Rewind before pausing so onIsPlayingChanged(false) sees pos == 0L and does not re-save stale progress.
+          player.seekTo(0L)
+          player.pause()
+          publish()
+        } else {
+          emitState(_state.value.copy(positionMs = 0L, isPlaying = false))
+        }
+        syncReadAlongSnapshot()
+      }
+    }
   }
 
   fun toggleVoiceBoost(): Boolean {
@@ -752,7 +798,7 @@ class PlaybackController(
     val savedDur = if (rawDur > 0L && rawDur != C.TIME_UNSET) rawDur else _state.value.durationMs
     player.stop()
     player.clearMediaItems()
-    readAlong.releaseAudioDecoder()
+    readAlong.releaseAudioDecoderAndAwait()
     lastError = null
     emitState(
       _state.value.copy(
@@ -774,7 +820,7 @@ class PlaybackController(
     if (index < 0) return
     val duration = player.duration
     val durationMs = if (duration > 0 && duration != C.TIME_UNSET) duration else player.currentPosition.coerceAtLeast(0L)
-    val fileName = currentSubtitle.ifBlank { "Chapter ${index + 1}" }
+    val fileName = currentTitle.ifBlank { "Chapter ${index + 1}" }
     scope.launch(dbWriteDispatcher) {
       runCatching {
         database.setFilePlayed(hash, index, played = true, durationMs = durationMs)
@@ -782,6 +828,7 @@ class PlaybackController(
           database.recordPlaybackHistory(hash, index, fileName, durationMs, durationMs)
         }
         onPlaybackProgressPersisted?.invoke(hash)
+        notifyHistoryChanged()
       }.onFailure { err ->
         Log.w(TAG, "Failed to mark track completed for $hash/$index", err)
       }
@@ -796,12 +843,13 @@ class PlaybackController(
     val duration = player.duration
     val durationMs = if (duration > 0 && duration != C.TIME_UNSET) duration else 0L
     if (pos > 0L) {
-      val fileName = currentSubtitle.ifBlank { "Chapter ${index + 1}" }
+      val fileName = currentTitle.ifBlank { "Chapter ${index + 1}" }
       scope.launch(dbWriteDispatcher) {
         runCatching {
           database.savePlaybackPosition(hash, index, pos, durationMs)
           database.recordPlaybackHistory(hash, index, fileName, pos, durationMs)
           onPlaybackProgressPersisted?.invoke(hash)
+          notifyHistoryChanged()
         }.onFailure { err ->
           Log.w(TAG, "Failed to persist playback position for $hash/$index", err)
         }

@@ -194,6 +194,39 @@ object CatalogHttpHelpers {
     .apply { if (!referer.isNullOrBlank()) header("Referer", referer) }
     .build()
 
+  fun readOrEmpty(input: java.io.InputStream, limit: Int): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    val buffer = ByteArray(16 * 1024)
+    var total = 0
+    while (true) {
+      val read = input.read(buffer)
+      if (read <= 0) break
+      total += read
+      if (total > limit) {
+        val label = if (limit >= 1024 * 1024) "${limit / (1024 * 1024)} MB" else "${limit / 1024} KB"
+        throw IOException("Response exceeds $label limit.")
+      }
+      out.write(buffer, 0, read)
+    }
+    return out.toByteArray()
+  }
+
+  fun hasVisiblePasswordInput(doc: org.jsoup.nodes.Document): Boolean =
+    doc.select("input[type=password]").any { input ->
+      val chain = input.parents() + input
+      chain.none { el ->
+        val style = el.attr("style").replace(" ", "").lowercase(Locale.ROOT)
+        el.hasAttr("hidden") ||
+          el.attr("aria-hidden").equals("true", ignoreCase = true) ||
+          style.contains("display:none") ||
+          style.contains("visibility:hidden") ||
+          el.hasClass("hidden") ||
+          el.hasClass("d-none") ||
+          (el.hasClass("modal") && !el.hasClass("show") && !el.hasClass("open")) ||
+          ((el.hasClass("login-modal") || el.hasClass("auth-modal")) && !el.hasClass("show") && !el.hasClass("open"))
+      }
+    }
+
   fun downloadBinaryFile(
     client: OkHttpClient,
     url: String,
@@ -210,17 +243,20 @@ object CatalogHttpHelpers {
       val contentDisposition = response.header("Content-Disposition").orEmpty()
       val finalUrl = response.request.url.toString()
       val body = response.body ?: throw IOException("The ebook download was empty.")
+      if (response.code in setOf(401, 403, 513)) throw SiteAccessRequired(accessFallbackUrl)
       if (contentType.contains("html", true)) {
-        val page = body.byteStream().use { BookImport.read(it, 2 * 1024 * 1024) }.toString(Charsets.UTF_8)
+        val page = body.byteStream().use { readOrEmpty(it, 2 * 1024 * 1024) }.toString(Charsets.UTF_8)
         if (isAccessRequired(response.code, page)) {
           throw SiteAccessRequired(accessFallbackUrl, "$siteName blocked direct app download. Try site access, or open in Browser and Import.")
         }
+        if (!response.isSuccessful) {
+          throw IOException("Ebook download failed (${response.code}) from $siteName ($finalUrl).")
+        }
         throw SiteAccessRequired(accessFallbackUrl, "$siteName returned a web page instead of an ebook. Tap Read or Download in site access.")
       }
-      if (response.code in setOf(401, 403, 513)) throw SiteAccessRequired(accessFallbackUrl)
       if (!response.isSuccessful) {
         val errText = runCatching {
-          body.byteStream().use { BookImport.read(it, 256 * 1024) }.toString(Charsets.UTF_8)
+          body.byteStream().use { readOrEmpty(it, 256 * 1024) }.toString(Charsets.UTF_8)
         }.getOrDefault("")
         if (errText.isNotBlank() && isAccessRequired(response.code, errText)) throw SiteAccessRequired(accessFallbackUrl)
         throw IOException("Ebook download failed (${response.code}) from $siteName ($finalUrl).")

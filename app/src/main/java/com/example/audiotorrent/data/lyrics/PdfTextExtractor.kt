@@ -140,18 +140,20 @@ class AndroidPdfPageReader(private val appContext: Context) : PdfPageTextReader 
 
   private fun encodePdfImage(xObject: PDImageXObject): ExtractedPdfImage? = runCatching {
     val rawBitmap = xObject.image ?: return null
-    val scaled = scaleDownIfNeeded(rawBitmap, MAX_PDF_IMAGE_SIDE)
+    var scaled: Bitmap? = null
     try {
+      val target = scaleDownIfNeeded(rawBitmap, MAX_PDF_IMAGE_SIDE)
+      scaled = target
       val out = ByteArrayOutputStream()
-      val hasAlpha = scaled.hasAlpha()
+      val hasAlpha = target.hasAlpha()
       val format = if (hasAlpha) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
       val mime = if (hasAlpha) "image/png" else "image/jpeg"
-      if (!scaled.compress(format, 85, out)) return null
+      if (!target.compress(format, 85, out)) return null
       val bytes = out.toByteArray()
       if (bytes.isEmpty()) return null
-      ExtractedPdfImage(0, mime, bytes, scaled.width, scaled.height)
+      ExtractedPdfImage(0, mime, bytes, target.width, target.height)
     } finally {
-      if (scaled !== rawBitmap && !scaled.isRecycled) scaled.recycle()
+      if (scaled != null && scaled !== rawBitmap && !scaled.isRecycled) scaled.recycle()
       if (!rawBitmap.isRecycled) rawBitmap.recycle()
     }
   }.getOrNull()

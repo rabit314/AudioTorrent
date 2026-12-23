@@ -198,7 +198,9 @@ class WhisperEngine(private val idleMillis: Long = 60_000, private val adaptiveC
       SpeechBatches.plan(pcm.size, focusMs)
     }
     for (batch in batches) {
-      val chunkPrompt = chainChunkPrompt(basePrompt, batch, completed)
+      // Only chain chunk prompts when an explicit initialPrompt was provided (e.g. WHISPER_SCRIPT).
+      // NARRATION mode passes initialPrompt = null and must stay pure-acoustic across every batch.
+      val chunkPrompt = resolveBatchPrompt(basePrompt, batch, completed, allowChaining = basePrompt != null)
       val words = transcribeWithPrompt(
         model,
         if (batch.startSample == 0 && batch.endSample == pcm.size) pcm else pcm.copyOfRange(batch.startSample, batch.endSample),
@@ -228,29 +230,12 @@ class WhisperEngine(private val idleMillis: Long = 60_000, private val adaptiveC
     val basePrompt = initialPrompt?.trim()?.takeIf { it.isNotEmpty() }
     val completed = LinkedHashMap<SpeechBatch, List<SpeechWord>>(batches.size)
     for (batch in batches) {
-      val chunkPrompt = chainChunkPrompt(basePrompt, batch, completed)
+      val chunkPrompt = resolveBatchPrompt(basePrompt, batch, completed, allowChaining = true)
       val slice = if (batch.startSample == 0 && batch.endSample == pcm.size) pcm else pcm.copyOfRange(batch.startSample, batch.endSample)
       val words = transcribeWithPrompt(model, slice, chunkPrompt, nThreads)
       completed[batch] = words.map { it.copy(startMs = it.startMs + batch.startMs, endMs = it.endMs + batch.startMs) }
     }
     return SpeechBatches.merge(completed)
-  }
-
-  private fun chainChunkPrompt(
-    basePrompt: String?,
-    currentBatch: SpeechBatch,
-    completed: Map<SpeechBatch, List<SpeechWord>>,
-  ): String? {
-    val preceding = completed.filterKeys { it.startSample < currentBatch.startSample }
-    if (preceding.isEmpty()) return basePrompt
-    val tail = SpeechBatches.merge(preceding)
-      .takeLast(24)
-      .joinToString(" ") { it.text.trim() }
-      .trim()
-    if (tail.isEmpty()) return basePrompt
-    val prefix = basePrompt?.substringBefore(". ")?.takeIf { it.isNotBlank() && it.length <= 80 }
-    val combined = if (prefix != null && !tail.startsWith(prefix, ignoreCase = true)) "$prefix. $tail" else tail
-    return combined.take(240)
   }
 
   // Called on the worker only; never frees an in-use native pointer.
@@ -280,6 +265,30 @@ class WhisperEngine(private val idleMillis: Long = 60_000, private val adaptiveC
       if (active != null && handle != 0L) nativeCancel(handle)
       // Shut down only after cleanup executes: the executor drops delayed work on shutdown.
       worker.execute { destroyContext(); worker.shutdown() }
+    }
+  }
+
+  internal companion object {
+    internal fun resolveBatchPrompt(
+      basePrompt: String?,
+      currentBatch: SpeechBatch,
+      completed: Map<SpeechBatch, List<SpeechWord>>,
+      allowChaining: Boolean,
+    ): String? {
+      if (!allowChaining) return basePrompt
+      val preceding = completed.filterKeys { it.startSample < currentBatch.startSample }
+      if (preceding.isEmpty()) return basePrompt
+      // Exclude words inside the acoustic overlap with currentBatch so Whisper does not echo t=0 audio.
+      val cutoffMs = currentBatch.startMs
+      val tail = SpeechBatches.merge(preceding)
+        .filter { (it.startMs + it.endMs) / 2L < cutoffMs }
+        .takeLast(24)
+        .joinToString(" ") { it.text.trim() }
+        .trim()
+      if (tail.isEmpty()) return basePrompt
+      val prefix = basePrompt?.substringBefore(". ")?.takeIf { it.isNotBlank() && it.length <= 80 }
+      val combined = if (prefix != null && !tail.startsWith(prefix, ignoreCase = true)) "$prefix. $tail" else tail
+      return combined.take(240)
     }
   }
 }

@@ -128,7 +128,7 @@ class LibGenClient(
     validateUrl(url)
     client.newCall(CatalogHttpHelpers.browserRequest(url, referer)).execute().use { response ->
       val body = response.body ?: throw IOException("LibGen returned an empty response.")
-      val html = body.byteStream().use { BookImport.read(it, 4 * 1024 * 1024) }.toString(Charsets.UTF_8)
+      val html = body.byteStream().use { CatalogHttpHelpers.readOrEmpty(it, 4 * 1024 * 1024) }.toString(Charsets.UTF_8)
       val finalUrl = response.request.url.toString()
       if (isDbBusy(response.code, html)) {
         throw IOException("LibGen download servers are temporarily busy (HTTP ${response.code}).")
@@ -220,11 +220,12 @@ class LibGenClient(
         val extIdx = if (extCol >= 0) extCol + headerShift else fallbackShift + 7
 
         val titleCell = cells.getOrNull(titleCellIdx) ?: continue
-        val title = titleCell.selectFirst("a[href*=edition.php]")?.text()?.trim()
-          ?.ifBlank { titleCell.selectFirst("b")?.text()?.trim() }
-          ?.ifBlank { titleCell.select("a").firstOrNull { !it.attr("href").contains("file.php") }?.text()?.trim() }
-          ?.ifBlank { titleCell.ownText().trim() }
-          .orEmpty()
+        val title = sequenceOf(
+          titleCell.selectFirst("a[href*=edition.php]")?.text(),
+          titleCell.selectFirst("b")?.text(),
+          titleCell.select("a").firstOrNull { !it.attr("href").contains("file.php") }?.text(),
+          titleCell.ownText(),
+        ).mapNotNull { it?.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
         if (title.isBlank()) continue
 
         val author = cells.getOrNull(authorIdx)?.text()?.trim().orEmpty()

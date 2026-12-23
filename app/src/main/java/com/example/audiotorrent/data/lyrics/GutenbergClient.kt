@@ -161,9 +161,13 @@ class GutenbergFirstCatalog(
     val welibOut: ProviderOutcome?
     val zlibraryOut: ProviderOutcome?
     try {
-      libgenOut = awaitOutcome(libgenFuture)
-      welibOut = welibFuture?.let(::awaitOutcome)
-      zlibraryOut = zlibraryFuture?.let(::awaitOutcome)
+      val startedAtMs = System.nanoTime() / 1_000_000L
+      libgenOut = awaitOutcome(libgenFuture, 20_000L)
+      val hasBaseResults = publicBooks.isNotEmpty() || !libgenOut.result?.editions.isNullOrEmpty()
+      val secondaryBudgetMs = if (hasBaseResults) 10_000L else 18_000L
+      fun remainingMs(): Long = (secondaryBudgetMs - ((System.nanoTime() / 1_000_000L) - startedAtMs)).coerceAtLeast(1_500L)
+      welibOut = welibFuture?.let { awaitOutcome(it, remainingMs()) }
+      zlibraryOut = zlibraryFuture?.let { awaitOutcome(it, remainingMs()) }
     } finally {
       libgenFuture.cancel(true)
       welibFuture?.cancel(true)
@@ -254,8 +258,14 @@ class GutenbergFirstCatalog(
     ProviderOutcome(error = error)
   }
 
-  private fun awaitOutcome(future: java.util.concurrent.Future<ProviderOutcome>): ProviderOutcome = try {
-    future.get()
+  private fun awaitOutcome(
+    future: java.util.concurrent.Future<ProviderOutcome>,
+    timeoutMs: Long,
+  ): ProviderOutcome = try {
+    future.get(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+  } catch (_: java.util.concurrent.TimeoutException) {
+    future.cancel(true)
+    ProviderOutcome(error = IOException("Book catalog lookup timed out."))
   } catch (interrupted: InterruptedException) {
     Thread.currentThread().interrupt()
     throw java.util.concurrent.CancellationException("Book lookup cancelled.")

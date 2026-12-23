@@ -588,8 +588,18 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
   /**
    * Manually or automatically marks a file as played (`completed = 1`) or resets it to unplayed
    * (removes its `playback_state` row so progress resets to 0%).
+   *
+   * When [preserveOrder] is true (manual "Mark played" in file lists), preserves any existing
+   * `updated_at` timestamp (or uses `0L` if never played) so batch-marking old chapters does not
+   * hijack the Homepage "Continue Listening" Hero card.
    */
-  fun setFilePlayed(infoHash: String, fileIndex: Int, played: Boolean, durationMs: Long = 0L) {
+  fun setFilePlayed(
+    infoHash: String,
+    fileIndex: Int,
+    played: Boolean,
+    durationMs: Long = 0L,
+    preserveOrder: Boolean = false,
+  ) {
     try {
       val db = writableDatabase
       if (!played) {
@@ -601,17 +611,40 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
         return
       }
       val existingDuration = if (durationMs > 0L) durationMs else getPlaybackDuration(infoHash, fileIndex)
+      val updatedAt = if (preserveOrder) {
+        getPlaybackUpdatedAtInternal(db, infoHash, fileIndex)
+      } else {
+        System.currentTimeMillis()
+      }
       val cv = ContentValues().apply {
         put("info_hash", infoHash)
         put("file_index", fileIndex)
         put("position_ms", existingDuration)
         put("duration_ms", existingDuration)
-        put("updated_at", System.currentTimeMillis())
+        put("updated_at", updatedAt)
         put("completed", 1)
       }
       db.insertWithOnConflict("playback_state", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     } catch (t: Throwable) {
       Log.e(TAG, "Error setting played=$played for $infoHash/$fileIndex", t)
+    }
+  }
+
+  private fun getPlaybackUpdatedAtInternal(db: SQLiteDatabase, infoHash: String, fileIndex: Int): Long {
+    return try {
+      db.query(
+        "playback_state",
+        arrayOf("updated_at"),
+        "info_hash = ? AND file_index = ?",
+        arrayOf(infoHash, fileIndex.toString()),
+        null,
+        null,
+        null,
+      ).use { cursor ->
+        if (cursor.moveToFirst()) cursor.getLong(0) else 0L
+      }
+    } catch (_: Throwable) {
+      0L
     }
   }
 
@@ -767,18 +800,26 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
   }
 
   fun getListeningHistory(limit: Int = 10): List<ListeningHistoryItem> {
+    if (limit <= 0) return emptyList()
     val list = ArrayList<ListeningHistoryItem>()
     try {
+      val sqlLimit = (limit * 2).coerceAtLeast(limit)
       val query = """
         SELECT t.info_hash, t.name, t.cover_url, p.file_index, p.position_ms, p.duration_ms, p.updated_at
         FROM playback_state p
+        JOIN (
+          SELECT info_hash, MAX(updated_at) AS max_updated
+          FROM playback_state
+          WHERE updated_at > 0
+          GROUP BY info_hash
+        ) latest ON latest.info_hash = p.info_hash AND latest.max_updated = p.updated_at
         JOIN torrents t ON t.info_hash = p.info_hash
         ORDER BY p.updated_at DESC
         LIMIT ?
       """.trimIndent()
-      readableDatabase.rawQuery(query, arrayOf(limit.toString())).use { cursor ->
+      readableDatabase.rawQuery(query, arrayOf(sqlLimit.toString())).use { cursor ->
         val seen = HashSet<String>()
-        while (cursor.moveToNext()) {
+        while (cursor.moveToNext() && list.size < limit) {
           val hash = cursor.getString(0)
           if (!seen.add(hash)) continue
           list.add(

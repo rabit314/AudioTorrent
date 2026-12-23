@@ -31,6 +31,7 @@ class StreamSession(
   private val fileOffset: Long = files.fileOffset(fileIndex)
   private val pieceLength: Int = info.pieceLength()
   private val numPieces: Int = info.numPieces()
+  private val windowLock = Any()
   private val deadlinePieces = HashSet<Int>()
   private val tailPieces = HashSet<Int>()
   private val closed = AtomicBoolean(false)
@@ -94,37 +95,46 @@ class StreamSession(
       val tailPos = max(0L, fileSize - 2L * 1024 * 1024)
       val first = pieceAt(tailPos)
       val last = min(numPieces - 1, pieceAt(fileSize - 1))
-      for (piece in first..last) {
-        if (tailPieces.add(piece)) {
-          runCatching { handle.setPieceDeadline(piece, 0) }
+      synchronized(windowLock) {
+        if (closed.get()) return
+        for (piece in first..last) {
+          if (tailPieces.add(piece)) {
+            runCatching { handle.setPieceDeadline(piece, 0) }
+          }
         }
       }
       Log.d(TAG, "Armed MP4/M4B tail pieces $first..$last for $name")
     }
   }
 
-  /** Requests the pieces covering [position, position + 8 MiB]. Cheap to call repeatedly. */
+  /** Requests the pieces covering [position, position + 8 MiB]. Thread-safe across concurrent HTTP sockets. */
   fun armWindow(position: Long) {
-    if (closed.get()) return
-    if (lastWindowPos >= 0 && abs(position - lastWindowPos) < pieceLength) return
-    lastWindowPos = position
+    synchronized(windowLock) {
+      if (closed.get()) return
+      if (lastWindowPos >= 0 && abs(position - lastWindowPos) < pieceLength) return
+      lastWindowPos = position
 
-    val first = pieceAt(position)
-    val last = min(numPieces - 1, pieceAt(position + READ_AHEAD_BYTES))
+      val first = pieceAt(position)
+      val last = min(numPieces - 1, pieceAt(position + READ_AHEAD_BYTES))
 
-    for (piece in first..last) {
-      if (deadlinePieces.add(piece)) {
-        val deadlineMs = ((piece - first) * 200).coerceAtLeast(0)
-        runCatching { handle.setPieceDeadline(piece, deadlineMs) }
+      for (piece in first..last) {
+        if (deadlinePieces.add(piece)) {
+          val deadlineMs = ((piece - first) * 200).coerceAtLeast(0)
+          runCatching { handle.setPieceDeadline(piece, deadlineMs) }
+        }
       }
-    }
 
-    val iterator = deadlinePieces.iterator()
-    while (iterator.hasNext()) {
-      val piece = iterator.next()
-      if ((piece < first - 1 || piece > last) && !tailPieces.contains(piece)) {
-        runCatching { handle.resetPieceDeadline(piece) }
-        iterator.remove()
+      // When multiple HTTP range sockets share this session (e.g. MP4 moov probe + head read),
+      // avoid cancelling active deadlines needed by sibling sockets.
+      if (refs.get() <= 1) {
+        val iterator = deadlinePieces.iterator()
+        while (iterator.hasNext()) {
+          val piece = iterator.next()
+          if ((piece < first - 1 || piece > last) && !tailPieces.contains(piece)) {
+            runCatching { handle.resetPieceDeadline(piece) }
+            iterator.remove()
+          }
+        }
       }
     }
   }
@@ -176,6 +186,10 @@ class StreamSession(
 
   fun close(restorePriority: Priority = Priority.IGNORE) {
     if (closed.compareAndSet(false, true)) {
+      synchronized(windowLock) {
+        deadlinePieces.clear()
+        tailPieces.clear()
+      }
       runCatching { handle.clearPieceDeadlines() }
       runCatching { handle.filePriority(fileIndex, restorePriority) }
     }

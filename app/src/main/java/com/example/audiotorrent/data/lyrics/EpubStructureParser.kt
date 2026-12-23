@@ -39,13 +39,15 @@ object EpubStructureParser {
     val rawImages = LinkedHashMap<String, ByteArray>()
     var expandedText = 0L
     var expandedImages = 0L
+    var expandedOther = 0L
     var entryCount = 0
+    val maxTotalArchiveBytes = MAX_EXPANDED.toLong() + BookImageUtils.MAX_TOTAL_IMAGE_BYTES.toLong() * 2L
     ZipInputStream(inputStream).use { zip ->
       var entry = zip.nextEntry
       while (entry != null) {
         require(++entryCount <= 10_000) { "EPUB contains too many files." }
-        val name = entry.name.replace('\\', '/')
-        if (!entry.isDirectory) {
+        val name = entry.name.replace('\\', '/').removePrefix("./").trimStart('/')
+        if (!entry.isDirectory && name.isNotEmpty()) {
           val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
           val readableText = ext in setOf("xml", "opf", "xhtml", "html", "htm", "ncx")
           val readableImage = !readableText &&
@@ -68,12 +70,14 @@ object EpubStructureParser {
                 expandedImages + buffer.size() + count > BookImageUtils.MAX_TOTAL_IMAGE_BYTES
               ) {
                 skipImage = true
+                expandedOther += buffer.size() + count
+                require(expandedText + expandedImages + expandedOther <= maxTotalArchiveBytes) { "EPUB exceeds the import limit." }
               } else {
                 buffer.write(chunk, 0, count)
               }
             } else {
-              expandedText += count
-              require(expandedText <= MAX_EXPANDED + BookImageUtils.MAX_TOTAL_IMAGE_BYTES) { "EPUB exceeds the import limit." }
+              expandedOther += count
+              require(expandedText + expandedImages + expandedOther <= maxTotalArchiveBytes) { "EPUB exceeds the import limit." }
             }
           }
           if (readableText && buffer != null) {
@@ -120,15 +124,23 @@ object EpubStructureParser {
     val titles = LinkedHashMap<String, String>()
     manifest.values.filter { it.attr("media-type") == "application/x-dtbncx+xml" || "nav" in it.attr("properties").split(' ') }
       .forEach { item ->
-        val tocPath = resolveHref(opfPath, item.attr("href"))
+        val tocPath = runCatching { resolveHref(opfPath, item.attr("href")) }.getOrNull() ?: return@forEach
         val toc = entry(tocPath)?.let { Jsoup.parse(it, "", Parser.xmlParser()) } ?: return@forEach
         toc.getAllElements().filter { it.localTag() == "navPoint" }.forEach { point ->
           val content = point.getAllElements().firstOrNull { it.localTag() == "content" }
           val label = point.getAllElements().firstOrNull { it.localTag() == "navLabel" }?.text()
-          if (content != null && !label.isNullOrBlank()) titles.putIfAbsent(resolveHref(tocPath, content.attr("src")), label)
+          if (content != null && !label.isNullOrBlank()) {
+            runCatching { resolveHref(tocPath, content.attr("src")) }.getOrNull()?.let { resolved ->
+              titles.putIfAbsent(resolved, label)
+            }
+          }
         }
         toc.getAllElements().filter { it.localTag() == "a" && it.hasAttr("href") }.forEach { link ->
-          if (link.text().isNotBlank()) titles.putIfAbsent(resolveHref(tocPath, link.attr("href")), link.text())
+          if (link.text().isNotBlank()) {
+            runCatching { resolveHref(tocPath, link.attr("href")) }.getOrNull()?.let { resolved ->
+              titles.putIfAbsent(resolved, link.text())
+            }
+          }
         }
       }
     data class RawChapter(val id: String, val path: String, val title: String, val text: String, val words: Int, val images: List<ChapterImagePlacement>)
@@ -163,12 +175,20 @@ object EpubStructureParser {
   }
 
   fun resolveHref(baseFile: String, href: String): String {
-    val uri = URI("/" + baseFile.replace(" ", "%20")).resolve(href.replace(" ", "%20")).normalize()
+    val cleanHref = href.substringBefore('#').trim()
+    val uri = URI("/" + encodePathChars(baseFile)).resolve(encodePathChars(cleanHref)).normalize()
     require(uri.scheme == null && uri.host == null) { "EPUB contains an external chapter reference." }
     val path = uri.path.removePrefix("/")
     require(!path.startsWith("../")) { "Invalid EPUB chapter path." }
     return path
   }
+
+  private fun encodePathChars(raw: String): String =
+    raw.replace(" ", "%20")
+      .replace("[", "%5B")
+      .replace("]", "%5D")
+      .replace("{", "%7B")
+      .replace("}", "%7D")
 
   private fun Element.localTag() = tagName().substringAfter(':')
 }

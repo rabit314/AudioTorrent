@@ -38,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,6 +74,7 @@ fun TorrentPreviewSheet(
   onAdd: (TorrentPreview) -> Unit,
   onRetry: (() -> Unit)? = null,
   onDismiss: () -> Unit,
+  addError: String? = null,
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
   var query by remember(preview) { mutableStateOf("") }
@@ -186,6 +188,11 @@ fun TorrentPreviewSheet(
           val baseFiles = remember(preview, showNonAudio) {
             if (showNonAudio) preview.files else preview.audioFiles
           }
+          LaunchedEffect(baseFiles.size) {
+            if (baseFiles.size <= 10 && query.isNotEmpty()) {
+              query = ""
+            }
+          }
           val filteredFiles = remember(baseFiles, query) {
             filterPreviewFiles(baseFiles, query)
           }
@@ -267,6 +274,21 @@ fun TorrentPreviewSheet(
           }
 
           Spacer(Modifier.height(4.dp))
+
+          if (!addError.isNullOrBlank()) {
+            Surface(
+              color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+              shape = RoundedCornerShape(10.dp),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Text(
+                text = addError,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+              )
+            }
+          }
 
           Button(
             onClick = { onAdd(preview) },

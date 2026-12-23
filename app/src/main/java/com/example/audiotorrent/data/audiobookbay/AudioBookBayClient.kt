@@ -215,8 +215,8 @@ class AudioBookBayClient(
       val dateMatch = DATE_REGEX.find(contentText)
       val postedDate = dateMatch?.groupValues?.getOrNull(1)?.trim() ?: ""
 
-      val category = postInfoText.substringAfter("Category:").substringBefore("Language:").trim()
-      val language = postInfoText.substringAfter("Language:").substringBefore("Keywords:").trim()
+      val category = postInfoText.substringAfter("Category:", "").substringBefore("Language:").trim()
+      val language = postInfoText.substringAfter("Language:", "").substringBefore("Keywords:").trim()
 
       if (!isLikelyAudioBook(title = rawTitle, format = format, category = category)) {
         filteredCount++
@@ -244,10 +244,11 @@ class AudioBookBayClient(
       }
     }
     val hasNextLink = doc.selectFirst(
-      "div.navigation a[rel=next], a[rel=next], a.next.page-numbers, div.navigation a:matchesOwn(»|>>|Next)"
+      "div.navigation a[rel=next], a[rel=next], a.next.page-numbers, " +
+        "div.navigation a:matchesOwn(»|>>|Next), div.wp-pagenavi a.nextpostslink, " +
+        "div.wp-pagenavi span.current + a[href*=/page/], div.navigation span.current + a[href*=/page/]"
     ) != null
-    val hasPageLinks = doc.selectFirst("div.navigation a[href*=/page/], div.wp-pagenavi a[href*=/page/]") != null
-    val hasMore = hasNextLink || (hasPageLinks && posts.isNotEmpty())
+    val hasMore = hasNextLink
     return com.example.audiotorrent.data.catalog.AudioCatalogPage(items, hasMore)
   }
 
@@ -274,7 +275,7 @@ class AudioBookBayClient(
     // Check direct magnet link
     val directMagnet = doc.select("a[href^=magnet:]").first()?.attr("href")
 
-    // Extract Info Hash (40 hex chars)
+    // Extract Info Hash (40 hex chars) — prefer structured Info Hash cell, then direct magnet, then raw HTML
     var infoHash: String? = null
     val hashTd = doc.select("td:contains(Info Hash)").first()
     if (hashTd != null) {
@@ -282,6 +283,9 @@ class AudioBookBayClient(
       val text = nextTd?.text().orEmpty().trim()
       val m = HASH_REGEX.find(text)
       if (m != null) infoHash = m.value
+    }
+    if (infoHash == null && !directMagnet.isNullOrBlank()) {
+      infoHash = extractMagnetInfoHash(directMagnet)
     }
     if (infoHash == null) {
       val m = HASH_REGEX.find(html)
@@ -411,7 +415,30 @@ class AudioBookBayClient(
     private val SIZE_REGEX = Regex("(?i)File Size:\\s*([0-9.]+\\s*[KMGTP]?Bs?)")
     private val DATE_REGEX = Regex("(?i)Posted:\\s*([^/\\n]+?)(?:Format:|$)")
     private val HASH_REGEX = Regex("(?i)\\b[a-f0-9]{40}\\b")
+    private val MAGNET_BTIH_REGEX = Regex("(?i)xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})(?:&|$)")
     private val TRACKER_REGEX = Regex("(?i)(udp|https?):\\/\\/[a-z0-9.\\-_]+(:[0-9]+)?\\/[a-z0-9._\\-/?=&%]+")
+
+    internal fun extractMagnetInfoHash(magnetUri: String): String? {
+      val raw = MAGNET_BTIH_REGEX.find(magnetUri)?.groupValues?.get(1) ?: return null
+      if (raw.length == 40) return raw.lowercase()
+      val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+      var buffer = 0
+      var bitsLeft = 0
+      val out = StringBuilder(40)
+      for (ch in raw.uppercase()) {
+        val value = alphabet.indexOf(ch)
+        if (value < 0) return null
+        buffer = (buffer shl 5) or value
+        bitsLeft += 5
+        if (bitsLeft >= 8) {
+          bitsLeft -= 8
+          val b = (buffer shr bitsLeft) and 0xFF
+          out.append(((b ushr 4) and 0xF).toString(16))
+          out.append((b and 0xF).toString(16))
+        }
+      }
+      return out.toString().takeIf { it.length == 40 }
+    }
 
     private val KNOWN_AUDIO_FORMATS = listOf(
       "mp3", "m4b", "m4a", "aac", "flac", "ogg", "opus", "wav", "wma", "aiff", "alac"

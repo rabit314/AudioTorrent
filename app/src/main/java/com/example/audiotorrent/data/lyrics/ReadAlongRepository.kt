@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 
 data class ReaderSearchHit(
@@ -435,7 +436,7 @@ class ReadAlongRepository(
             search.title.isNotBlank() && ReadAlongText.tokens(search.title) == ReadAlongText.tokens(meta.title)
           }
         }
-        val outcome = withContext(Dispatchers.IO) {
+        val outcome = runInterruptible(Dispatchers.IO) {
           library.lookup(
             BookLookupRequest(
               query = if (search.titleOnly) search.title else search.query,
@@ -605,7 +606,7 @@ class ReadAlongRepository(
     mutable.update { it.copy(searching = true, lookupMessage = "Downloading ${edition.title}…", accessUrl = null) }
     lookupJob = scope.launch {
       try {
-        val (bytes, name, mime) = withContext(Dispatchers.IO) { library.download(edition, renderedHtml) }
+        val (bytes, name, mime) = runInterruptible(Dispatchers.IO) { library.download(edition, renderedHtml) }
         if (current(track, version) && request == lookupSequence) {
           mutable.update { it.copy(searching = false, editions = emptyList(), lookupMessage = null) }
           importBytes(bytes, name, mime, selectedTracks)
@@ -1008,6 +1009,7 @@ class ReadAlongRepository(
       fun valid() = current(track, version) && request == analysisSequence
       var prefetchedStart: Long? = null
       var prefetchJob: Deferred<Pair<Long, Result<FloatArray>>>? = null
+      var exitCoverageReason: String? = null
       try {
         while (isActive && (visible || isFullTrackMode(book.source)) && valid()) {
           val base = windowBase()
@@ -1321,15 +1323,18 @@ class ReadAlongRepository(
         inFlightWindowStartMs = null; inFlightWindowEndMs = null; inFlightWindowLines = emptyList()
         if (valid()) {
           restingAtHorizon = true
-          val waitingForBuffer = mutable.value.preparingAhead && error.message?.startsWith("Waiting for verified audio data") == true
+          val waitingForBuffer = error is WaitingForAudioBufferException ||
+            error.cause is WaitingForAudioBufferException ||
+            (mutable.value.preparingAhead && error.message?.startsWith("Waiting for verified audio data") == true)
           if (waitingForBuffer) {
+            exitCoverageReason = "Waiting for torrent download ahead"
             transcribeFullTrack = false
             mutable.update {
               it.copy(
                 phase = ReadAlongPhase.READY,
                 preparingAhead = false,
                 transcribingFullTrack = false,
-                syncCoverage = buildCoverageStats(it.matchedSentences, isSyncingNow = false, overrideReason = "Waiting for torrent download ahead"),
+                syncCoverage = buildCoverageStats(it.matchedSentences, isSyncingNow = false, overrideReason = exitCoverageReason),
               )
             }
             if (visible || isFullTrackMode(book.source)) {
@@ -1363,7 +1368,7 @@ class ReadAlongRepository(
               preparingAhead = false,
               transcribingFullTrack = transcribeFullTrack,
               phase = if (it.phase == ReadAlongPhase.PREPARING) ReadAlongPhase.READY else it.phase,
-              syncCoverage = if (it.bookId != null) buildCoverageStats(it.matchedSentences, isSyncingNow = false) else it.syncCoverage,
+              syncCoverage = if (it.bookId != null) buildCoverageStats(it.matchedSentences, isSyncingNow = false, overrideReason = exitCoverageReason) else it.syncCoverage,
             )
           }
         }
@@ -1538,12 +1543,19 @@ class ReadAlongRepository(
           if (!valid()) return@launch
           val selected = matched.firstOrNull { it.id == target.sentenceId }
             ?: error("Could not confidently match this sentence. Try a longer sentence or check the ebook edition.")
-          val additions = matched.filter { it.id !in timings }
-          withContext(Dispatchers.IO) { ensureActive(); store.saveWindow(target.track, target.bookId, start, start + reference.windowDurationMs, additions) }
+          val selectedChapter = sentences.getOrNull(index)?.chapterIndex
+          val sameChapterTimings = if (selectedChapter != null) {
+            timings.filterKeys { id -> sentenceIndexById[id]?.let { sentences.getOrNull(it)?.chapterIndex == selectedChapter } == true }
+          } else timings
+          val monotonic = filterAndClampMonotonicMatches(matched, sameChapterTimings, sentenceIndexById, sentenceTokenCounts)
+          val effectiveSelected = monotonic.firstOrNull { it.id == target.sentenceId } ?: selected
+          val additions = (monotonic.filter { it.id != target.sentenceId } + effectiveSelected).distinctBy { it.id }.filter { it.id !in timings }
+          // Save timings with complete = false because correction windows are not 20s-aligned;
+          // aligned lookahead will still cover any trailing audio after the correction window.
+          withContext(Dispatchers.IO) { ensureActive(); store.saveWindow(target.track, target.bookId, start, start + reference.windowDurationMs, additions, complete = false) }
           if (!valid()) return@launch
-          cachedWindows += start..(start + reference.windowDurationMs)
           additions.forEach { timings[it.id] = it }
-          line = selected
+          line = effectiveSelected
         }
         if (!valid()) return@launch
         undoCorrection = UndoCorrection(target, mutable.value.offsetMs, chapterHint, selectedHint)
@@ -1855,6 +1867,17 @@ class ReadAlongRepository(
     publishCoverageOnly(isSyncingNow = false)
   }
 
+  suspend fun releaseAudioDecoderAndAwait() {
+    analysisJob?.cancel()
+    analysisJob = null
+    analysisSequence++
+    bufferRetryJob?.cancel()
+    bufferRetryJob = null
+    playbackReady = false
+    decoder.releaseAndAwait()
+    publishCoverageOnly(isSyncingNow = false)
+  }
+
   fun clearBook(infoHash: String) {
     if (mutable.value.track?.infoHash != infoHash) return
     invalidateCorrection()
@@ -1863,8 +1886,9 @@ class ReadAlongRepository(
     loadJob = null; importJob = null; analysisJob = null; lookupJob = null; bufferRetryJob = null
     decoder.release()
     pendingDownload = null
-    source = null; sentences = emptyList(); sentenceTokenCounts = IntArray(0); cachedParagraphs = emptyList()
+    source = null; sentences = emptyList(); sentenceIndexById.clear(); sentenceTokenCounts = IntArray(0); cachedParagraphs = emptyList()
     cachedWindows.clear(); matcher = null; timings.clear(); estimated = false
+    lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
     measuredSyncSpeedRatio = null
     transcribeFullTrack = false; inFlightWindowStartMs = null; inFlightWindowEndMs = null; inFlightWindowLines = emptyList()
     searchKey = null; searchSucceeded = false; searchResults = emptyList(); lookupSequence++; lookup = null; recoveryAction = null

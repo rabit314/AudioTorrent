@@ -157,7 +157,7 @@ private fun PlayerControls(
   val track = remember(state.infoHash, state.fileIndex) { PlayerTrackKey(state.infoHash, state.fileIndex) }
   val canRewindFromProgress by remember(progressFlow) {
     progressFlow?.map { it.positionMs > 3000L }?.distinctUntilChanged()
-  }?.collectAsStateWithLifecycle(initialValue = state.positionMs > 3000L)
+  }?.collectAsStateWithLifecycle(initialValue = (progressFlow?.value?.positionMs ?: state.positionMs) > 3000L)
     ?: remember(state.positionMs) { mutableStateOf(state.positionMs > 3000L) }
   Column(modifier.padding(top = if (compact) 0.dp else 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
     Text(title.ifBlank { "Nothing playing" }, style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth())

@@ -141,7 +141,7 @@ class WeLibClient(
       val finalUrl = response.request.url.toString()
       val body = response.body ?: throw IOException("WeLib returned an empty download.")
       if (contentType.contains("html", true)) {
-        val pageHtml = body.byteStream().use { BookImport.read(it, 2 * 1024 * 1024) }.toString(Charsets.UTF_8)
+        val pageHtml = body.byteStream().use { CatalogHttpHelpers.readOrEmpty(it, 2 * 1024 * 1024) }.toString(Charsets.UTF_8)
         extractDirectFileLink(pageHtml, finalUrl)?.let { directUrl ->
           return CatalogHttpHelpers.downloadBinaryFile(
             client = client,
@@ -176,7 +176,7 @@ class WeLibClient(
     validateUrl(url)
     client.newCall(CatalogHttpHelpers.browserRequest(url, referer)).execute().use { response ->
       val body = response.body ?: throw IOException("WeLib returned an empty response.")
-      val html = body.byteStream().use { BookImport.read(it, 4 * 1024 * 1024) }.toString(Charsets.UTF_8)
+      val html = body.byteStream().use { CatalogHttpHelpers.readOrEmpty(it, 4 * 1024 * 1024) }.toString(Charsets.UTF_8)
       val finalUrl = response.request.url.toString()
       if (needsAccess(response.code, html)) {
         // Keep the requested search/edition URL when redirected to /verify_captcha so WebView gets a fresh redirect cookie.
@@ -209,7 +209,8 @@ class WeLibClient(
       val bodyText = doc.body().text().lowercase(Locale.ROOT)
       return !hasCards && (bodyText.contains("waitlist") || bodyText.contains("checking your browser") ||
         bodyText.contains("verify you are human") || bodyText.contains("security verification") ||
-        doc.selectFirst("input[type=password], #captcha-form, .h-captcha") != null)
+        CatalogHttpHelpers.hasVisiblePasswordInput(doc) ||
+        doc.selectFirst("#captcha-form, .h-captcha") != null)
     }
 
     fun buildFastPreviewUrl(origin: String, md5: String): String =

@@ -19,10 +19,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -54,6 +58,7 @@ class DirectAudioEngine(
   private val saveDir = File(appContext.filesDir, "direct_audio")
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val stateMutex = Mutex()
+  private val refreshLock = Any()
   private val headSemaphore = Semaphore(3)
   private val downloadSemaphore = Semaphore(2)
 
@@ -230,7 +235,7 @@ class DirectAudioEngine(
         val tracksByIndex = database.getDirectTracks(bookId).associateBy { it.trackIndex }
         for (trackIndex in trackIndices) {
           val key = bookId to trackIndex
-          downloadJobs.remove(key)?.cancel()
+          downloadJobs.remove(key)?.cancelAndJoin()
           liveRates.remove(key)
           database.saveDirectTrackWanted(bookId, trackIndex, false)
           val local = trackFile(bookId, trackIndex)
@@ -261,7 +266,7 @@ class DirectAudioEngine(
     stateMutex.withLock {
       val keys = downloadJobs.keys.filter { it.first == bookId }
       for (key in keys) {
-        downloadJobs.remove(key)?.cancel()
+        downloadJobs.remove(key)?.cancelAndJoin()
         liveRates.remove(key)
       }
       database.deleteTorrent(bookId)
@@ -327,7 +332,8 @@ class DirectAudioEngine(
   private fun startDownloadIfNeeded(bookId: String, trackIndex: Int) {
     val key = bookId to trackIndex
     if (downloadJobs[key]?.isActive == true) return
-    val job = scope.launch {
+    lateinit var job: Job
+    job = scope.launch {
       try {
         downloadSemaphore.withPermit {
           downloadTrack(bookId, trackIndex)
@@ -336,18 +342,21 @@ class DirectAudioEngine(
         throw e
       } catch (e: Exception) {
         Log.w(TAG, "Direct download failed for $bookId/$trackIndex: ${e.message}")
-        errors[bookId] = e.message ?: "Download failed."
-        database.saveDirectTrackWanted(bookId, trackIndex, false)
+        if (currentCoroutineContext().isActive) {
+          errors[bookId] = e.message ?: "Download failed."
+          database.saveDirectTrackWanted(bookId, trackIndex, false)
+        }
       } finally {
         liveRates.remove(key)
-        downloadJobs.remove(key)
+        downloadJobs.remove(key, job)
         refresh()
       }
     }
     downloadJobs[key] = job
   }
 
-  private suspend fun downloadTrack(bookId: String, trackIndex: Int) {
+  private suspend fun downloadTrack(bookId: String, trackIndex: Int, retriedAfter416: Boolean = false) {
+    currentCoroutineContext().ensureActive()
     val track = database.getDirectTracks(bookId).firstOrNull { it.trackIndex == trackIndex } ?: return
     val finalFile = trackFile(bookId, trackIndex)
     if (finalFile.isFile && finalFile.length() > 0L && (track.sizeBytes <= 0L || finalFile.length() >= track.sizeBytes)) {
@@ -368,12 +377,19 @@ class DirectAudioEngine(
     }
 
     val call = httpClient.newCall(reqBuilder.build())
+    val cancelHook = currentCoroutineContext().job.invokeOnCompletion { cause ->
+      if (cause is CancellationException) call.cancel()
+    }
+    var shouldRetryFromZero = false
     try {
       call.execute().use { res ->
         if (res.code == 416) {
-          // Existing partial file matches or exceeds remote length; restart cleanly.
+          // Existing partial file matches or exceeds remote length; restart cleanly from byte 0 once.
           part.delete()
-          resumeFrom = 0L
+          if (!retriedAfter416) {
+            shouldRetryFromZero = true
+            return@use
+          }
           throw IOException("Range mismatch; please retry download.")
         }
         if (!res.isSuccessful) throw IOException("Audio download returned HTTP ${res.code}.")
@@ -397,7 +413,7 @@ class DirectAudioEngine(
         FileOutputStream(part, appending).use { out ->
           body.byteStream().use { input ->
             while (true) {
-              scope.ensureActive()
+              currentCoroutineContext().ensureActive()
               val n = input.read(buffer)
               if (n < 0) break
               out.write(buffer, 0, n)
@@ -416,6 +432,11 @@ class DirectAudioEngine(
           }
         }
 
+        currentCoroutineContext().ensureActive()
+        if (totalSize > 0L && downloaded < totalSize) {
+          database.updateDirectTrackProgress(bookId, trackIndex, totalSize, downloaded)
+          throw IOException("Download interrupted before completion ($downloaded / $totalSize bytes).")
+        }
         val finalSize = if (totalSize > 0L) maxOf(totalSize, downloaded) else downloaded
         if (finalFile.exists()) finalFile.delete()
         if (!part.renameTo(finalFile)) {
@@ -426,7 +447,11 @@ class DirectAudioEngine(
         errors.remove(bookId)
       }
     } finally {
+      cancelHook.dispose()
       if (!call.isCanceled()) call.cancel()
+    }
+    if (shouldRetryFromZero) {
+      downloadTrack(bookId, trackIndex, retriedAfter416 = true)
     }
   }
 
@@ -434,7 +459,7 @@ class DirectAudioEngine(
     scope.launch { refresh() }
   }
 
-  internal fun refresh() {
+  internal fun refresh() = synchronized(refreshLock) {
     val saved = database.getAllTorrents().filter { it.infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX) }
     val list = ArrayList<TorrentUi>(saved.size)
     for (st in saved) {

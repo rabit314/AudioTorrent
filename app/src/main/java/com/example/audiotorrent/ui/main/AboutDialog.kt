@@ -68,8 +68,19 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.6.2 (Build 13)",
+    subtitle = "Current · Reliability, Sync & Catalog Hardening",
+    highlights = listOf(
+      "Hardened Read-Along Whisper sync: stopped internal chunk-prompt drift during pure-acoustic narration matching, prevented unbuffered torrent reads from masquerading as end-of-file, made manual Sync Now corrections monotonic without leaving bogus 30s unaligned blocks, and prevented stale decoder releases from interrupting active sessions.",
+      "Fixed playback, history, and UI state sync: Listening History now shows one deduplicated entry per book with accurate chapter titles, Resume skips finished chapters, marking chapters played/unplayed stays in sync without hijacking Continue Listening, and bookmarks/previous/seek work cleanly on cold restore.",
+      "Fixed pre-add file preview, search, and external .torrent opens: preview errors stay retryable without losing the file list, external .torrent/magnet opens work from any screen, switching search tabs preserves your query, and History resume protects against double-taps.",
+      "Hardened Torrent, Direct HTTP, and Streaming engines: magnet preview no longer leaks temporary handles or blocks library ops, manual file downloads obey pause/wanted priority, offline HTTP downloads verify full byte size before finalizing and handle HTTP 416 retries, and range stream cleanup cancels cleanly without stalling.",
+      "Improved book importers & catalogs: fixed false TXT chapter splits, preserved front matter, added UTF-16/Windows-1251 FB2 and TXT.ZIP support, bounded multi-source All-Sources lookups against stalled mirrors, fixed Z-Library post-login download reuse and hidden modal detection, and fixed AudiobookBay pagination & magnet hash parsing.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.6.1 (Build 12)",
-    subtitle = "Current · Smooth Navigation Drawer Fix",
+    subtitle = "Dec 23, 2026 · Smooth Navigation Drawer Fix",
     highlights = listOf(
       "Fixed the hamburger navigation drawer flashing ~72 dp onto the screen, snapping back off-screen, and stalling on open (removed the lazy drawer placeholder whose 240 dp minimum width clashed with the 312 dp drawer anchor).",
       "Always mounts the drawer sheet so opening and closing slides smoothly from the very first frame.",

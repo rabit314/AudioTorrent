@@ -4,9 +4,11 @@ import com.example.audiotorrent.data.audiobookbay.AudioBookItem
 import com.example.audiotorrent.data.audiobookbay.AudioBookSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -70,7 +72,7 @@ class HomeDiscoveryFeed(
         errorsBySource = it.errorsBySource - source,
       )
     }
-    jobs[source] = scope.launch {
+    val job = scope.launch(start = CoroutineStart.LAZY) {
       try {
         val page = loader(source, "", 1)
         ensureActive()
@@ -102,9 +104,13 @@ class HomeDiscoveryFeed(
           ensureLoaded(AudioBookSource.HDAUDIOBOOKS)
         }
       } finally {
-        jobs.remove(source)
+        if (jobs[source] === currentCoroutineContext()[Job]) {
+          jobs.remove(source)
+        }
       }
     }
+    jobs[source] = job
+    job.start()
   }
 
   companion object {

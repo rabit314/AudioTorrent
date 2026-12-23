@@ -81,6 +81,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -125,6 +126,7 @@ import com.example.audiotorrent.ui.main.AppLinks
 import com.example.audiotorrent.ui.main.ChangelogDialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -141,6 +143,7 @@ fun LibraryScreen(
 ) {
   val torrents by container.library.collectAsStateWithLifecycle()
   val playbackState by container.playback.metaState.collectAsStateWithLifecycle()
+  val historyRevision by container.playback.historyRevision.collectAsStateWithLifecycle()
   val discoveryState by container.homeDiscovery.state.collectAsStateWithLifecycle()
   val themeAppearance by container.playback.readAlong.readerPreferences.themeAppearance.collectAsStateWithLifecycle()
   val activeTheme = themeAppearance.resolvePreset(isSystemInDarkTheme())
@@ -175,54 +178,75 @@ fun LibraryScreen(
   var previewData by remember { mutableStateOf<TorrentPreview?>(null) }
   var previewLoading by remember { mutableStateOf(false) }
   var previewError by remember { mutableStateOf<String?>(null) }
+  var previewAddError by remember { mutableStateOf<String?>(null) }
   var previewAdding by remember { mutableStateOf(false) }
   var previewRetryAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+  var previewJob by remember { mutableStateOf<Job?>(null) }
+  var previewSeq by remember { mutableLongStateOf(0L) }
 
   fun closePreview() {
+    previewSeq++
+    previewJob?.cancel()
+    previewJob = null
     previewSheetOpen = false
     previewData = null
     previewError = null
+    previewAddError = null
     previewLoading = false
     previewAdding = false
     previewRetryAction = null
   }
 
   fun openDiscoverPreview(book: AudioBookItem) {
+    previewJob?.cancel()
+    val seq = ++previewSeq
     previewTitle = book.title
     previewSourceLabel = book.source.label
     previewCoverUrl = book.coverUrl
     previewData = null
     previewError = null
+    previewAddError = null
     previewLoading = true
     previewSheetOpen = true
     previewRetryAction = { openDiscoverPreview(book) }
-    scope.launch {
+    previewJob = scope.launch {
       try {
         val detail = container.catalog.detail(book)
-        container.inspectAudiobook(detail)
+        val result = container.inspectAudiobook(detail)
+        if (seq != previewSeq) return@launch
+        result
           .onSuccess { previewData = it }
           .onFailure { previewError = it.message ?: "Could not inspect this audiobook." }
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        previewError = e.message ?: "Could not load this audiobook."
+        if (seq == previewSeq) {
+          previewError = e.message ?: "Could not load this audiobook."
+        }
       } finally {
-        previewLoading = false
+        if (seq == previewSeq) {
+          previewLoading = false
+        }
       }
     }
   }
 
   fun openMagnetPreview(link: String) {
+    previewJob?.cancel()
+    val seq = ++previewSeq
     previewTitle = "Torrent preview"
     previewSourceLabel = "Magnet link"
     previewCoverUrl = null
     previewData = null
     previewError = null
+    previewAddError = null
     previewLoading = true
     previewSheetOpen = true
     previewRetryAction = { openMagnetPreview(link) }
-    scope.launch {
-      container.engine.inspectMagnet(link)
+    previewJob = scope.launch {
+      val result = container.engine.inspectMagnet(link)
+      if (seq != previewSeq) return@launch
+      result
         .onSuccess { previewData = it }
         .onFailure { previewError = it.message ?: "Couldn't inspect that magnet link." }
       previewLoading = false
@@ -259,35 +283,9 @@ fun LibraryScreen(
     container.homeDiscovery.ensureLoaded()
   }
 
-  // Refresh history only on key lifecycle events: track changes or play/pause transitions
-  LaunchedEffect(playbackState.infoHash, playbackState.fileIndex, playbackState.isPlaying) {
+  // Refresh history after persisted DB commits or track transitions (avoids racing async pause writes)
+  LaunchedEffect(playbackState.infoHash, playbackState.fileIndex, historyRevision) {
     refreshHistory()
-  }
-
-  LaunchedEffect(container) {
-    container.pendingTorrent.collect { hash ->
-      if (hash != null) {
-        container.pendingTorrent.value = null
-        onOpenTorrent(hash)
-      }
-    }
-  }
-
-  LaunchedEffect(container) {
-    container.pendingPreview.collect { preview ->
-      if (preview != null) {
-        container.pendingPreview.value = null
-        previewTitle = preview.title
-        previewSourceLabel = preview.sourceLabel
-        previewCoverUrl = preview.coverUrl
-        previewData = preview
-        previewError = null
-        previewLoading = false
-        previewAdding = false
-        previewRetryAction = null
-        previewSheetOpen = true
-      }
-    }
   }
 
   val filePicker =
@@ -307,11 +305,14 @@ fun LibraryScreen(
         container.engine
           .inspectTorrentBytes(bytes)
           .onSuccess { preview ->
+            previewJob?.cancel()
+            previewSeq++
             previewTitle = preview.title
             previewSourceLabel = preview.sourceLabel
             previewCoverUrl = preview.coverUrl
             previewData = preview
             previewError = null
+            previewAddError = null
             previewLoading = false
             previewAdding = false
             previewRetryAction = null
@@ -884,19 +885,23 @@ fun LibraryScreen(
       preview = previewData,
       loading = previewLoading,
       error = previewError,
+      addError = previewAddError,
       adding = previewAdding,
       onAdd = { preview ->
+        val seq = previewSeq
         previewAdding = true
-        previewError = null
+        previewAddError = null
         scope.launch {
-          container.addPreview(preview)
+          val result = container.addPreview(preview)
+          if (seq != previewSeq) return@launch
+          result
             .onSuccess { hash ->
               closePreview()
               onOpenTorrent(hash)
             }
             .onFailure {
               previewAdding = false
-              previewError = it.message ?: "Could not add this torrent."
+              previewAddError = it.message ?: "Could not add this torrent."
             }
         }
       },

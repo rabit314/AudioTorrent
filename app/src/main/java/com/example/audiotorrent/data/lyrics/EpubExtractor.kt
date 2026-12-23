@@ -6,16 +6,22 @@ import org.jsoup.nodes.TextNode
 import org.jsoup.parser.Parser
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.nio.charset.Charset
 import java.util.Base64
 import java.util.Locale
 import java.util.zip.ZipInputStream
 
 object EpubExtractor {
-  private val CHAPTER_PATTERN = Regex("(?m)^(?:chapter|part|section|book)\\s+([0-9ivxlcdm]+|[a-z]+)[\t :.-]*([^\r\n]*)", RegexOption.IGNORE_CASE)
+  private val CHAPTER_PATTERN = Regex(
+    "(?m)^(?:(?:chapter|part|section|book)\\s+(?:\\d{1,4}|[ivxlcdm]{1,7}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)(?:\\b|[\\t :.\\-–—])|(?:prologue|epilogue)\\b)[^\\r\\n]*$",
+    RegexOption.IGNORE_CASE,
+  )
+  private val XML_ENCODING_REGEX = Regex("""<\?xml[^>]*encoding\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
   private val WHITESPACE_REGEX = Regex("\\s+")
   private val HORIZONTAL_WS_REGEX = Regex("[ \\t]+")
   private val MULTI_NEWLINE_REGEX = Regex("\\n{3,}")
   private const val MAX_FB2_EXPANDED = 24 * 1024 * 1024
+  private const val MAX_ZIP_ENTRIES = 10_000
 
   fun extractBookFromBytes(bytes: ByteArray, fileName: String): EpubBook {
     val lower = fileName.lowercase()
@@ -23,11 +29,11 @@ object EpubExtractor {
       return EpubStructureParser.parse(ByteArrayInputStream(bytes))
     }
     if (lower.endsWith(".fb2")) {
-      return parseFb2(String(bytes, Charsets.UTF_8), fileName)
+      return parseFb2Bytes(bytes, fileName)
     }
 
     // TXT file handling: split by Chapter headers if present, or split into sensible segments
-    val rawText = String(bytes, Charsets.UTF_8)
+    val rawText = decodeTextBytes(bytes)
     val title = fileName.substringBeforeLast('.')
     val chapters = parseTextIntoChapters(rawText)
     return EpubBook(title, "Unknown Author", chapters)
@@ -35,12 +41,48 @@ object EpubExtractor {
 
   fun extractZipBookFromBytes(bytes: ByteArray, fileName: String): EpubBook {
     val epubError = runCatching { return EpubStructureParser.parse(ByteArrayInputStream(bytes)) }.exceptionOrNull()
-    val fb2Bytes = extractFb2EntryFromZip(bytes)
+    val fb2Bytes = extractEntryByExtensionFromZip(bytes, ".fb2")
     if (fb2Bytes != null) {
-      return parseFb2(String(fb2Bytes, Charsets.UTF_8), fileName)
+      return parseFb2Bytes(fb2Bytes, fileName)
+    }
+    val txtBytes = extractEntryByExtensionFromZip(bytes, ".txt")
+    if (txtBytes != null) {
+      val rawText = decodeTextBytes(txtBytes)
+      val title = fileName.removeSuffix(".zip").substringBeforeLast('.').ifBlank { "Imported Book" }
+      val chapters = parseTextIntoChapters(rawText)
+      require(chapters.isNotEmpty()) { "This archive does not contain readable text." }
+      return EpubBook(title, "Unknown Author", chapters)
     }
     if (epubError != null) throw epubError
-    error("This archive does not contain a readable EPUB or FB2 book.")
+    error("This archive does not contain a readable EPUB, FB2, or TXT book.")
+  }
+
+  fun parseFb2Bytes(bytes: ByteArray, fallbackFileName: String): EpubBook =
+    parseFb2(decodeXmlBytes(bytes), fallbackFileName)
+
+  internal fun decodeXmlBytes(bytes: ByteArray): String {
+    if (bytes.size >= 2) {
+      if (bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+      if (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+    }
+    if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+      return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+    }
+    val asciiHead = String(bytes, 0, minOf(bytes.size, 512), Charsets.ISO_8859_1)
+    val declared = XML_ENCODING_REGEX.find(asciiHead)?.groupValues?.getOrNull(1)?.trim()
+    val charset = declared?.let { name -> runCatching { Charset.forName(name) }.getOrNull() } ?: Charsets.UTF_8
+    return String(bytes, charset)
+  }
+
+  private fun decodeTextBytes(bytes: ByteArray): String {
+    if (bytes.size >= 2) {
+      if (bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+      if (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+    }
+    if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+      return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+    }
+    return String(bytes, Charsets.UTF_8)
   }
 
   fun parseFb2(xml: String, fallbackFileName: String): EpubBook {
@@ -141,17 +183,19 @@ object EpubExtractor {
     return BookImageUtils.extractPlacementsFromSentinels(normalized, drafts)
   }
 
-  private fun extractFb2EntryFromZip(bytes: ByteArray): ByteArray? {
+  private fun extractEntryByExtensionFromZip(bytes: ByteArray, suffix: String): ByteArray? {
+    var entryCount = 0
     ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
       var entry = zip.nextEntry
       while (entry != null) {
-        if (!entry.isDirectory && entry.name.endsWith(".fb2", ignoreCase = true)) {
+        require(++entryCount <= MAX_ZIP_ENTRIES) { "Archive contains too many files." }
+        if (!entry.isDirectory && entry.name.endsWith(suffix, ignoreCase = true)) {
           val out = ByteArrayOutputStream()
           val buf = ByteArray(8192)
           while (true) {
             val n = zip.read(buf)
             if (n < 0) break
-            require(out.size() + n <= MAX_FB2_EXPANDED) { "FB2 archive exceeds the import limit." }
+            require(out.size() + n <= MAX_FB2_EXPANDED) { "Archive entry exceeds the import limit." }
             out.write(buf, 0, n)
           }
           return out.toByteArray()
@@ -167,28 +211,50 @@ object EpubExtractor {
     val clean = text.trim()
     if (clean.isBlank()) return emptyList()
 
-    val matches = CHAPTER_PATTERN.findAll(clean).toList()
+    val matches = CHAPTER_PATTERN.findAll(clean).filter { match ->
+      val line = match.value.trim()
+      // Reject unwrapped narrative prose lines that happen to start with "Chapter one of..."
+      line.length <= 100 && !(line.length > 65 && line.endsWith('.'))
+    }.toList()
 
     if (matches.size >= 2) {
-      val result = ArrayList<EpubChapter>()
+      val result = ArrayList<EpubChapter>(matches.size + 1)
+      var chapterNum = 1
+      val leading = clean.substring(0, matches[0].range.first).trim()
+      if (leading.isNotBlank()) {
+        val leadingWords = leading.split(WHITESPACE_REGEX).count { it.isNotBlank() }
+        result.add(
+          EpubChapter(
+            index = chapterNum,
+            id = "txt_ch_$chapterNum",
+            href = "ch_$chapterNum.txt",
+            title = "Front Matter",
+            text = leading,
+            wordCount = leadingWords,
+          )
+        )
+        chapterNum++
+      }
       for (i in matches.indices) {
         val start = matches[i].range.first
         val end = if (i + 1 < matches.size) matches[i + 1].range.first else clean.length
         val chunk = clean.substring(start, end).trim()
-        val titleLine = chunk.lines().firstOrNull()?.trim() ?: "Chapter ${i + 1}"
-        val content = if (chunk.lines().size > 1) chunk.lines().drop(1).joinToString("\n").trim() else chunk
+        val lines = chunk.lines()
+        val titleLine = lines.firstOrNull()?.trim() ?: "Chapter $chapterNum"
+        val content = if (lines.size > 1) lines.drop(1).joinToString("\n").trim() else chunk
         val words = chunk.split(WHITESPACE_REGEX).count { it.isNotBlank() }
 
         result.add(
           EpubChapter(
-            index = i + 1,
-            id = "txt_ch_${i + 1}",
-            href = "ch_${i + 1}.txt",
+            index = chapterNum,
+            id = "txt_ch_$chapterNum",
+            href = "ch_$chapterNum.txt",
             title = titleLine.take(80),
             text = content,
             wordCount = words,
           )
         )
+        chapterNum++
       }
       return result
     }

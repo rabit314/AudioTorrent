@@ -52,6 +52,7 @@ fun AudiobookSearchScreen(
   val scope = rememberCoroutineScope()
   val focus = LocalFocusManager.current
   var query by rememberSaveable { mutableStateOf(state.query) }
+  var initializedForEntry by rememberSaveable { mutableStateOf(false) }
   var recent by remember { mutableStateOf<List<String>>(emptyList()) }
   var selected by remember { mutableStateOf<AudioBookItem?>(null) }
   var detail by remember { mutableStateOf<AudioBookDetail?>(null) }
@@ -66,11 +67,15 @@ fun AudiobookSearchScreen(
   }
   LaunchedEffect(initialSource) {
     refreshRecent()
-    if (initialSource != null) {
-      query = ""
-      search.search("", initialSource)
-    } else if (!state.started) {
-      search.search("", null)
+    if (!initializedForEntry) {
+      initializedForEntry = true
+      if (initialSource != null) {
+        query = ""
+        search.search("", initialSource)
+      } else if (!state.started || state.source != null) {
+        query = ""
+        search.search("", null)
+      }
     }
   }
   LaunchedEffect(selected) {
@@ -224,15 +229,35 @@ fun AudiobookSearchScreen(
   var previewDetail by remember { mutableStateOf<AudioBookDetail?>(null) }
   var previewData by remember { mutableStateOf<TorrentPreview?>(null) }
   var previewError by remember { mutableStateOf<String?>(null) }
+  var previewAddError by remember { mutableStateOf<String?>(null) }
   var previewAdding by remember { mutableStateOf(false) }
+  var previewJob by remember { mutableStateOf<Job?>(null) }
+  var previewSeq by remember { mutableLongStateOf(0L) }
+
+  fun dismissPreview() {
+    previewSeq++
+    previewJob?.cancel()
+    previewJob = null
+    previewDetail = null
+    previewData = null
+    previewError = null
+    previewAddError = null
+    inspecting = false
+    previewAdding = false
+  }
 
   fun startInspect(loaded: AudioBookDetail) {
+    previewJob?.cancel()
+    val seq = ++previewSeq
     previewDetail = loaded
     previewData = null
     previewError = null
+    previewAddError = null
     inspecting = true
-    scope.launch {
-      container.inspectAudiobook(loaded)
+    previewJob = scope.launch {
+      val result = container.inspectAudiobook(loaded)
+      if (seq != previewSeq) return@launch
+      result
         .onSuccess { previewData = it }
         .onFailure { previewError = it.message ?: "Could not inspect files." }
       inspecting = false
@@ -320,32 +345,29 @@ fun AudiobookSearchScreen(
       preview = previewData,
       loading = inspecting,
       error = previewError,
+      addError = previewAddError,
       adding = previewAdding,
       onAdd = { preview ->
+        val seq = previewSeq
         previewAdding = true
-        previewError = null
+        previewAddError = null
         scope.launch {
-          container.addPreview(preview)
+          val result = container.addPreview(preview)
+          if (seq != previewSeq) return@launch
+          result
             .onSuccess { hash ->
-              previewAdding = false
-              previewDetail = null
-              previewData = null
+              dismissPreview()
               selected = null
               onOpenTorrent(hash)
             }
             .onFailure {
               previewAdding = false
-              previewError = it.message ?: "Could not add this audiobook."
+              previewAddError = it.message ?: "Could not add this audiobook."
             }
         }
       },
       onRetry = { startInspect(loaded) },
-      onDismiss = {
-        previewDetail = null
-        previewData = null
-        previewError = null
-        inspecting = false
-      },
+      onDismiss = { dismissPreview() },
     )
   }
 }
