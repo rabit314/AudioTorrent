@@ -773,7 +773,7 @@ fun LibraryScreen(
               onCheckedChange = { deleteDiskFiles = it },
             )
             Spacer(Modifier.width(8.dp))
-            Text("Also delete downloaded audio files from phone storage")
+            Text("Also delete downloaded files from phone storage")
           }
         }
       },
@@ -1548,8 +1548,19 @@ private fun TorrentCard(
     )
 
     if (torrent.hasMetadata) {
+      val audioCount = torrent.audioFiles.size
+      val otherCount = torrent.nonAudioFiles.size
+      val fileSummary = when {
+        audioCount > 0 && otherCount > 0 ->
+          "$audioCount audio chapter${if (audioCount == 1) "" else "s"} · $otherCount other file${if (otherCount == 1) "" else "s"}"
+        audioCount > 0 ->
+          "$audioCount audio chapter${if (audioCount == 1) "" else "s"}"
+        otherCount > 0 ->
+          "$otherCount file${if (otherCount == 1) "" else "s"}"
+        else -> "0 files"
+      }
       Text(
-        "${torrent.audioFiles.size} audio chapter${if (torrent.audioFiles.size == 1) "" else "s"}",
+        fileSummary,
         style = MaterialTheme.typography.bodySmall,
         color = colors.onSurfaceVariant,
       )

@@ -230,4 +230,106 @@ class TorrentFileSearchAndDeleteTest {
       context.deleteDatabase(dbName)
     }
   }
+
+  @Test
+  fun mixedTorrentShowsTypeChipsDefaultsToAllAndKeepsAudioOnlyPlaybackQueue() {
+    val mixedFiles = listOf(
+      AudioFile(0, "Book/01 - Opening.mp3", "01 - Opening.mp3", 100_000L, 100_000L, isAudio = true),
+      AudioFile(1, "Book/02 - Finale.mp3", "02 - Finale.mp3", 100_000L, 0L, isAudio = true),
+      AudioFile(2, "Book/cover.jpg", "cover.jpg", 20_000L, 20_000L, isAudio = false),
+      AudioFile(3, "Book/companion.epub", "companion.epub", 50_000L, 0L, isAudio = false),
+      AudioFile(4, "Book/release.nfo", "release.nfo", 2_000L, 2_000L, isAudio = false),
+    )
+    val torrent = sampleTorrent().copy(files = mixedFiles)
+    var playedQueueSize = -1
+    var openedOtherIndex = -1
+
+    compose.setContent {
+      MaterialTheme {
+        TorrentDetailContent(
+          infoHash = torrent.infoHash,
+          torrent = torrent,
+          activePlaybackHash = null,
+          activePlaybackFileIndex = -1,
+          preparingFileIndex = null,
+          deletingFileIndices = emptySet(),
+          errorMessage = null,
+          onDismissError = {},
+          onBack = {},
+          onToggleBookDownload = {},
+          onToggleFileDownload = { _, _ -> },
+          onPlayFile = { _, fullQueue -> playedQueueSize = fullQueue.size },
+          onDeleteLocalFiles = {},
+          onRemoveBook = {},
+          onOpenOtherFile = { openedOtherIndex = it.index },
+        )
+      }
+    }
+
+    // Defaults to All showing both audio and non-audio files.
+    compose.onNodeWithText("Files (5)").assertIsDisplayed()
+    compose.onNodeWithTag("file-type-filter-ALL").assertIsDisplayed()
+    compose.onNodeWithTag("file-type-filter-AUDIO").assertIsDisplayed()
+    compose.onNodeWithTag("file-type-filter-OTHER").assertIsDisplayed()
+    compose.onNodeWithTag("torrent-file-row-0").assertIsDisplayed()
+    compose.onNodeWithTag("torrent-other-file-row-2").assertIsDisplayed()
+
+    // Playing audio from All still passes strictly audio tracks to ExoPlayer.
+    compose.onNodeWithContentDescription("Play 01 - Opening.mp3").performClick()
+    assertEquals(2, playedQueueSize)
+
+    // Filter to Other shows only non-audio files and opens downloaded cover.jpg.
+    compose.onNodeWithTag("file-type-filter-OTHER").performClick()
+    compose.onNodeWithText("Other files (3)").assertIsDisplayed()
+    compose.onNodeWithTag("torrent-file-row-0").assertDoesNotExist()
+    compose.onNodeWithTag("torrent-other-file-row-2").performClick()
+    assertEquals(2, openedOtherIndex)
+
+    // Scoped search finds non-audio files by extension too.
+    compose.onNodeWithTag("file-type-filter-ALL").performClick()
+    compose.onNodeWithTag("torrent-file-search").performTextInput("epub")
+    compose.onNodeWithText("Files (1 of 5)").assertIsDisplayed()
+    compose.onNodeWithTag("torrent-other-file-row-3").assertIsDisplayed()
+  }
+
+  @Test
+  fun nonAudioOnlyTorrentDisplaysFilesAndSupportsDownloadAll() {
+    val files = listOf(
+      AudioFile(0, "Pack/handbook.pdf", "handbook.pdf", 40_000L, 40_000L, isAudio = false),
+      AudioFile(1, "Pack/map.png", "map.png", 10_000L, 0L, isAudio = false),
+    )
+    val torrent = sampleTorrent().copy(files = files)
+    var bulkWanted: Boolean? = null
+    var openedIndex = -1
+
+    compose.setContent {
+      MaterialTheme {
+        TorrentDetailContent(
+          infoHash = torrent.infoHash,
+          torrent = torrent,
+          activePlaybackHash = null,
+          activePlaybackFileIndex = -1,
+          preparingFileIndex = null,
+          deletingFileIndices = emptySet(),
+          errorMessage = null,
+          onDismissError = {},
+          onBack = {},
+          onToggleBookDownload = { bulkWanted = it },
+          onToggleFileDownload = { _, _ -> },
+          onPlayFile = { _, _ -> },
+          onDeleteLocalFiles = {},
+          onRemoveBook = {},
+          onOpenOtherFile = { openedIndex = it.index },
+        )
+      }
+    }
+
+    compose.onNodeWithText("This torrent has no playable audio files.").assertDoesNotExist()
+    compose.onNodeWithText("Files (2)").assertIsDisplayed()
+    compose.onNodeWithTag("download-all-other-files").performClick()
+    assertEquals(true, bulkWanted)
+
+    compose.onNodeWithTag("torrent-other-file-row-0").performClick()
+    assertEquals(0, openedIndex)
+  }
 }

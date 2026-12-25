@@ -17,9 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,6 +54,7 @@ import com.example.audiotorrent.data.PreviewFile
 import com.example.audiotorrent.data.TorrentPreview
 import com.example.audiotorrent.data.filterPreviewFiles
 import com.example.audiotorrent.ui.formatBytes
+import com.example.audiotorrent.ui.torrent.TorrentFileActions
 
 /**
  * Reusable pre-add inspection sheet showing the exact files inside a torrent or catalog audiobook
@@ -78,7 +77,7 @@ fun TorrentPreviewSheet(
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
   var query by remember(preview) { mutableStateOf("") }
-  var showNonAudio by remember(preview) { mutableStateOf(false) }
+  var showNonAudio by remember(preview) { mutableStateOf(preview?.audioFiles?.isEmpty() == true) }
 
   ModalBottomSheet(
     onDismissRequest = { if (!adding) onDismiss() },
@@ -128,7 +127,7 @@ fun TorrentPreviewSheet(
               if (preview.totalBytes > 0L) {
                 append(" · ${formatBytes(preview.totalBytes)}")
               }
-              if (preview.nonAudioCount > 0) {
+              if (preview.audioFiles.isNotEmpty() && preview.nonAudioCount > 0) {
                 append(" · +${preview.nonAudioCount} other")
               }
             }
@@ -197,7 +196,7 @@ fun TorrentPreviewSheet(
             filterPreviewFiles(baseFiles, query)
           }
 
-          if (preview.nonAudioCount > 0) {
+          if (preview.audioFiles.isNotEmpty() && preview.nonAudioCount > 0) {
             Row(
               modifier = Modifier.fillMaxWidth(),
               horizontalArrangement = Arrangement.SpaceBetween,
@@ -220,7 +219,11 @@ fun TorrentPreviewSheet(
             }
           } else {
             Text(
-              text = "Audio files (${filteredFiles.size})",
+              text = if (preview.audioFiles.isNotEmpty()) {
+                "Audio files (${filteredFiles.size})"
+              } else {
+                "Files (${filteredFiles.size})"
+              },
               style = MaterialTheme.typography.labelLarge,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -254,7 +257,11 @@ fun TorrentPreviewSheet(
               contentAlignment = Alignment.Center,
             ) {
               Text(
-                text = if (query.isNotBlank()) "No files match \"${query.trim()}\"." else "No audio files found in this torrent.",
+                text = when {
+                  query.isNotBlank() -> "No files match \"${query.trim()}\"."
+                  preview.files.isEmpty() -> "No files found in this torrent."
+                  else -> "No audio files found in this torrent."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -292,7 +299,7 @@ fun TorrentPreviewSheet(
 
           Button(
             onClick = { onAdd(preview) },
-            enabled = !adding && preview.audioFiles.isNotEmpty(),
+            enabled = !adding && preview.files.isNotEmpty(),
             modifier = Modifier
               .fillMaxWidth()
               .testTag("preview-add-button"),
@@ -342,9 +349,9 @@ private fun PreviewFileRow(file: PreviewFile) {
       verticalAlignment = Alignment.CenterVertically,
     ) {
       Icon(
-        imageVector = if (file.isAudio) Icons.Default.AudioFile else Icons.Default.Description,
+        imageVector = TorrentFileActions.iconForKind(file.fileKind),
         contentDescription = null,
-        tint = if (file.isAudio) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.6f),
+        tint = if (file.isAudio) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.75f),
         modifier = Modifier.size(18.dp),
       )
       Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {

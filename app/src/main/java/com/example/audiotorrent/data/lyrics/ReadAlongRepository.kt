@@ -399,6 +399,70 @@ class ReadAlongRepository(
     startImport(track, selectedTracks) { Triple(bytes, name, mime) }
   }
 
+  /**
+   * Attaches a downloaded local ebook/transcript file directly from a torrent to one or more of
+   * that torrent's audio tracks, even if another book (or no book) is currently loaded in the player.
+   */
+  suspend fun attachLocalFileToTorrent(
+    infoHash: String,
+    targetTrackIndices: Set<Int>,
+    file: java.io.File,
+    displayName: String = file.name,
+  ): Result<String> {
+    if (targetTrackIndices.isEmpty()) {
+      return Result.failure(IllegalArgumentException("Select at least one audio track for read-along."))
+    }
+    return runCatching {
+      val bookTitle = withContext(Dispatchers.IO) {
+        require(file.isFile) { "The selected file is no longer available on disk." }
+        require(file.length() <= BookImport.MAX_BYTES) {
+          "File exceeds the ${BookImport.MAX_BYTES / 1024 / 1024} MB read-along import limit."
+        }
+        val bytes = file.inputStream().use { BookImport.read(it) }
+        val mime = com.example.audiotorrent.data.mimeTypeForFileName(displayName)
+        val type = BookImport.source(bytes, displayName, mime)
+        val book = if (type == TextSyncSource.LRC || type == TextSyncSource.SRT) {
+          val text = bytes.toString(Charsets.UTF_8)
+          require(LrcParser.detectAndParse(text).isNotEmpty()) { "No valid timestamps were found in this file." }
+          EpubBook(
+            displayName,
+            "Attached transcript",
+            listOf(EpubChapter(1, "transcript", displayName, displayName, text, ReadAlongText.tokens(text).size)),
+          )
+        } else {
+          BookImport.book(bytes, displayName)
+        }
+        require(book.chapters.isNotEmpty()) { "The selected file has no readable book text." }
+        val primaryTrack = ReadAlongTrack(infoHash, targetTrackIndices.min())
+        val stored = StoredReadAlongBook(
+          id = "$infoHash:${ReadAlongText.digest(bytes)}",
+          book = book,
+          fileName = displayName,
+          source = type,
+        )
+        store.attach(primaryTrack, stored, targetTrackIndices)
+        catalogMetadata.setScriptModeEnabled(infoHash, false)
+        book.title.ifBlank { displayName }
+      }
+      withContext(Dispatchers.Main.immediate) {
+        targetTrackIndices.forEach { idx -> explicitlyDetachedTracks -= ReadAlongTrack(infoHash, idx) }
+        val activeTrack = mutable.value.track
+        if (activeTrack != null && activeTrack.infoHash == infoHash && activeTrack.fileIndex in targetTrackIndices) {
+          invalidateCorrection()
+          generation++
+          val version = generation
+          pendingDownload = null
+          loadJob?.cancel(); importJob?.cancel(); analysisJob?.cancel(); lookupJob?.cancel(); bufferRetryJob?.cancel()
+          clearRecovery()
+          transcribeFullTrack = false
+          inFlightWindowStartMs = null; inFlightWindowEndMs = null; inFlightWindowLines = emptyList()
+          load(activeTrack, version)
+        }
+      }
+      bookTitle
+    }
+  }
+
   fun searchBooks(query: String, force: Boolean = false, title: String = query, author: String = "",
     provider: TextProvider = TextProvider.ALL) {
     val track = mutable.value.track ?: return

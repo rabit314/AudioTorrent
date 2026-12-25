@@ -1,5 +1,7 @@
 package com.example.audiotorrent.ui.torrent
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -29,14 +31,15 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -74,6 +77,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -86,12 +90,15 @@ import coil.compose.AsyncImage
 import com.example.audiotorrent.AppContainer
 import com.example.audiotorrent.data.AudioFile
 import com.example.audiotorrent.data.NATURAL_PATH_COMPARATOR
+import com.example.audiotorrent.data.ReadAlongAttachScope
 import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.filterTorrentFiles
+import com.example.audiotorrent.data.resolveReadAlongAttachScope
 import com.example.audiotorrent.playback.QueueTrack
 import com.example.audiotorrent.ui.formatBytes
 import com.example.audiotorrent.ui.formatDuration
 import com.example.audiotorrent.ui.formatRate
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -113,6 +120,7 @@ fun TorrentScreen(
     initialValue = remember(container, infoHash) { container.findBook(infoHash) }
   )
   val playbackState by container.playback.metaState.collectAsStateWithLifecycle()
+  val context = LocalContext.current
   val scope = rememberCoroutineScope()
 
   LaunchedEffect(infoHash) {
@@ -126,6 +134,97 @@ fun TorrentScreen(
   var preparing by remember { mutableStateOf<Int?>(null) }
   var deletingFileIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
   var error by remember { mutableStateOf<String?>(null) }
+  var statusMessage by remember { mutableStateOf<String?>(null) }
+  var pendingOpenFileIndex by remember(infoHash) { mutableStateOf<Int?>(null) }
+  var viewerTarget by remember(infoHash) { mutableStateOf<Pair<AudioFile, File>?>(null) }
+  var actionSheetTarget by remember(infoHash) { mutableStateOf<Pair<AudioFile, File>?>(null) }
+  var pendingExportTarget by remember(infoHash) { mutableStateOf<Pair<AudioFile, File>?>(null) }
+  var pendingDeleteFromSheet by remember(infoHash) { mutableStateOf<AudioFile?>(null) }
+  var pendingReadAlongChoice by remember(infoHash) { mutableStateOf<Pair<AudioFile, ReadAlongAttachScope>?>(null) }
+  var attachingReadAlong by remember(infoHash) { mutableStateOf(false) }
+
+  val exportLauncher = rememberLauncherForActivityResult(
+    ActivityResultContracts.CreateDocument("*/*"),
+  ) { uri ->
+    val target = pendingExportTarget
+    pendingExportTarget = null
+    if (uri == null || target == null) return@rememberLauncherForActivityResult
+    scope.launch {
+      TorrentFileActions.exportFileToUri(context, target.second, uri)
+        .onSuccess { bytes ->
+          statusMessage = "Saved copy of \"${target.first.name}\" (${formatBytes(bytes)})."
+        }
+        .onFailure {
+          error = it.message ?: "Couldn't save a copy of ${target.first.name}."
+        }
+    }
+  }
+
+  fun openResolvedFile(fileMeta: AudioFile, preferActionsSheet: Boolean = false) {
+    scope.launch {
+      val resolved = withContext(Dispatchers.IO) {
+        container.resolveLocalTorrentFile(infoHash, fileMeta.index)
+      }
+      resolved
+        .onSuccess { localFile ->
+          if (preferActionsSheet || !fileMeta.canViewInApp) {
+            actionSheetTarget = fileMeta to localFile
+          } else {
+            viewerTarget = fileMeta to localFile
+          }
+        }
+        .onFailure {
+          error = it.message ?: "Couldn't open ${fileMeta.name}."
+        }
+    }
+  }
+
+  fun attachCompanionFile(fileMeta: AudioFile, targetIndices: Set<Int>) {
+    scope.launch {
+      attachingReadAlong = true
+      viewerTarget = null
+      actionSheetTarget = null
+      container.attachTorrentFileToReadAlong(
+        infoHash = infoHash,
+        targetTrackIndices = targetIndices,
+        fileIndex = fileMeta.index,
+        displayName = fileMeta.name,
+      )
+        .onSuccess { title ->
+          statusMessage = "Attached \"$title\" for Read-Along (${targetIndices.size} audio ${if (targetIndices.size == 1) "track" else "tracks"})."
+        }
+        .onFailure {
+          error = it.message ?: "Couldn't attach ${fileMeta.name} for Read-Along."
+        }
+      attachingReadAlong = false
+    }
+  }
+
+  fun requestReadAlongAttach(fileMeta: AudioFile) {
+    val currentTorrent = torrent ?: return
+    val attachScope = resolveReadAlongAttachScope(currentTorrent.audioFiles, fileMeta)
+    if (attachScope.allAudioIndices.isEmpty()) {
+      error = "This torrent has no audio tracks to attach Read-Along text to."
+      return
+    }
+    if (attachScope.hasDistinctFolderSubset) {
+      pendingReadAlongChoice = fileMeta to attachScope
+    } else {
+      attachCompanionFile(fileMeta, attachScope.allAudioIndices)
+    }
+  }
+
+  LaunchedEffect(torrent?.files, pendingOpenFileIndex) {
+    val targetIdx = pendingOpenFileIndex ?: return@LaunchedEffect
+    val currentFile = torrent?.files?.firstOrNull { it.index == targetIdx } ?: run {
+      pendingOpenFileIndex = null
+      return@LaunchedEffect
+    }
+    if (currentFile.isDownloaded) {
+      pendingOpenFileIndex = null
+      openResolvedFile(currentFile, preferActionsSheet = false)
+    }
+  }
 
   TorrentDetailContent(
     infoHash = infoHash,
@@ -138,7 +237,18 @@ fun TorrentScreen(
     onDismissError = { error = null },
     onBack = onBack,
     onToggleBookDownload = { wanted -> container.setBookDownloadWanted(infoHash, wanted) },
-    onToggleFileDownload = { fileIndex, wanted -> container.setFileDownloadWanted(infoHash, fileIndex, wanted) },
+    onToggleFileDownload = { fileIndex, wanted ->
+      if (!wanted && pendingOpenFileIndex == fileIndex) {
+        pendingOpenFileIndex = null
+      }
+      container.setFileDownloadWanted(infoHash, fileIndex, wanted)
+    },
+    onToggleFilesDownload = { indices, wanted ->
+      if (!wanted && pendingOpenFileIndex in indices) {
+        pendingOpenFileIndex = null
+      }
+      container.setFilesDownloadWanted(infoHash, indices, wanted)
+    },
     onPlayFile = { file, fullSortedQueue ->
       val currentTorrent = torrent ?: return@TorrentDetailContent
       scope.launch {
@@ -163,7 +273,35 @@ fun TorrentScreen(
         preparing = null
       }
     },
+    onOpenOtherFile = { file ->
+      if (file.isDownloaded) {
+        openResolvedFile(file, preferActionsSheet = false)
+      } else {
+        pendingOpenFileIndex = file.index
+        if (!file.isWanted) {
+          container.setFileDownloadWanted(infoHash, file.index, true)
+        }
+      }
+    },
+    onShowOtherFileActions = { file ->
+      if (file.isDownloaded) {
+        openResolvedFile(file, preferActionsSheet = true)
+      } else {
+        pendingOpenFileIndex = file.index
+        if (!file.isWanted) {
+          container.setFileDownloadWanted(infoHash, file.index, true)
+        }
+      }
+    },
+    pendingOpenFileIndex = pendingOpenFileIndex,
+    onCancelPendingOpen = { pendingOpenFileIndex = null },
+    statusMessage = statusMessage,
+    onDismissStatus = { statusMessage = null },
+    attachingReadAlong = attachingReadAlong,
     onDeleteLocalFiles = { indices ->
+      if (pendingOpenFileIndex in indices) pendingOpenFileIndex = null
+      if (viewerTarget?.first?.index in indices) viewerTarget = null
+      if (actionSheetTarget?.first?.index in indices) actionSheetTarget = null
       scope.launch {
         deletingFileIndices = indices
         container.deleteLocalFiles(infoHash, indices)
@@ -182,6 +320,123 @@ fun TorrentScreen(
     },
     modifier = modifier,
   )
+
+  viewerTarget?.let { (fileMeta, localFile) ->
+    TorrentFileViewerDialog(
+      fileMeta = fileMeta,
+      localFile = localFile,
+      canAttachToReadAlong = fileMeta.canAttachToReadAlong && (torrent?.audioFiles?.isNotEmpty() == true),
+      onAttachToReadAlong = { requestReadAlongAttach(fileMeta) },
+      onOpenExternal = {
+        TorrentFileActions.openWithExternalApp(context, localFile, fileMeta.name)
+          .onFailure { error = it.message ?: "Couldn't open ${fileMeta.name}." }
+      },
+      onSaveCopy = {
+        pendingExportTarget = fileMeta to localFile
+        exportLauncher.launch(fileMeta.name)
+      },
+      onShare = {
+        TorrentFileActions.shareFile(context, localFile, fileMeta.name)
+          .onFailure { error = it.message ?: "Couldn't share ${fileMeta.name}." }
+      },
+      onDismiss = { viewerTarget = null },
+    )
+  }
+
+  actionSheetTarget?.let { (fileMeta, localFile) ->
+    OtherFileActionsSheet(
+      file = fileMeta,
+      hasAudioInTorrent = torrent?.audioFiles?.isNotEmpty() == true,
+      onViewInApp = { viewerTarget = fileMeta to localFile },
+      onAttachToReadAlong = { requestReadAlongAttach(fileMeta) },
+      onOpenExternal = {
+        TorrentFileActions.openWithExternalApp(context, localFile, fileMeta.name)
+          .onFailure { error = it.message ?: "Couldn't open ${fileMeta.name}." }
+      },
+      onSaveCopy = {
+        pendingExportTarget = fileMeta to localFile
+        exportLauncher.launch(fileMeta.name)
+      },
+      onShare = {
+        TorrentFileActions.shareFile(context, localFile, fileMeta.name)
+          .onFailure { error = it.message ?: "Couldn't share ${fileMeta.name}." }
+      },
+      onDeleteLocal = { pendingDeleteFromSheet = fileMeta },
+      onDismiss = { actionSheetTarget = null },
+    )
+  }
+
+  pendingDeleteFromSheet?.let { file ->
+    AlertDialog(
+      onDismissRequest = { pendingDeleteFromSheet = null },
+      title = { Text("Delete local file?") },
+      text = {
+        Text(
+          "Delete the downloaded copy of \"${file.displayTitle}\" (${formatBytes(file.downloadedBytes)}) from storage? The torrent stays in your library so you can re-download it anytime.",
+        )
+      },
+      confirmButton = {
+        TextButton(
+          onClick = {
+            val targetIdx = file.index
+            pendingDeleteFromSheet = null
+            scope.launch {
+              deletingFileIndices = setOf(targetIdx)
+              container.deleteLocalFiles(infoHash, setOf(targetIdx))
+                .onFailure { error = it.message ?: "Couldn't delete downloaded file." }
+              deletingFileIndices = emptySet()
+            }
+          },
+        ) {
+          Text("Delete file", color = MaterialTheme.colorScheme.error)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { pendingDeleteFromSheet = null }) { Text("Cancel") }
+      },
+    )
+  }
+
+  pendingReadAlongChoice?.let { (fileMeta, attachScope) ->
+    val folderLabel = fileMeta.directory.ifBlank { "this folder" }
+    AlertDialog(
+      onDismissRequest = { pendingReadAlongChoice = null },
+      title = { Text("Attach for Read-Along") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text("Choose which audio tracks should use \"${fileMeta.name}\":")
+          Text(
+            "Matching folder: $folderLabel (${attachScope.matchingFolderIndices.size} of ${attachScope.allAudioIndices.size} audio tracks)",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      },
+      confirmButton = {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          TextButton(
+            onClick = {
+              pendingReadAlongChoice = null
+              attachCompanionFile(fileMeta, attachScope.allAudioIndices)
+            },
+          ) {
+            Text("All (${attachScope.allAudioIndices.size})")
+          }
+          TextButton(
+            onClick = {
+              pendingReadAlongChoice = null
+              attachCompanionFile(fileMeta, attachScope.matchingFolderIndices)
+            },
+          ) {
+            Text("This folder (${attachScope.matchingFolderIndices.size})")
+          }
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { pendingReadAlongChoice = null }) { Text("Cancel") }
+      },
+    )
+  }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -202,6 +457,16 @@ internal fun TorrentDetailContent(
   onDeleteLocalFiles: (Set<Int>) -> Unit,
   onRemoveBook: (Boolean) -> Unit,
   onToggleFilePlayed: (AudioFile, Boolean) -> Unit = { _, _ -> },
+  onToggleFilesDownload: (Set<Int>, Boolean) -> Unit = { indices, wanted ->
+    indices.forEach { onToggleFileDownload(it, wanted) }
+  },
+  onOpenOtherFile: (AudioFile) -> Unit = {},
+  onShowOtherFileActions: (AudioFile) -> Unit = {},
+  pendingOpenFileIndex: Int? = null,
+  onCancelPendingOpen: () -> Unit = {},
+  statusMessage: String? = null,
+  onDismissStatus: () -> Unit = {},
+  attachingReadAlong: Boolean = false,
   modifier: Modifier = Modifier,
 ) {
   val focusManager = LocalFocusManager.current
@@ -211,10 +476,11 @@ internal fun TorrentDetailContent(
   var pendingPlayedActionFile by remember(infoHash) { mutableStateOf<AudioFile?>(null) }
   var showClearAllOfflineDialog by remember(infoHash) { mutableStateOf(false) }
   var sortOrder by remember(infoHash) { mutableStateOf(FileSortOrder.TORRENT_ORDER) }
+  var typeFilter by rememberSaveable(infoHash) { mutableStateOf(FileTypeFilter.ALL) }
   var playedFilter by rememberSaveable(infoHash) { mutableStateOf(FilePlayedFilter.ALL) }
   var fileQuery by rememberSaveable(infoHash) { mutableStateOf("") }
 
-  val sortedFiles = remember(torrent?.audioFiles, sortOrder) {
+  val sortedAudioFiles = remember(torrent?.audioFiles, sortOrder) {
     val list = torrent?.audioFiles ?: emptyList()
     when (sortOrder) {
       FileSortOrder.TORRENT_ORDER -> list
@@ -223,26 +489,73 @@ internal fun TorrentDetailContent(
     }
   }
 
-  val touchedCount = remember(sortedFiles) { sortedFiles.count { it.isTouched } }
-  val playedCount = remember(sortedFiles) { sortedFiles.count { it.isPlayed } }
+  val sortedOtherFiles = remember(torrent?.nonAudioFiles, sortOrder) {
+    val list = torrent?.nonAudioFiles ?: emptyList()
+    when (sortOrder) {
+      FileSortOrder.TORRENT_ORDER -> list
+      FileSortOrder.NATURAL_PATH -> list.sortedWith(NATURAL_PATH_COMPARATOR)
+      FileSortOrder.SIZE_DESC -> list.sortedByDescending { it.size }
+    }
+  }
 
-  LaunchedEffect(touchedCount) {
-    if (touchedCount == 0 && playedFilter != FilePlayedFilter.ALL) {
+  val allSortedFiles = remember(torrent?.files, torrent?.catalogBook, sortedAudioFiles, sortedOtherFiles, sortOrder) {
+    if (torrent == null) {
+      emptyList()
+    } else if (torrent.catalogBook != null) {
+      sortedAudioFiles + sortedOtherFiles
+    } else {
+      when (sortOrder) {
+        FileSortOrder.TORRENT_ORDER -> torrent.files.sortedBy { it.index }
+        FileSortOrder.NATURAL_PATH -> torrent.files.sortedWith(NATURAL_PATH_COMPARATOR)
+        FileSortOrder.SIZE_DESC -> torrent.files.sortedByDescending { it.size }
+      }
+    }
+  }
+
+  val hasAudio = sortedAudioFiles.isNotEmpty()
+  val hasOther = sortedOtherFiles.isNotEmpty()
+  val effectiveTypeFilter = when {
+    !hasOther -> FileTypeFilter.AUDIO
+    !hasAudio -> FileTypeFilter.OTHER
+    else -> typeFilter
+  }
+
+  val baseFiles = remember(effectiveTypeFilter, allSortedFiles, sortedAudioFiles, sortedOtherFiles) {
+    when (effectiveTypeFilter) {
+      FileTypeFilter.ALL -> allSortedFiles
+      FileTypeFilter.AUDIO -> sortedAudioFiles
+      FileTypeFilter.OTHER -> sortedOtherFiles
+    }
+  }
+
+  val touchedCount = remember(sortedAudioFiles) { sortedAudioFiles.count { it.isTouched } }
+  val playedCount = remember(sortedAudioFiles) { sortedAudioFiles.count { it.isPlayed } }
+
+  LaunchedEffect(touchedCount, effectiveTypeFilter) {
+    if ((touchedCount == 0 || effectiveTypeFilter == FileTypeFilter.OTHER) && playedFilter != FilePlayedFilter.ALL) {
       playedFilter = FilePlayedFilter.ALL
     }
   }
 
-  val filteredFiles = remember(sortedFiles, fileQuery, playedFilter) {
-    val byQuery = filterTorrentFiles(sortedFiles, fileQuery)
-    when (playedFilter) {
-      FilePlayedFilter.ALL -> byQuery
-      FilePlayedFilter.UNPLAYED -> byQuery.filter { !it.isTouched }
-      FilePlayedFilter.PLAYED -> byQuery.filter { it.isTouched }
+  val filteredFiles = remember(baseFiles, fileQuery, playedFilter, effectiveTypeFilter) {
+    val byQuery = filterTorrentFiles(baseFiles, fileQuery)
+    if (effectiveTypeFilter == FileTypeFilter.OTHER) {
+      byQuery
+    } else {
+      when (playedFilter) {
+        FilePlayedFilter.ALL -> byQuery
+        FilePlayedFilter.UNPLAYED -> byQuery.filter { it.isAudio && !it.isTouched }
+        FilePlayedFilter.PLAYED -> byQuery.filter { it.isAudio && it.isTouched }
+      }
     }
   }
 
-  val downloadedFiles = remember(torrent?.audioFiles) {
-    torrent?.audioFiles?.filter { it.downloadedBytes > 0L }.orEmpty()
+  val downloadedFiles = remember(torrent?.files) {
+    torrent?.files?.filter { it.downloadedBytes > 0L }.orEmpty()
+  }
+
+  val pendingOpenFile = remember(torrent?.files, pendingOpenFileIndex) {
+    pendingOpenFileIndex?.let { idx -> torrent?.files?.firstOrNull { it.index == idx } }
   }
 
   val isCheckingFiles = torrent?.state == "Checking files"
@@ -354,10 +667,80 @@ internal fun TorrentDetailContent(
           }
         }
 
-        if (torrent.audioFiles.isNotEmpty()) {
+        if (attachingReadAlong) {
+          Spacer(Modifier.height(8.dp))
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.width(8.dp))
+            Text(
+              "Attaching companion text for Read-Along…",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.primary,
+            )
+          }
+        }
+
+        if (pendingOpenFile != null && !pendingOpenFile.isDownloaded) {
+          Spacer(Modifier.height(8.dp))
+          Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+              Text(
+                text = "Downloading ${pendingOpenFile.name} (${(pendingOpenFile.progress * 100).toInt()}%) — will open when ready",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+              )
+              TextButton(onClick = onCancelPendingOpen) { Text("Cancel") }
+            }
+          }
+        }
+
+        if (!statusMessage.isNullOrBlank()) {
+          Spacer(Modifier.height(8.dp))
+          Surface(
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth().testTag("torrent-status-banner"),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Text(
+                text = statusMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.weight(1f),
+              )
+              IconButton(onClick = onDismissStatus, modifier = Modifier.size(28.dp)) {
+                Icon(
+                  Icons.Default.Close,
+                  contentDescription = "Dismiss message",
+                  tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                  modifier = Modifier.size(16.dp),
+                )
+              }
+            }
+          }
+        }
+
+        if (allSortedFiles.isNotEmpty()) {
           Spacer(Modifier.height(12.dp))
-          val allWanted = torrent.audioFiles.all { it.isWanted || it.isDownloaded }
-          val resumeFile = pickResumeFile(sortedFiles)
+          val allAudioWanted = hasAudio && sortedAudioFiles.all { it.isWanted || it.isDownloaded }
+          val allOtherWanted = hasOther && sortedOtherFiles.all { it.isWanted || it.isDownloaded }
+          val resumeFile = if (hasAudio) pickResumeFile(sortedAudioFiles) else null
           FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -366,13 +749,13 @@ internal fun TorrentDetailContent(
             if (resumeFile != null) {
               FilledTonalButton(
                 enabled = preparingFileIndex == null && !isDeletingAny,
-                onClick = { onPlayFile(resumeFile, sortedFiles) },
+                onClick = { onPlayFile(resumeFile, sortedAudioFiles) },
               ) {
                 Text(
                   when {
                     !resumeFile.isPlayed && resumeFile.savedPositionMs > 3000L ->
                       "Resume #${resumeFile.index + 1} · ${formatDuration(resumeFile.savedPositionMs)}"
-                    resumeFile != sortedFiles.firstOrNull() ->
+                    resumeFile != sortedAudioFiles.firstOrNull() ->
                       "Play #${resumeFile.index + 1}"
                     else -> "Play from start"
                   },
@@ -380,11 +763,41 @@ internal fun TorrentDetailContent(
                 )
               }
             }
-            OutlinedButton(
-              enabled = !isDeletingAny && !isCheckingFiles,
-              onClick = { onToggleBookDownload(!allWanted) },
-            ) {
-              Text(if (allWanted) "Stop downloading all" else "Download all for offline")
+            when {
+              !hasOther -> {
+                OutlinedButton(
+                  enabled = !isDeletingAny && !isCheckingFiles,
+                  onClick = { onToggleBookDownload(!allAudioWanted) },
+                ) {
+                  Text(if (allAudioWanted) "Stop downloading all" else "Download all for offline")
+                }
+              }
+              !hasAudio -> {
+                OutlinedButton(
+                  enabled = !isDeletingAny && !isCheckingFiles,
+                  onClick = { onToggleBookDownload(!allOtherWanted) },
+                  modifier = Modifier.testTag("download-all-other-files"),
+                ) {
+                  Text(if (allOtherWanted) "Stop downloading all" else "Download all files")
+                }
+              }
+              effectiveTypeFilter == FileTypeFilter.OTHER -> {
+                OutlinedButton(
+                  enabled = !isDeletingAny && !isCheckingFiles,
+                  onClick = { onToggleFilesDownload(sortedOtherFiles.map { it.index }.toSet(), !allOtherWanted) },
+                  modifier = Modifier.testTag("download-all-other-files"),
+                ) {
+                  Text(if (allOtherWanted) "Stop downloading other" else "Download all other")
+                }
+              }
+              else -> {
+                OutlinedButton(
+                  enabled = !isDeletingAny && !isCheckingFiles,
+                  onClick = { onToggleBookDownload(!allAudioWanted) },
+                ) {
+                  Text(if (allAudioWanted) "Stop downloading audio" else "Download all audio")
+                }
+              }
             }
             if (downloadedFiles.isNotEmpty()) {
               OutlinedButton(
@@ -413,15 +826,24 @@ internal fun TorrentDetailContent(
             verticalAlignment = Alignment.CenterVertically,
           ) {
             val countText = buildString {
-              if (fileQuery.isNotBlank() || playedFilter != FilePlayedFilter.ALL) {
-                append("Audio files (${filteredFiles.size} of ${sortedFiles.size})")
-              } else {
-                append("Audio files (${sortedFiles.size})")
+              val labelPrefix = when {
+                !hasOther -> "Audio files"
+                !hasAudio -> "Files"
+                effectiveTypeFilter == FileTypeFilter.AUDIO -> "Audio files"
+                effectiveTypeFilter == FileTypeFilter.OTHER -> "Other files"
+                else -> "Files"
               }
-              if (playedCount > 0) {
-                append(" · $playedCount played")
-              } else if (touchedCount > 0) {
-                append(" · $touchedCount started")
+              if (fileQuery.isNotBlank() || playedFilter != FilePlayedFilter.ALL) {
+                append("$labelPrefix (${filteredFiles.size} of ${baseFiles.size})")
+              } else {
+                append("$labelPrefix (${baseFiles.size})")
+              }
+              if (effectiveTypeFilter != FileTypeFilter.OTHER) {
+                if (playedCount > 0) {
+                  append(" · $playedCount played")
+                } else if (touchedCount > 0) {
+                  append(" · $touchedCount started")
+                }
               }
             }
             Text(
@@ -446,7 +868,36 @@ internal fun TorrentDetailContent(
           }
         }
 
-        if (touchedCount > 0 || playedFilter != FilePlayedFilter.ALL) {
+        if (hasAudio && hasOther) {
+          item(key = "type-filter", contentType = "filter") {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              FilterChip(
+                selected = effectiveTypeFilter == FileTypeFilter.ALL,
+                onClick = { typeFilter = FileTypeFilter.ALL },
+                label = { Text("All (${allSortedFiles.size})") },
+                modifier = Modifier.testTag("file-type-filter-ALL"),
+              )
+              FilterChip(
+                selected = effectiveTypeFilter == FileTypeFilter.AUDIO,
+                onClick = { typeFilter = FileTypeFilter.AUDIO },
+                label = { Text("Audio (${sortedAudioFiles.size})") },
+                modifier = Modifier.testTag("file-type-filter-AUDIO"),
+              )
+              FilterChip(
+                selected = effectiveTypeFilter == FileTypeFilter.OTHER,
+                onClick = { typeFilter = FileTypeFilter.OTHER },
+                label = { Text("Other (${sortedOtherFiles.size})") },
+                modifier = Modifier.testTag("file-type-filter-OTHER"),
+              )
+            }
+          }
+        }
+
+        if (effectiveTypeFilter != FileTypeFilter.OTHER && (touchedCount > 0 || playedFilter != FilePlayedFilter.ALL)) {
           item(key = "played-filter", contentType = "filter") {
             Row(
               modifier = Modifier.fillMaxWidth(),
@@ -456,12 +907,12 @@ internal fun TorrentDetailContent(
               FilterChip(
                 selected = playedFilter == FilePlayedFilter.ALL,
                 onClick = { playedFilter = FilePlayedFilter.ALL },
-                label = { Text("All (${sortedFiles.size})") },
+                label = { Text("All (${sortedAudioFiles.size})") },
               )
               FilterChip(
                 selected = playedFilter == FilePlayedFilter.UNPLAYED,
                 onClick = { playedFilter = FilePlayedFilter.UNPLAYED },
-                label = { Text("Unplayed (${sortedFiles.size - touchedCount})") },
+                label = { Text("Unplayed (${sortedAudioFiles.size - touchedCount})") },
               )
               FilterChip(
                 selected = playedFilter == FilePlayedFilter.PLAYED,
@@ -472,7 +923,7 @@ internal fun TorrentDetailContent(
           }
         }
 
-        if (sortedFiles.isNotEmpty()) {
+        if (allSortedFiles.isNotEmpty()) {
           item(key = "file-search", contentType = "search") {
             OutlinedTextField(
               value = fileQuery,
@@ -506,10 +957,11 @@ internal fun TorrentDetailContent(
           }
         }
 
-        if (sortedFiles.isEmpty()) {
-          item(key = "no-audio", contentType = "empty") {
+        if (allSortedFiles.isEmpty()) {
+          item(key = "no-files", contentType = "empty") {
             Text(
-              "This torrent has no playable audio files.",
+              if (torrent.hasMetadata) "This torrent has no files."
+              else "Waiting for torrent file list…",
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -524,8 +976,9 @@ internal fun TorrentDetailContent(
               Text(
                 when {
                   fileQuery.isNotBlank() -> "No files match \"${fileQuery.trim()}\"."
-                  playedFilter == FilePlayedFilter.UNPLAYED -> "All files in this book have been started or played."
-                  else -> "No played files in this book."
+                  playedFilter == FilePlayedFilter.UNPLAYED -> "All audio files in this book have been started or played."
+                  playedFilter == FilePlayedFilter.PLAYED -> "No played audio files in this book."
+                  else -> "No files in this category."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -534,6 +987,7 @@ internal fun TorrentDetailContent(
                 onClick = {
                   fileQuery = ""
                   playedFilter = FilePlayedFilter.ALL
+                  if (hasAudio && hasOther) typeFilter = FileTypeFilter.ALL
                 },
                 modifier = Modifier.testTag("torrent-file-search-reset"),
               ) {
@@ -543,18 +997,35 @@ internal fun TorrentDetailContent(
           }
         }
 
-        items(filteredFiles, key = { it.index }, contentType = { "file-row" }) { file ->
-          FileRow(
-            file = file,
-            isDirectHttp = torrent.isDirectHttp,
-            preparing = preparingFileIndex == file.index,
-            deleting = file.index in deletingFileIndices,
-            actionsEnabled = !isDeletingAny && !isCheckingFiles,
-            onToggleDownload = { wanted -> onToggleFileDownload(file.index, wanted) },
-            onDeleteLocal = { pendingDeleteFile = file },
-            onPlay = { onPlayFile(file, sortedFiles) },
-            onLongClick = { pendingPlayedActionFile = file },
-          )
+        items(
+          items = filteredFiles,
+          key = { it.index },
+          contentType = { if (it.isAudio) "file-row" else "other-file-row" },
+        ) { file ->
+          if (file.isAudio) {
+            FileRow(
+              file = file,
+              isDirectHttp = torrent.isDirectHttp,
+              preparing = preparingFileIndex == file.index,
+              deleting = file.index in deletingFileIndices,
+              actionsEnabled = !isDeletingAny && !isCheckingFiles,
+              onToggleDownload = { wanted -> onToggleFileDownload(file.index, wanted) },
+              onDeleteLocal = { pendingDeleteFile = file },
+              onPlay = { onPlayFile(file, sortedAudioFiles) },
+              onLongClick = { pendingPlayedActionFile = file },
+            )
+          } else {
+            OtherFileRow(
+              file = file,
+              pendingAutoOpen = pendingOpenFileIndex == file.index,
+              deleting = file.index in deletingFileIndices,
+              actionsEnabled = !isDeletingAny && !isCheckingFiles,
+              onToggleDownload = { wanted -> onToggleFileDownload(file.index, wanted) },
+              onDeleteLocal = { pendingDeleteFile = file },
+              onOpen = { onOpenOtherFile(file) },
+              onShowActions = { onShowOtherFileActions(file) },
+            )
+          }
         }
       }
     }
@@ -969,6 +1440,191 @@ private fun FileRow(
       }
     }
   }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun OtherFileRow(
+  file: AudioFile,
+  pendingAutoOpen: Boolean,
+  deleting: Boolean,
+  actionsEnabled: Boolean,
+  onToggleDownload: (Boolean) -> Unit,
+  onDeleteLocal: () -> Unit,
+  onOpen: () -> Unit,
+  onShowActions: () -> Unit,
+) {
+  val colors = MaterialTheme.colorScheme
+  val borderColor = remember(colors.outlineVariant) { colors.outlineVariant.copy(alpha = 0.55f) }
+  val disabledTint = remember(colors.onSurface) { colors.onSurface.copy(alpha = 0.38f) }
+  val statusText = remember(file.index, file.size, file.downloadedBytes, file.isWanted, file.extension, file.fileKind) {
+    buildString {
+      append("#${file.index + 1}")
+      if (file.extension.isNotBlank()) {
+        append(" · ${file.extension}")
+      } else {
+        append(" · ${file.fileKind.label}")
+      }
+      if (file.size > 0L) {
+        append(" · ${formatBytes(file.size)}")
+        append(" · ${(file.progress * 100).toInt()}%")
+      }
+      if (file.isDownloaded) {
+        append(" · Downloaded")
+      } else if (file.isWanted) {
+        append(" · Downloading")
+      }
+    }
+  }
+
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(FileRowShape)
+      .background(colors.surfaceContainerLowest)
+      .border(0.75.dp, borderColor, FileRowShape)
+      .combinedClickable(
+        enabled = actionsEnabled,
+        onClick = onOpen,
+        onLongClick = { if (file.isDownloaded) onShowActions() else onOpen() },
+      )
+      .padding(12.dp)
+      .testTag("torrent-other-file-row-${file.index}"),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Box(
+      modifier = Modifier
+        .size(36.dp)
+        .clip(RoundedCornerShape(8.dp))
+        .background(colors.secondaryContainer.copy(alpha = 0.55f)),
+      contentAlignment = Alignment.Center,
+    ) {
+      Icon(
+        imageVector = TorrentFileActions.iconForKind(file.fileKind),
+        contentDescription = file.fileKind.label,
+        tint = colors.onSecondaryContainer,
+        modifier = Modifier.size(20.dp),
+      )
+    }
+
+    Spacer(Modifier.width(10.dp))
+
+    Column(Modifier.weight(1f)) {
+      if (file.directory.isNotBlank()) {
+        Text(
+          text = file.directory,
+          modifier = Modifier
+            .padding(bottom = 4.dp)
+            .background(colors.secondaryContainer, DirBadgeShape)
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+          style = MaterialTheme.typography.labelSmall,
+          color = colors.onSecondaryContainer,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      Text(
+        file.name,
+        style = MaterialTheme.typography.bodyLarge,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Spacer(Modifier.height(4.dp))
+      Text(
+        statusText,
+        style = MaterialTheme.typography.bodySmall,
+        color = colors.onSurfaceVariant,
+      )
+      if (file.progress > 0f && file.progress < 1f) {
+        Spacer(Modifier.height(6.dp))
+        LinearProgressIndicator(
+          progress = { file.progress },
+          modifier = Modifier.fillMaxWidth(),
+        )
+      }
+    }
+
+    Spacer(Modifier.width(4.dp))
+
+    if (deleting) {
+      CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+    } else {
+      if (file.downloadedBytes > 0L) {
+        Box(
+          modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable(enabled = actionsEnabled, role = Role.Button, onClick = onDeleteLocal)
+            .testTag("delete-file-${file.index}"),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            Icons.Default.DeleteOutline,
+            contentDescription = "Delete local file ${file.name}",
+            tint = if (actionsEnabled) colors.onSurfaceVariant else disabledTint,
+          )
+        }
+      }
+
+      if (!file.isDownloaded) {
+        if (pendingAutoOpen) {
+          Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+          }
+        }
+        Box(
+          modifier = Modifier
+            .clip(ActionChipShape)
+            .clickable(enabled = actionsEnabled, role = Role.Button) { onToggleDownload(!file.isWanted) }
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .testTag("toggle-download-file-${file.index}"),
+          contentAlignment = Alignment.Center,
+        ) {
+          Text(
+            text = if (file.isWanted) "Stop" else "Get",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Medium,
+            color = if (actionsEnabled) colors.primary else disabledTint,
+          )
+        }
+      } else {
+        Box(
+          modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable(enabled = actionsEnabled, role = Role.Button, onClick = onOpen)
+            .testTag("open-other-file-${file.index}"),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector = if (file.canViewInApp) Icons.Default.Visibility else Icons.AutoMirrored.Filled.OpenInNew,
+            contentDescription = if (file.canViewInApp) "View ${file.name}" else "Open ${file.name}",
+            tint = if (actionsEnabled) colors.primary else disabledTint,
+          )
+        }
+        Box(
+          modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable(enabled = actionsEnabled, role = Role.Button, onClick = onShowActions)
+            .testTag("more-other-file-${file.index}"),
+          contentAlignment = Alignment.Center,
+        ) {
+          Icon(
+            imageVector = Icons.Default.MoreVert,
+            contentDescription = "More actions for ${file.name}",
+            tint = if (actionsEnabled) colors.onSurfaceVariant else disabledTint,
+          )
+        }
+      }
+    }
+  }
+}
+
+enum class FileTypeFilter {
+  ALL,
+  AUDIO,
+  OTHER,
 }
 
 enum class FileSortOrder {

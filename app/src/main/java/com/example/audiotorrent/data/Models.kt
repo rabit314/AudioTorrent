@@ -40,6 +40,18 @@ data class AudioFile(
   /** Formatted title showing folder context if inside subfolders, e.g. "[01] Soul Hunter / Soul Hunter.m4b". */
   val displayTitle: String = chapterTitle ?: if (directory.isNotBlank()) "$directory / $name" else name
 
+  /** Normalized uppercase file extension (including compound ebook/text archives like FB2.ZIP). */
+  val extension: String = computeFileExtension(name).uppercase()
+
+  /** High-level file category for icons, badges, and viewer dispatch. */
+  val fileKind: TorrentFileKind = torrentFileKind(name)
+
+  /** True when this non-audio file can be opened directly in one of the built-in viewers. */
+  val canViewInApp: Boolean = !isAudio && isInAppViewableFile(name)
+
+  /** True when this non-audio file can be attached as a Read-Along companion text/transcript. */
+  val canAttachToReadAlong: Boolean = !isAudio && isReadAlongCompanionFile(name)
+
   companion object {
     const val PLAYED_COMPLETION_RATIO = 0.95f
     private const val UNKNOWN_DURATION_TOUCHED_FILL = 0.08f
@@ -105,14 +117,21 @@ data class TorrentUi(
     catalogBook.chapters.mapNotNull { chapter -> byIndex[chapter.fileIndex]?.copy(chapterTitle = chapter.title) }
   } else files.filter { it.isAudio }.sortedBy { it.index }
 
+  /** Non-audio files included in the torrent (images, PDFs, ebooks, notes, metadata, etc.). */
+  val nonAudioFiles: List<AudioFile> = files.filter { !it.isAudio }.sortedBy { it.index }
+
   val isReady: Boolean
-    get() = hasMetadata && audioFiles.isNotEmpty()
+    get() = hasMetadata && files.isNotEmpty()
 
   val isDirectHttp: Boolean
     get() = infoHash.startsWith(DIRECT_HTTP_PREFIX)
 
   val isFullyDownloaded: Boolean
-    get() = isReady && audioFiles.isNotEmpty() && audioFiles.all { it.isDownloaded }
+    get() = hasMetadata && when {
+      audioFiles.isNotEmpty() -> audioFiles.all { it.isDownloaded }
+      files.isNotEmpty() -> files.all { it.isDownloaded }
+      else -> false
+    }
 
   companion object {
     const val DIRECT_HTTP_PREFIX = "http:"
@@ -179,6 +198,17 @@ val NATURAL_PATH_COMPARATOR = Comparator<AudioFile> { a, b ->
   if (cmp != 0) cmp else a.index.compareTo(b.index)
 }
 
+enum class TorrentFileKind(val label: String) {
+  AUDIO("Audio"),
+  IMAGE("Image"),
+  PDF("PDF"),
+  EBOOK("Ebook"),
+  TEXT("Text"),
+  VIDEO("Video"),
+  ARCHIVE("Archive"),
+  OTHER("File"),
+}
+
 private val AUDIO_EXTENSIONS =
   setOf(
     "mp3",
@@ -200,9 +230,190 @@ private val AUDIO_EXTENSIONS =
     "mp2",
   )
 
-fun isAudioFile(name: String): Boolean {
-  val ext = name.substringAfterLast('.', "").lowercase()
-  return ext in AUDIO_EXTENSIONS
+private val IMAGE_EXTENSIONS =
+  setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif")
+
+private val EBOOK_EXTENSIONS =
+  setOf("epub", "epub.zip", "fb2", "fb2.zip", "mobi", "azw", "azw3", "djvu", "cbz", "cbr")
+
+private val IN_APP_EBOOK_EXTENSIONS =
+  setOf("epub", "epub.zip", "fb2", "fb2.zip")
+
+private val TEXT_EXTENSIONS =
+  setOf(
+    "txt",
+    "txt.zip",
+    "nfo",
+    "diz",
+    "md",
+    "markdown",
+    "cue",
+    "m3u",
+    "m3u8",
+    "log",
+    "json",
+    "xml",
+    "csv",
+    "tsv",
+    "srt",
+    "lrc",
+    "vtt",
+    "ini",
+    "cfg",
+    "conf",
+    "sfv",
+    "md5",
+    "sha1",
+    "sha256",
+    "html",
+    "htm",
+    "opf",
+    "ncx",
+    "rtf",
+  )
+
+private val MONOSPACE_TEXT_EXTENSIONS =
+  setOf("nfo", "diz", "cue", "m3u", "m3u8", "log", "json", "xml", "csv", "tsv", "ini", "cfg", "conf", "sfv", "md5", "sha1", "sha256", "opf", "ncx")
+
+private val VIDEO_EXTENSIONS =
+  setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv", "ts", "3gp")
+
+private val ARCHIVE_EXTENSIONS =
+  setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz")
+
+private val READ_ALONG_COMPANION_EXTENSIONS =
+  setOf("epub", "epub.zip", "pdf", "fb2", "fb2.zip", "txt", "txt.zip", "lrc", "srt")
+
+private val BLOCKED_EXTERNAL_OPEN_EXTENSIONS =
+  setOf("apk", "apks", "xapk")
+
+fun computeFileExtension(name: String): String {
+  val leaf = name.substringAfterLast('/').substringAfterLast('\\')
+  val lower = leaf.lowercase()
+  if (lower.endsWith(".fb2.zip") && lower.length > 8) return "fb2.zip"
+  if (lower.endsWith(".epub.zip") && lower.length > 9) return "epub.zip"
+  if (lower.endsWith(".txt.zip") && lower.length > 8) return "txt.zip"
+  val dot = lower.lastIndexOf('.')
+  if (dot <= 0 || dot == lower.lastIndex) return ""
+  return lower.substring(dot + 1)
+}
+
+fun isAudioFile(name: String): Boolean = computeFileExtension(name) in AUDIO_EXTENSIONS
+
+fun torrentFileKind(name: String): TorrentFileKind {
+  val ext = computeFileExtension(name)
+  return when {
+    ext in AUDIO_EXTENSIONS -> TorrentFileKind.AUDIO
+    ext in IMAGE_EXTENSIONS -> TorrentFileKind.IMAGE
+    ext == "pdf" -> TorrentFileKind.PDF
+    ext in EBOOK_EXTENSIONS -> TorrentFileKind.EBOOK
+    ext in TEXT_EXTENSIONS -> TorrentFileKind.TEXT
+    ext in VIDEO_EXTENSIONS -> TorrentFileKind.VIDEO
+    ext in ARCHIVE_EXTENSIONS -> TorrentFileKind.ARCHIVE
+    else -> TorrentFileKind.OTHER
+  }
+}
+
+fun isReadAlongCompanionFile(name: String): Boolean =
+  computeFileExtension(name) in READ_ALONG_COMPANION_EXTENSIONS
+
+fun isInAppViewableFile(name: String): Boolean {
+  val ext = computeFileExtension(name)
+  return ext in IMAGE_EXTENSIONS ||
+    ext == "pdf" ||
+    ext in IN_APP_EBOOK_EXTENSIONS ||
+    ext in TEXT_EXTENSIONS
+}
+
+fun isMonospaceTextFile(name: String): Boolean =
+  computeFileExtension(name) in MONOSPACE_TEXT_EXTENSIONS
+
+fun isEbookArchivePreviewFile(name: String): Boolean {
+  val ext = computeFileExtension(name)
+  return ext in IN_APP_EBOOK_EXTENSIONS || ext == "txt.zip"
+}
+
+fun isBlockedExternalOpenFile(name: String): Boolean =
+  computeFileExtension(name) in BLOCKED_EXTERNAL_OPEN_EXTENSIONS
+
+fun mimeTypeForFileName(name: String): String = when (computeFileExtension(name)) {
+  "mp3", "mp2" -> "audio/mpeg"
+  "m4a", "m4b", "mp4a", "aac" -> "audio/mp4"
+  "flac" -> "audio/flac"
+  "ogg", "oga" -> "audio/ogg"
+  "opus" -> "audio/opus"
+  "wav" -> "audio/wav"
+  "wma" -> "audio/x-ms-wma"
+  "mka" -> "audio/x-matroska"
+  "aiff", "aif" -> "audio/aiff"
+  "jpg", "jpeg" -> "image/jpeg"
+  "png" -> "image/png"
+  "webp" -> "image/webp"
+  "gif" -> "image/gif"
+  "bmp" -> "image/bmp"
+  "heic" -> "image/heic"
+  "heif" -> "image/heif"
+  "pdf" -> "application/pdf"
+  "epub", "epub.zip" -> "application/epub+zip"
+  "fb2", "fb2.zip" -> "application/x-fictionbook+xml"
+  "mobi", "azw", "azw3" -> "application/x-mobipocket-ebook"
+  "djvu" -> "image/vnd.djvu"
+  "cbz" -> "application/vnd.comicbook+zip"
+  "cbr" -> "application/vnd.comicbook-rar"
+  "txt", "nfo", "diz", "cue", "log", "lrc", "vtt", "ini", "cfg", "conf", "sfv", "md5", "sha1", "sha256" -> "text/plain"
+  "md", "markdown" -> "text/markdown"
+  "srt" -> "application/x-subrip"
+  "m3u", "m3u8" -> "audio/x-mpegurl"
+  "json" -> "application/json"
+  "xml", "opf", "ncx" -> "application/xml"
+  "csv" -> "text/csv"
+  "tsv" -> "text/tab-separated-values"
+  "html", "htm" -> "text/html"
+  "rtf" -> "application/rtf"
+  "txt.zip", "zip" -> "application/zip"
+  "rar" -> "application/vnd.rar"
+  "7z" -> "application/x-7z-compressed"
+  "tar" -> "application/x-tar"
+  "gz" -> "application/gzip"
+  "mp4", "m4v" -> "video/mp4"
+  "mkv" -> "video/x-matroska"
+  "webm" -> "video/webm"
+  "mov" -> "video/quicktime"
+  "avi" -> "video/x-msvideo"
+  "wmv" -> "video/x-ms-wmv"
+  "3gp" -> "video/3gpp"
+  "doc" -> "application/msword"
+  "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+  "xls" -> "application/vnd.ms-excel"
+  "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+  "ppt" -> "application/vnd.ms-powerpoint"
+  "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+  else -> "application/octet-stream"
+}
+
+/** Target audio track scope when attaching a companion text/ebook file inside a torrent to Read-Along. */
+data class ReadAlongAttachScope(
+  val matchingFolderIndices: Set<Int>,
+  val allAudioIndices: Set<Int>,
+) {
+  val hasDistinctFolderSubset: Boolean
+    get() = matchingFolderIndices.isNotEmpty() && matchingFolderIndices.size < allAudioIndices.size
+}
+
+fun resolveReadAlongAttachScope(
+  audioFiles: List<AudioFile>,
+  companionFile: AudioFile,
+): ReadAlongAttachScope {
+  val all = audioFiles.map { it.index }.toSet()
+  if (all.isEmpty()) return ReadAlongAttachScope(emptySet(), emptySet())
+  val companionDir = companionFile.directory.trim()
+  val matching = if (companionDir.isNotEmpty()) {
+    audioFiles.filter { audio ->
+      audio.directory.equals(companionDir, ignoreCase = true) ||
+        audio.directory.startsWith("$companionDir/", ignoreCase = true)
+    }.map { it.index }.toSet()
+  } else emptySet()
+  return ReadAlongAttachScope(matchingFolderIndices = matching, allAudioIndices = all)
 }
 
 private val FILE_QUERY_WS_REGEX = Regex("\\s+")
@@ -263,7 +474,8 @@ data class PreviewFile(
   val isAudio: Boolean,
 ) {
   val directory: String = AudioFile.computeDirectory(path)
-  val extension: String = name.substringAfterLast('.', "").uppercase()
+  val extension: String = computeFileExtension(name).uppercase()
+  val fileKind: TorrentFileKind = torrentFileKind(name)
 }
 
 /**
@@ -284,8 +496,12 @@ data class TorrentPreview(
   val audioFiles: List<PreviewFile> = files.filter { it.isAudio }
   val nonAudioCount: Int = files.size - audioFiles.size
 
-  /** Concise audio format summary, e.g. "1 M4B" or "10 MP3 · 2 M4A". */
-  val formatSummary: String = buildFormatSummary(audioFiles)
+  /** Concise format summary, e.g. "1 M4B", "10 MP3 · 2 M4A", or "2 PDF · 1 EPUB" when audio-free. */
+  val formatSummary: String = if (audioFiles.isNotEmpty()) {
+    buildFormatSummary(audioFiles)
+  } else {
+    buildFormatSummary(files, emptyLabel = "No files", fallbackLabel = "FILE")
+  }
 
   override fun equals(other: Any?): Boolean {
     if (this === other) return true
@@ -313,11 +529,15 @@ data class TorrentPreview(
   }
 
   companion object {
-    fun buildFormatSummary(audioFiles: List<PreviewFile>): String {
-      if (audioFiles.isEmpty()) return "No audio files"
+    fun buildFormatSummary(
+      files: List<PreviewFile>,
+      emptyLabel: String = "No audio files",
+      fallbackLabel: String = "AUDIO",
+    ): String {
+      if (files.isEmpty()) return emptyLabel
       val counts = LinkedHashMap<String, Int>()
-      for (f in audioFiles) {
-        val ext = f.extension.ifBlank { "AUDIO" }
+      for (f in files) {
+        val ext = f.extension.ifBlank { fallbackLabel }
         counts[ext] = (counts[ext] ?: 0) + 1
       }
       return counts.entries

@@ -68,8 +68,19 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.7.0 (Build 14)",
+    subtitle = "Current · Full Support for Non-Audio Files in Torrents",
+    highlights = listOf(
+      "View and manage every file inside a torrent — images, PDFs, EPUB/FB2 ebooks, text/NFO/CUE/SRT/LRC notes, videos, and archives — right alongside audio tracks with All / Audio / Other filter chips and unified search.",
+      "Built-in in-app viewers for zoomable images, native page-by-page PDFs (including scanned companion maps and booklets), encoding-safe plain text/NFO files, and EPUB/FB2 chapter previews.",
+      "One-tap 'Use for Read-Along' on companion EPUB, PDF, FB2, TXT, LRC, or SRT files bundled inside audiobook torrents, with folder-aware track targeting for multi-book omnibuses.",
+      "Open any downloaded torrent file in another installed app via scoped FileProvider, save a copy anywhere on your device, share it, or tap an undownloaded file to download and auto-open when ready.",
+      "Allowed inspecting and adding non-audio-only torrents from .torrent files or magnet links, with full download and local-file deletion controls.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.6.2 (Build 13)",
-    subtitle = "Current · Reliability, Sync & Catalog Hardening",
+    subtitle = "Dec 23, 2026 · Reliability, Sync & Catalog Hardening",
     highlights = listOf(
       "Hardened Read-Along Whisper sync: stopped internal chunk-prompt drift during pure-acoustic narration matching, prevented unbuffered torrent reads from masquerading as end-of-file, made manual Sync Now corrections monotonic without leaving bogus 30s unaligned blocks, and prevented stale decoder releases from interrupting active sessions.",
       "Fixed playback, history, and UI state sync: Listening History now shows one deduplicated entry per book with accurate chapter titles, Resume skips finished chapters, marking chapters played/unplayed stays in sync without hijacking Continue Listening, and bookmarks/previous/seek work cleanly on cold restore.",

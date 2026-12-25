@@ -219,6 +219,37 @@ class AppContainer(context: Context) {
     }
   }
 
+  fun setFilesDownloadWanted(id: String, fileIndices: Set<Int>, wanted: Boolean) {
+    if (id.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+      fileIndices.forEach { idx -> directEngine.setFileDownloadWanted(id, idx, wanted) }
+    } else {
+      engine.setFilesDownloadWanted(id, fileIndices, wanted)
+    }
+  }
+
+  fun resolveLocalTorrentFile(id: String, fileIndex: Int): Result<File> =
+    if (id.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+      Result.failure(UnsupportedOperationException("Direct-HTTP books only contain audio chapters."))
+    } else {
+      engine.resolveLocalFile(id, fileIndex)
+    }
+
+  suspend fun attachTorrentFileToReadAlong(
+    infoHash: String,
+    targetTrackIndices: Set<Int>,
+    fileIndex: Int,
+    displayName: String,
+  ): Result<String> {
+    val resolved = resolveLocalTorrentFile(infoHash, fileIndex)
+      .getOrElse { return Result.failure(it) }
+    return playback.readAlong.attachLocalFileToTorrent(
+      infoHash = infoHash,
+      targetTrackIndices = targetTrackIndices,
+      file = resolved,
+      displayName = displayName,
+    )
+  }
+
   /** Set when a torrent is added from an external intent; consumed by the library screen. */
   val pendingTorrent = MutableStateFlow<String?>(null)
 

@@ -677,6 +677,30 @@ class TorrentEngine(
     refresh(logStats = true)
   }
 
+  fun setFilesDownloadWanted(hash: String, fileIndices: Set<Int>, wanted: Boolean): Unit = synchronized(metadataLock) {
+    if (fileIndices.isEmpty()) return
+    if (wanted && !hasSufficientDiskSpace()) {
+      Log.w(TAG, "Cannot start download: low disk space (${saveDir.freeSpace / 1024 / 1024} MB available)")
+      return
+    }
+    val handle = getLiveHandle(hash) ?: return
+    val info = handle.torrentFile() ?: return
+    val count = info.numFiles()
+    var changed = false
+    for (idx in fileIndices) {
+      if (idx in 0 until count) {
+        database.saveFileWanted(hash, idx, wanted)
+        handle.filePriority(idx, calculateEffectivePriority(hash, idx))
+        changed = true
+      }
+    }
+    if (changed) {
+      fileListDirty.set(true)
+      stateDirty.set(true)
+      refresh(logStats = true)
+    }
+  }
+
   fun setTorrentDownloadWanted(hash: String, wanted: Boolean): Unit = synchronized(metadataLock) {
     if (wanted && !hasSufficientDiskSpace()) {
       Log.w(TAG, "Cannot start torrent download: low disk space (${saveDir.freeSpace / 1024 / 1024} MB available)")
@@ -686,9 +710,15 @@ class TorrentEngine(
     val info = handle.torrentFile() ?: return
     val count = info.numFiles()
     val catalogIndices = catalogMetadata.book(hash)?.chapters?.map { it.fileIndex }?.toSet()
+    val hasAnyAudio = (0 until count).any { isAudioFile(info.files().filePath(it)) }
     for (i in 0 until count) {
       val isAudio = isAudioFile(info.files().filePath(i))
-      if (isAudio && (catalogIndices == null || i in catalogIndices)) {
+      val include = if (hasAnyAudio) {
+        isAudio && (catalogIndices == null || i in catalogIndices)
+      } else {
+        true
+      }
+      if (include) {
         database.saveFileWanted(hash, i, wanted)
         handle.filePriority(i, calculateEffectivePriority(hash, i))
       }
@@ -696,6 +726,44 @@ class TorrentEngine(
     fileListDirty.set(true)
     stateDirty.set(true)
     refresh(logStats = true)
+  }
+
+  /**
+   * Resolves a verified, fully downloaded local file inside a torrent, enforcing canonical path
+   * containment inside the torrent save directory so untrusted metadata cannot escape storage.
+   */
+  fun resolveLocalFile(hash: String, fileIndex: Int): Result<File> = synchronized(metadataLock) {
+    runCatching {
+      check(!stopping && hash !in removedHashes) { "Torrent is no longer available." }
+      val handle = getLiveHandle(hash) ?: error("Torrent not found.")
+      val info = handle.torrentFile() ?: error("Torrent metadata is not available yet.")
+      val storage = info.files()
+      require(fileIndex in 0 until storage.numFiles()) { "File was not found in this torrent." }
+
+      val size = storage.fileSize(fileIndex)
+      require(size > 0L) { "This file is empty." }
+
+      val progress = runCatching { handle.fileProgress() }.getOrDefault(LongArray(0))
+      val downloaded = progress.getOrElse(fileIndex) { 0L }
+      if (downloaded < size) {
+        val pct = ((downloaded.toFloat() / size.toFloat()) * 100f).toInt().coerceIn(0, 99)
+        error(
+          if (downloaded <= 0L) "Download this file first before opening it."
+          else "File is still downloading ($pct%). Wait until it finishes before opening."
+        )
+      }
+
+      val savePath = runCatching { handle.savePath() }.getOrNull()
+        ?: error("Torrent storage path is unavailable.")
+      val root = File(savePath).canonicalFile
+      val rootPrefix = root.path + File.separator
+      val target = File(root, storage.filePath(fileIndex)).canonicalFile
+      check(target.path.startsWith(rootPrefix)) { "Blocked unsafe file path in torrent metadata." }
+      check(target.isFile && target.length() >= size) {
+        "Downloaded file is missing from storage. Try downloading it again."
+      }
+      target
+    }
   }
 
   fun findCompanionTextFile(hash: String): Pair<Int, String>? = synchronized(metadataLock) {
