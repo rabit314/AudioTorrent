@@ -58,10 +58,29 @@ class DesktopPlaybackController(
   private val mutable = MutableStateFlow(PlaybackUi(error = mpv.errorMessage))
   val state: StateFlow<PlaybackUi> = mutable.asStateFlow()
 
+  private val _historyRevision = MutableStateFlow(0L)
+  val historyRevision: StateFlow<Long> = _historyRevision.asStateFlow()
+
+  var onPlaybackProgressPersisted: ((String) -> Unit)? = null
+
   private var currentSourceUrlOrPath: String = ""
   private var pausedAtMillis: Long = 0L
   private var lastSaveAtMillis: Long = 0L
   private var autoAdvanceHandled = false
+
+  fun notifyHistoryChanged() {
+    _historyRevision.value = _historyRevision.value + 1L
+  }
+
+  fun onFileMarkedUnplayed(infoHash: String, fileIndex: Int) {
+    val cur = mutable.value
+    if (cur.infoHash == infoHash && cur.fileIndex == fileIndex) {
+      if (!cur.isPlaying && mpv.available) {
+        runCatching { mpv.seekMs(0L) }
+      }
+      mutable.update { it.copy(positionMs = 0L) }
+    }
+  }
 
   init {
     scope.launch {
@@ -86,8 +105,14 @@ class DesktopPlaybackController(
       val bookTitle = book?.catalogTitle ?: book?.name ?: catalogMetadata.title(infoHash) ?: "Audiobook"
       val chapterTitle = file?.displayTitle ?: "Track ${fileIndex + 1}"
       val coverUrl = book?.coverUrl
-      val resumeMs = startPositionMs ?: database.getPlaybackPosition(infoHash, fileIndex)
-      val savedDur = database.getPlaybackDuration(infoHash, fileIndex)
+      val savedState = database.getAllPlaybackStates(infoHash)[fileIndex]
+      val savedDur = savedState?.durationMs ?: database.getPlaybackDuration(infoHash, fileIndex)
+      val resumeMs = startPositionMs ?: when {
+        savedState == null -> 0L
+        savedState.completed -> 0L
+        savedDur > 0L && savedState.positionMs >= (savedDur * AudioFile.PLAYED_COMPLETION_RATIO).toLong() -> 0L
+        else -> savedState.positionMs
+      }
       val speed = catalogMetadata.speed(infoHash)
       val qIdx = queue.indexOfFirst { it.index == fileIndex }
       val bookmarks = database.getBookmarks(infoHash)
@@ -260,7 +285,13 @@ class DesktopPlaybackController(
     }
     if (snap.isEnded && !autoAdvanceHandled) {
       autoAdvanceHandled = true
-      persistProgress(force = true)
+      val endedHash = cur.infoHash
+      if (endedHash != null && cur.fileIndex >= 0) {
+        database.setFilePlayed(endedHash, cur.fileIndex, played = true, durationMs = dur, preserveOrder = false)
+        database.recordPlaybackHistory(endedHash, cur.fileIndex, cur.chapterTitle, dur, dur)
+        onPlaybackProgressPersisted?.invoke(endedHash)
+        notifyHistoryChanged()
+      }
       if (cur.hasNext) next()
     }
   }
@@ -270,10 +301,12 @@ class DesktopPlaybackController(
     val hash = cur.infoHash ?: return
     if (cur.fileIndex < 0) return
     val now = System.currentTimeMillis()
-    if (!force && now - lastSaveAtMillis < 2_500L) return
+    if (!force && now - lastSaveAtMillis < 8_000L) return
     lastSaveAtMillis = now
     database.savePlaybackPosition(hash, cur.fileIndex, cur.positionMs, cur.durationMs)
     database.recordPlaybackHistory(hash, cur.fileIndex, cur.chapterTitle, cur.positionMs, cur.durationMs)
+    onPlaybackProgressPersisted?.invoke(hash)
+    notifyHistoryChanged()
   }
 
   override fun close() {

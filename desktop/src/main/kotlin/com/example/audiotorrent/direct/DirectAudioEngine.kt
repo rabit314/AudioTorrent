@@ -16,10 +16,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -42,6 +45,7 @@ class DirectAudioEngine(
   private val saveDir = DesktopPaths.directAudioDir
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val stateMutex = Mutex()
+  private val refreshMutex = Mutex()
   private val headSemaphore = Semaphore(3)
   private val downloadSemaphore = Semaphore(2)
 
@@ -127,9 +131,13 @@ class DirectAudioEngine(
     database.getDirectTracks(bookId).forEach { setFileWanted(bookId, it.trackIndex, wanted) }
   }
 
+  fun notifyPlaybackStateChanged() {
+    scope.launch { refresh() }
+  }
+
   suspend fun deleteLocalFiles(bookId: String, trackIndices: Set<Int>) = withContext(Dispatchers.IO) {
     trackIndices.forEach { idx ->
-      downloadJobs.remove(bookId to idx)?.cancel()
+      downloadJobs.remove(bookId to idx)?.cancelAndJoin()
       liveRates.remove(bookId to idx)
       database.saveDirectTrackWanted(bookId, idx, false)
       runCatching { trackFile(bookId, idx).delete() }
@@ -141,7 +149,7 @@ class DirectAudioEngine(
 
   suspend fun deleteBook(bookId: String, deleteFiles: Boolean) = withContext(Dispatchers.IO) {
     database.getDirectTracks(bookId).forEach { track ->
-      downloadJobs.remove(bookId to track.trackIndex)?.cancel()
+      downloadJobs.remove(bookId to track.trackIndex)?.cancelAndJoin()
       liveRates.remove(bookId to track.trackIndex)
     }
     if (deleteFiles) {
@@ -186,77 +194,98 @@ class DirectAudioEngine(
     val key = bookId to trackIndex
     if (downloadJobs[key]?.isActive == true) return
     val job = scope.launch {
-      downloadSemaphore.withPermit {
-        val track = database.getDirectTracks(bookId).firstOrNull { it.trackIndex == trackIndex } ?: return@withPermit
-        val target = trackFile(bookId, trackIndex)
-        if (target.isFile && (track.sizeBytes <= 0L || target.length() >= track.sizeBytes)) return@withPermit
-        val part = partFile(bookId, trackIndex)
-        target.parentFile?.mkdirs()
-        var existingBytes = if (part.isFile) part.length() else 0L
-        try {
-          val req = Request.Builder()
-            .url(track.url)
-            .header("User-Agent", USER_AGENT)
-            .header("Referer", HdAudiobooksClient.BASE_URL + "/")
-            .apply { if (existingBytes > 0L) header("Range", "bytes=$existingBytes-") }
-            .build()
-          httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
-            val append = resp.code == 206 && existingBytes > 0L
-            if (!append) existingBytes = 0L
-            val contentLen = resp.body?.contentLength()?.takeIf { it > 0L } ?: 0L
-            val totalSize = if (append && contentLen > 0L) existingBytes + contentLen else contentLen.takeIf { it > 0L } ?: track.sizeBytes
-            val body = resp.body ?: throw IOException("Empty response")
-            var downloaded = existingBytes
-            var windowStart = System.nanoTime()
-            var windowBytes = 0L
-            body.byteStream().use { input ->
-              FileOutputStream(part, append).use { out ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                  ensureActive()
-                  val read = input.read(buf)
-                  if (read < 0) break
-                  out.write(buf, 0, read)
-                  downloaded += read
-                  windowBytes += read
-                  val elapsedNs = System.nanoTime() - windowStart
-                  if (elapsedNs >= 500_000_000L) {
-                    val rate = (windowBytes * 1_000_000_000L) / elapsedNs
-                    liveRates[key] = rate
-                    database.updateDirectTrackProgress(bookId, trackIndex, totalSize, downloaded)
-                    refresh()
-                    windowStart = System.nanoTime()
-                    windowBytes = 0L
+      val selfJob = currentCoroutineContext().job
+      try {
+        downloadSemaphore.withPermit {
+          val track = database.getDirectTracks(bookId).firstOrNull { it.trackIndex == trackIndex } ?: return@withPermit
+          val target = trackFile(bookId, trackIndex)
+          if (target.isFile && (track.sizeBytes <= 0L || target.length() >= track.sizeBytes)) return@withPermit
+          val part = partFile(bookId, trackIndex)
+          target.parentFile?.mkdirs()
+          var existingBytes = if (part.isFile) part.length() else 0L
+          var attempt = 0
+          while (attempt < 2) {
+            attempt++
+            currentCoroutineContext().ensureActive()
+            val req = Request.Builder()
+              .url(track.url)
+              .header("User-Agent", USER_AGENT)
+              .header("Referer", HdAudiobooksClient.BASE_URL + "/")
+              .apply { if (existingBytes > 0L) header("Range", "bytes=$existingBytes-") }
+              .build()
+            val call = httpClient.newCall(req)
+            val cancelHandle = selfJob.invokeOnCompletion { if (it is CancellationException) call.cancel() }
+            try {
+              call.execute().use { resp ->
+                if (resp.code == 416 && existingBytes > 0L && attempt == 1) {
+                  runCatching { part.delete() }
+                  existingBytes = 0L
+                  return@use
+                }
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                val append = resp.code == 206 && existingBytes > 0L
+                if (!append) existingBytes = 0L
+                val contentLen = resp.body?.contentLength()?.takeIf { it > 0L } ?: 0L
+                val totalSize = if (append && contentLen > 0L) existingBytes + contentLen else contentLen.takeIf { it > 0L } ?: track.sizeBytes
+                val body = resp.body ?: throw IOException("Empty response")
+                var downloaded = existingBytes
+                var windowStart = System.nanoTime()
+                var windowBytes = 0L
+                body.byteStream().use { input ->
+                  FileOutputStream(part, append).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                      currentCoroutineContext().ensureActive()
+                      val read = input.read(buf)
+                      if (read < 0) break
+                      out.write(buf, 0, read)
+                      downloaded += read
+                      windowBytes += read
+                      val elapsedNs = System.nanoTime() - windowStart
+                      if (elapsedNs >= 500_000_000L) {
+                        val rate = (windowBytes * 1_000_000_000L) / elapsedNs
+                        liveRates[key] = rate
+                        database.updateDirectTrackProgress(bookId, trackIndex, totalSize, downloaded)
+                        refresh()
+                        windowStart = System.nanoTime()
+                        windowBytes = 0L
+                      }
+                    }
                   }
                 }
+                if (totalSize > 0L && part.length() < totalSize) {
+                  throw IOException("Incomplete download (${part.length()} / $totalSize bytes).")
+                }
+                if (target.exists()) target.delete()
+                check(part.renameTo(target)) { "Could not finalize downloaded track." }
+                database.updateDirectTrackProgress(bookId, trackIndex, target.length(), target.length())
+                errors.remove(bookId)
+                return@withPermit
               }
+            } finally {
+              cancelHandle.dispose()
             }
-            if (target.exists()) target.delete()
-            check(part.renameTo(target)) { "Could not finalize downloaded track." }
-            database.updateDirectTrackProgress(bookId, trackIndex, target.length(), target.length())
           }
-          errors.remove(bookId)
-        } catch (ce: CancellationException) {
-          throw ce
-        } catch (t: Throwable) {
-          Log.w(TAG, "Direct download failed for $bookId/$trackIndex: ${t.message}")
-          errors[bookId] = t.message ?: "Download failed."
-        } finally {
-          liveRates.remove(key)
-          downloadJobs.remove(key)
-          refresh()
         }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (t: Throwable) {
+        Log.w(TAG, "Direct download failed for $bookId/$trackIndex: ${t.message}")
+        errors[bookId] = t.message ?: "Download failed."
+      } finally {
+        liveRates.remove(key)
+        downloadJobs.remove(key, selfJob)
+        refresh()
       }
     }
     downloadJobs[key] = job
   }
 
-  suspend fun refresh() {
+  suspend fun refresh() = refreshMutex.withLock {
     val savedDirect = database.getAllTorrents().filter { it.infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX) }
     val list = savedDirect.map { saved ->
       val tracks = database.getDirectTracks(saved.infoHash)
-      val positions = database.getAllPlaybackPositions(saved.infoHash)
+      val playbackStates = database.getAllPlaybackStates(saved.infoHash)
       val files = tracks.map { t ->
         val local = trackFile(saved.infoHash, t.trackIndex)
         val part = partFile(saved.infoHash, t.trackIndex)
@@ -266,6 +295,7 @@ class DirectAudioEngine(
           else -> t.downloadedBytes
         }
         val total = maxOf(t.sizeBytes, downloaded)
+        val pb = playbackStates[t.trackIndex]
         AudioFile(
           index = t.trackIndex,
           path = t.title,
@@ -274,8 +304,10 @@ class DirectAudioEngine(
           downloadedBytes = downloaded,
           isAudio = true,
           isWanted = t.wanted,
-          savedPositionMs = positions[t.trackIndex] ?: 0L,
+          savedPositionMs = pb?.positionMs ?: 0L,
           chapterTitle = t.title,
+          savedDurationMs = pb?.durationMs ?: 0L,
+          isPlayed = pb?.completed == true,
         )
       }
       val totalSize = files.sumOf { it.size }

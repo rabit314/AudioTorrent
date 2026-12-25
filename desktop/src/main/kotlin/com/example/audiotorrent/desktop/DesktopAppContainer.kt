@@ -1,7 +1,9 @@
 package com.example.audiotorrent.desktop
 
 import com.example.audiotorrent.data.BookCatalogMetadata
+import com.example.audiotorrent.data.PreviewFile
 import com.example.audiotorrent.data.TorrentDatabase
+import com.example.audiotorrent.data.TorrentPreview
 import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.audiobookbay.AudioBookBayClient
 import com.example.audiotorrent.data.audiobookbay.AudioBookDetail
@@ -17,6 +19,7 @@ import com.example.audiotorrent.direct.DirectAudioEngine
 import com.example.audiotorrent.playback.DesktopPlaybackController
 import com.example.audiotorrent.stream.StreamServer
 import com.example.audiotorrent.torrent.TorrentEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,6 +29,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 
 class DesktopAppContainer : AutoCloseable {
   val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -38,7 +42,10 @@ class DesktopAppContainer : AutoCloseable {
   val torrentEngine = TorrentEngine(database, catalogMetadata)
   val directEngine = DirectAudioEngine(database, catalogMetadata)
   val streamServer = StreamServer(torrentEngine)
-  val catalog = AudiobookCatalog(AudioBookBayClient(), LibriVoxClient(), HdAudiobooksClient())
+  val audiobookbay = AudioBookBayClient()
+  val librivox = LibriVoxClient()
+  val hdaudiobooks = HdAudiobooksClient()
+  val catalog = AudiobookCatalog(audiobookbay, librivox, hdaudiobooks)
 
   val library: StateFlow<List<TorrentUi>> =
     combine(torrentEngine.torrents, directEngine.books) { torrents, direct ->
@@ -67,25 +74,186 @@ class DesktopAppContainer : AutoCloseable {
   )
 
   init {
+    playback.onPlaybackProgressPersisted = { infoHash ->
+      if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+        directEngine.notifyPlaybackStateChanged()
+      } else {
+        torrentEngine.notifyPlaybackStateChanged()
+      }
+    }
     streamServer.start()
     homeDiscovery.ensureLoaded()
   }
 
-  suspend fun addAudiobook(detail: AudioBookDetail): Result<String> =
-    if (detail.directTracks.isNotEmpty() || detail.infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
-      directEngine.addBook(detail)
-    } else {
-      torrentEngine.addMagnet(detail.magnetUri, detail.coverUrl, detail.catalogBook)
+  suspend fun inspectAudiobook(detail: AudioBookDetail): Result<TorrentPreview> = try {
+    when (detail.source) {
+      AudioBookSource.HDAUDIOBOOKS -> {
+        val files = detail.directTracks.map { t ->
+          PreviewFile(
+            index = t.index,
+            path = "${detail.title}/${t.title}.mp3",
+            name = t.title,
+            sizeBytes = t.sizeBytes,
+            isAudio = true,
+          )
+        }
+        Result.success(
+          TorrentPreview(
+            title = detail.title,
+            infoHash = detail.infoHash,
+            sourceLabel = detail.source.label,
+            coverUrl = detail.coverUrl,
+            totalBytes = files.sumOf { it.sizeBytes },
+            files = files,
+            audioBookDetail = detail,
+          )
+        )
+      }
+      AudioBookSource.LIBRIVOX -> {
+        val chapters = detail.catalogBook?.chapters.orEmpty()
+        if (chapters.isNotEmpty()) {
+          val files = chapters.mapIndexed { idx, ch ->
+            PreviewFile(
+              index = idx,
+              path = "${detail.title}/${ch.title}.mp3",
+              name = ch.title,
+              sizeBytes = 0L,
+              isAudio = true,
+            )
+          }
+          Result.success(
+            TorrentPreview(
+              title = detail.title,
+              infoHash = detail.infoHash.ifBlank { null },
+              sourceLabel = detail.source.label,
+              coverUrl = detail.coverUrl,
+              totalBytes = 0L,
+              files = files,
+              audioBookDetail = detail,
+            )
+          )
+        } else {
+          val bytes = librivox.torrent(detail)
+          torrentEngine.inspectTorrentBytes(
+            bytes = bytes,
+            sourceLabel = detail.source.label,
+            coverUrl = detail.coverUrl,
+            titleHint = detail.title,
+          ).map { it.copy(audioBookDetail = detail) }
+        }
+      }
+      AudioBookSource.AUDIOBOOKBAY -> {
+        torrentEngine.inspectMagnet(
+          uri = detail.magnetUri,
+          coverUrl = detail.coverUrl,
+          titleHint = detail.title,
+          sourceLabel = detail.source.label,
+        ).map { it.copy(audioBookDetail = detail) }
+      }
     }
+  } catch (ce: CancellationException) {
+    throw ce
+  } catch (t: Throwable) {
+    Result.failure(t)
+  }
+
+  suspend fun addPreview(preview: TorrentPreview): Result<String> = try {
+    val bytes = preview.torrentBytes
+    val detail = preview.audioBookDetail
+    when {
+      bytes != null -> torrentEngine.addPreparedTorrent(
+        bytes = bytes,
+        magnetUri = preview.magnetUri,
+        coverUrl = preview.coverUrl,
+        catalogTitle = preview.title,
+        catalogBook = detail?.catalogBook,
+      )
+      detail != null -> addAudiobook(detail)
+      !preview.magnetUri.isNullOrBlank() -> torrentEngine.addMagnet(preview.magnetUri, preview.coverUrl, detail?.catalogBook)
+      else -> Result.failure(IllegalStateException("Nothing to add from this preview."))
+    }
+  } catch (ce: CancellationException) {
+    throw ce
+  } catch (t: Throwable) {
+    Result.failure(t)
+  }
+
+  suspend fun addAudiobook(detail: AudioBookDetail): Result<String> = try {
+    when {
+      detail.source == AudioBookSource.HDAUDIOBOOKS ||
+        detail.directTracks.isNotEmpty() ||
+        detail.infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX) -> directEngine.addBook(detail)
+      detail.source == AudioBookSource.LIBRIVOX -> {
+        val bytes = librivox.torrent(detail)
+        torrentEngine.addPreparedTorrent(
+          bytes = bytes,
+          coverUrl = detail.coverUrl,
+          catalogTitle = detail.title,
+          catalogBook = detail.catalogBook,
+        )
+      }
+      else -> torrentEngine.addMagnet(detail.magnetUri, detail.coverUrl, detail.catalogBook)
+    }
+  } catch (ce: CancellationException) {
+    throw ce
+  } catch (t: Throwable) {
+    Result.failure(t)
+  }
+
+  fun setFilePlayed(infoHash: String, fileIndex: Int, played: Boolean, durationMs: Long = 0L) {
+    if (!played) {
+      playback.onFileMarkedUnplayed(infoHash, fileIndex)
+    }
+    scope.launch {
+      database.setFilePlayed(infoHash, fileIndex, played, durationMs, preserveOrder = true)
+      if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+        directEngine.notifyPlaybackStateChanged()
+      } else {
+        torrentEngine.notifyPlaybackStateChanged()
+      }
+      playback.notifyHistoryChanged()
+    }
+  }
 
   fun setFileWanted(infoHash: String, fileIndex: Int, wanted: Boolean) {
     if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) directEngine.setFileWanted(infoHash, fileIndex, wanted)
     else torrentEngine.setFileWanted(infoHash, fileIndex, wanted)
   }
 
+  fun setFilesWanted(infoHash: String, fileIndices: Set<Int>, wanted: Boolean) {
+    if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+      fileIndices.forEach { directEngine.setFileWanted(infoHash, it, wanted) }
+    } else {
+      torrentEngine.setFilesWanted(infoHash, fileIndices, wanted)
+    }
+  }
+
   fun setAllFilesWanted(infoHash: String, wanted: Boolean) {
     if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) directEngine.setAllFilesWanted(infoHash, wanted)
     else torrentEngine.setAllFilesWanted(infoHash, wanted)
+  }
+
+  fun resolveLocalTorrentFile(infoHash: String, fileIndex: Int): Result<File> =
+    if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
+      Result.failure(UnsupportedOperationException("Direct-HTTP books only contain audio chapters."))
+    } else {
+      torrentEngine.resolveLocalFile(infoHash, fileIndex)
+    }
+
+  suspend fun attachTorrentFileToReadAlong(
+    infoHash: String,
+    targetTrackIndices: Set<Int>,
+    fileIndex: Int,
+    displayName: String,
+  ): Result<String> {
+    val resolved = resolveLocalTorrentFile(infoHash, fileIndex)
+      .getOrElse { return Result.failure(it) }
+    return readAlong.attachLocalFileToTorrent(
+      infoHash = infoHash,
+      targetTrackIndices = targetTrackIndices,
+      file = resolved,
+      displayName = displayName,
+    )
   }
 
   fun deleteLocalFiles(infoHash: String, fileIndices: Set<Int>) {
@@ -101,6 +269,7 @@ class DesktopAppContainer : AutoCloseable {
     scope.launch {
       if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) directEngine.deleteBook(infoHash, deleteFiles)
       else torrentEngine.deleteTorrent(infoHash, deleteFiles)
+      playback.notifyHistoryChanged()
     }
   }
 

@@ -28,6 +28,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
@@ -38,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.audiotorrent.data.AudioFile
 import com.example.audiotorrent.data.NATURAL_PATH_COMPARATOR
+import com.example.audiotorrent.data.ReadAlongAttachScope
 import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.WishlistBook
 import com.example.audiotorrent.data.audiobookbay.AudioBookItem
@@ -45,6 +49,7 @@ import com.example.audiotorrent.data.audiobookbay.AudioBookSource
 import com.example.audiotorrent.data.catalog.AudiobookCatalog
 import com.example.audiotorrent.data.filterTorrentFiles
 import com.example.audiotorrent.data.lyrics.*
+import com.example.audiotorrent.data.resolveReadAlongAttachScope
 import com.example.audiotorrent.playback.PlaybackUi
 import com.example.audiotorrent.theme.*
 import com.example.audiotorrent.ui.formatBytes
@@ -72,17 +77,17 @@ fun DesktopLibraryScreen(
   library: List<TorrentUi>,
   onOpenBook: (String) -> Unit,
   onOpenSearch: (AudioBookSource?) -> Unit,
+  onPreviewAudiobook: (AudioBookItem) -> Unit,
   onResumePlay: (String, Int) -> Unit,
   onAddMagnetClick: () -> Unit,
   onImportTorrentClick: () -> Unit,
   onShowMessage: (String) -> Unit,
 ) {
-  val scope = rememberCoroutineScope()
   val discovery by container.homeDiscovery.state.collectAsState()
-  val latestPlayed = remember(library) { container.database.getLatestPlayedBook() }
-  val recentHistory = remember(library) { container.database.getListeningHistory(8) }
+  val historyRev by container.playback.historyRevision.collectAsState()
+  val latestPlayed = remember(library, historyRev) { container.database.getLatestPlayedBook() }
+  val recentHistory = remember(library, historyRev) { container.database.getListeningHistory(8) }
   var pendingDelete by remember { mutableStateOf<TorrentUi?>(null) }
-  var loadingDiscoverUrl by remember { mutableStateOf<String?>(null) }
 
   LazyColumn(
     modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
@@ -211,22 +216,8 @@ fun DesktopLibraryScreen(
               items(discovery.activeItems.take(18), key = { "${it.source.name}:${it.providerId}" }) { item ->
                 DiscoverCard(
                   item = item,
-                  loading = loadingDiscoverUrl == item.detailUrl,
-                  onClick = {
-                    if (loadingDiscoverUrl != null) return@DiscoverCard
-                    loadingDiscoverUrl = item.detailUrl
-                    scope.launch {
-                      runCatching {
-                        val detail = container.catalog.detail(item)
-                        container.addAudiobook(detail).getOrThrow()
-                      }.onSuccess { id ->
-                        onOpenBook(id)
-                      }.onFailure { err ->
-                        onShowMessage(err.message ?: "Failed to add audiobook.")
-                      }
-                      loadingDiscoverUrl = null
-                    }
-                  },
+                  loading = false,
+                  onClick = { onPreviewAudiobook(item) },
                 )
               }
             }
@@ -381,6 +372,11 @@ private fun LibraryBookCard(book: TorrentUi, onClick: () -> Unit, onDelete: () -
           append(if (book.isDirectHttp) "Direct HTTP" else "Torrent")
           append(" · ")
           append(book.state)
+          if (book.audioFiles.isNotEmpty() && book.nonAudioFiles.isNotEmpty()) {
+            append(" · ${book.audioFiles.size} audio, ${book.nonAudioFiles.size} other")
+          } else if (book.audioFiles.isEmpty() && book.files.isNotEmpty()) {
+            append(" · ${book.files.size} files")
+          }
           if (book.downloadRate > 0) append(" · ${formatRate(book.downloadRate)}")
           if (book.totalBytes > 0) append(" · ${formatBytes(book.doneBytes)} / ${formatBytes(book.totalBytes)}")
           if (!book.isDirectHttp && book.peers > 0) append(" · ${book.peers} peers")
@@ -400,7 +396,7 @@ private fun LibraryBookCard(book: TorrentUi, onClick: () -> Unit, onDelete: () -
 fun DesktopSearchScreen(
   container: DesktopAppContainer,
   initialSource: AudioBookSource?,
-  onOpenBook: (String) -> Unit,
+  onPreviewAudiobook: (AudioBookItem) -> Unit,
   onShowMessage: (String) -> Unit,
 ) {
   val scope = rememberCoroutineScope()
@@ -412,7 +408,6 @@ fun DesktopSearchScreen(
   var page by remember { mutableStateOf(1) }
   var hasMore by remember { mutableStateOf(false) }
   var recent by remember { mutableStateOf(container.database.getRecentSearches(8)) }
-  var addingUrl by remember { mutableStateOf<String?>(null) }
   val wishlistIds = remember(results) { container.database.getWishlist().map { it.infoHash }.toSet() }
   var wishSet by remember { mutableStateOf(wishlistIds) }
 
@@ -509,18 +504,7 @@ fun DesktopSearchScreen(
             shape = RoundedCornerShape(12.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.fillMaxWidth().clickable {
-              if (addingUrl != null) return@clickable
-              addingUrl = item.detailUrl
-              scope.launch {
-                runCatching {
-                  val detail = container.catalog.detail(item)
-                  container.addAudiobook(detail).getOrThrow()
-                }.onSuccess(onOpenBook)
-                  .onFailure { onShowMessage(it.message ?: "Failed to open audiobook.") }
-                addingUrl = null
-              }
-            },
+            modifier = Modifier.fillMaxWidth().clickable { onPreviewAudiobook(item) },
           ) {
             Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
               DesktopAsyncImage(item.coverUrl, item.title, Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)))
@@ -533,26 +517,22 @@ fun DesktopSearchScreen(
                   maxLines = 1,
                 )
               }
-              if (addingUrl == item.detailUrl) {
-                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
-              } else {
-                IconButton(onClick = {
-                  scope.launch {
-                    runCatching {
-                      val detail = container.catalog.detail(item)
-                      val wishId = detail.infoHash.ifBlank { item.providerId }
-                      if (wishId in wishSet) {
-                        container.database.removeFromWishlist(wishId)
-                        wishSet = wishSet - wishId
-                      } else {
-                        container.database.addToWishlist(WishlistBook(wishId, item.title, item.author, item.coverUrl, detail.magnetUri.ifBlank { item.detailUrl }))
-                        wishSet = wishSet + wishId
-                      }
-                    }.onFailure { onShowMessage(it.message ?: "Could not update wishlist.") }
-                  }
-                }) {
-                  Icon(Icons.Default.BookmarkBorder, "Save to wishlist")
+              IconButton(onClick = {
+                scope.launch {
+                  runCatching {
+                    val detail = container.catalog.detail(item)
+                    val wishId = detail.infoHash.ifBlank { item.providerId }
+                    if (wishId in wishSet) {
+                      container.database.removeFromWishlist(wishId)
+                      wishSet = wishSet - wishId
+                    } else {
+                      container.database.addToWishlist(WishlistBook(wishId, item.title, item.author, item.coverUrl, detail.magnetUri.ifBlank { item.detailUrl }))
+                      wishSet = wishSet + wishId
+                    }
+                  }.onFailure { onShowMessage(it.message ?: "Could not update wishlist.") }
                 }
+              }) {
+                Icon(Icons.Default.BookmarkBorder, "Save to wishlist")
               }
             }
           }
@@ -571,23 +551,178 @@ fun DesktopSearchScreen(
   }
 }
 
+private enum class DesktopFileTypeFilter(val label: String) {
+  ALL("All"),
+  AUDIO("Audio"),
+  OTHER("Other"),
+}
+
+private enum class DesktopPlayedFilter(val label: String) {
+  ALL("All"),
+  UNPLAYED("Unplayed"),
+  PLAYED("Played"),
+}
+
 @Composable
 fun DesktopBookDetailScreen(
   container: DesktopAppContainer,
   book: TorrentUi,
   onBack: () -> Unit,
   onPlayFile: (String, Int, List<AudioFile>) -> Unit,
+  onShowMessage: (String) -> Unit,
 ) {
-  var fileQuery by remember { mutableStateOf("") }
-  var naturalSort by remember { mutableStateOf(true) }
+  val scope = rememberCoroutineScope()
+  val hasNonAudio = !book.isDirectHttp && book.nonAudioFiles.isNotEmpty()
+  val hasAudio = book.audioFiles.isNotEmpty()
+
+  var fileQuery by remember(book.infoHash) { mutableStateOf("") }
+  var naturalSort by remember(book.infoHash) { mutableStateOf(true) }
+  var fileTypeFilter by remember(book.infoHash) {
+    mutableStateOf(
+      when {
+        !hasAudio && hasNonAudio -> DesktopFileTypeFilter.OTHER
+        hasNonAudio -> DesktopFileTypeFilter.ALL
+        else -> DesktopFileTypeFilter.AUDIO
+      }
+    )
+  }
+  var playedFilter by remember(book.infoHash) { mutableStateOf(DesktopPlayedFilter.ALL) }
   var pendingDeleteFile by remember { mutableStateOf<AudioFile?>(null) }
   var pendingDeleteAll by remember { mutableStateOf(false) }
 
-  val sortedFiles = remember(book, naturalSort) {
+  // Non-audio file viewer, action dialog, tap-to-download-and-open, and Read-Along scope states
+  var viewingFile by remember { mutableStateOf<Pair<AudioFile, File>?>(null) }
+  var actionDialogFile by remember { mutableStateOf<Pair<AudioFile, File>?>(null) }
+  var pendingOpenFileIndex by remember(book.infoHash) { mutableStateOf<Int?>(null) }
+  var attachScopePrompt by remember { mutableStateOf<Pair<AudioFile, ReadAlongAttachScope>?>(null) }
+
+  // Keep filter valid if metadata arrives asynchronously
+  LaunchedEffect(hasAudio, hasNonAudio) {
+    if (!hasNonAudio && fileTypeFilter != DesktopFileTypeFilter.AUDIO) {
+      fileTypeFilter = DesktopFileTypeFilter.AUDIO
+    } else if (!hasAudio && hasNonAudio && fileTypeFilter == DesktopFileTypeFilter.AUDIO) {
+      fileTypeFilter = DesktopFileTypeFilter.ALL
+    }
+  }
+
+  val sortedAudio = remember(book.audioFiles, naturalSort) {
     if (naturalSort) book.audioFiles.sortedWith(NATURAL_PATH_COMPARATOR) else book.audioFiles
   }
-  val filteredFiles = remember(sortedFiles, fileQuery) {
-    filterTorrentFiles(sortedFiles, fileQuery)
+  val sortedOther = remember(book.nonAudioFiles, naturalSort) {
+    if (naturalSort) book.nonAudioFiles.sortedWith(NATURAL_PATH_COMPARATOR) else book.nonAudioFiles
+  }
+  val sortedAll = remember(book.files, naturalSort) {
+    if (naturalSort) book.files.sortedWith(NATURAL_PATH_COMPARATOR) else book.files
+  }
+
+  val playedCount = remember(sortedAudio) { sortedAudio.count { it.isPlayed } }
+  val unplayedCount = sortedAudio.size - playedCount
+  val hasAnyPlaybackProgress = remember(sortedAudio) { sortedAudio.any { it.isTouched } }
+
+  LaunchedEffect(playedFilter, playedCount, unplayedCount) {
+    if (playedFilter == DesktopPlayedFilter.PLAYED && playedCount == 0) playedFilter = DesktopPlayedFilter.ALL
+    if (playedFilter == DesktopPlayedFilter.UNPLAYED && unplayedCount == 0) playedFilter = DesktopPlayedFilter.ALL
+  }
+
+  val baseList = remember(fileTypeFilter, sortedAll, sortedAudio, sortedOther, playedFilter) {
+    val typed = when (fileTypeFilter) {
+      DesktopFileTypeFilter.ALL -> sortedAll
+      DesktopFileTypeFilter.AUDIO -> sortedAudio
+      DesktopFileTypeFilter.OTHER -> sortedOther
+    }
+    if (fileTypeFilter == DesktopFileTypeFilter.OTHER || playedFilter == DesktopPlayedFilter.ALL) {
+      typed
+    } else {
+      typed.filter { f ->
+        if (!f.isAudio) true
+        else when (playedFilter) {
+          DesktopPlayedFilter.UNPLAYED -> !f.isPlayed
+          DesktopPlayedFilter.PLAYED -> f.isPlayed
+          DesktopPlayedFilter.ALL -> true
+        }
+      }
+    }
+  }
+  val filteredFiles = remember(baseList, fileQuery) {
+    filterTorrentFiles(baseList, fileQuery)
+  }
+
+  fun openNonAudioFile(file: AudioFile, preferViewer: Boolean = true) {
+    if (!file.isDownloaded) {
+      container.setFileWanted(book.infoHash, file.index, true)
+      pendingOpenFileIndex = file.index
+      onShowMessage("Downloading ${file.name}… will open automatically when finished.")
+      return
+    }
+    container.resolveLocalTorrentFile(book.infoHash, file.index)
+      .onSuccess { local ->
+        if (preferViewer && file.canViewInApp) {
+          viewingFile = file to local
+        } else {
+          actionDialogFile = file to local
+        }
+      }
+      .onFailure { onShowMessage(it.message ?: "Could not open file.") }
+  }
+
+  // Auto-open a non-audio file once a tap-to-download finishes
+  LaunchedEffect(book.files, pendingOpenFileIndex) {
+    val idx = pendingOpenFileIndex ?: return@LaunchedEffect
+    val target = book.files.firstOrNull { it.index == idx } ?: return@LaunchedEffect
+    if (target.isDownloaded) {
+      pendingOpenFileIndex = null
+      container.resolveLocalTorrentFile(book.infoHash, target.index)
+        .onSuccess { local ->
+          if (target.canViewInApp) viewingFile = target to local
+          else actionDialogFile = target to local
+        }
+        .onFailure { onShowMessage(it.message ?: "Could not open downloaded file.") }
+    }
+  }
+
+  fun performAttachToReadAlong(fileMeta: AudioFile, targetIndices: Set<Int>) {
+    scope.launch {
+      container.attachTorrentFileToReadAlong(book.infoHash, targetIndices, fileMeta.index, fileMeta.name)
+        .onSuccess { title ->
+          onShowMessage("Attached \"$title\" to Read-Along (${targetIndices.size} ${if (targetIndices.size == 1) "track" else "tracks"}). Open Player to read along.")
+        }
+        .onFailure { err ->
+          onShowMessage(err.message ?: "Could not attach file to Read-Along.")
+        }
+    }
+  }
+
+  fun triggerAttachToReadAlong(fileMeta: AudioFile) {
+    val attachScope = resolveReadAlongAttachScope(book.audioFiles, fileMeta)
+    if (attachScope.allAudioIndices.isEmpty()) {
+      onShowMessage("This torrent has no audio tracks to attach Read-Along text to.")
+      return
+    }
+    if (attachScope.hasDistinctFolderSubset) {
+      attachScopePrompt = fileMeta to attachScope
+    } else {
+      performAttachToReadAlong(fileMeta, attachScope.allAudioIndices)
+    }
+  }
+
+  fun saveCopyDialog(fileMeta: AudioFile, localFile: File) {
+    val fd = FileDialog(null as Frame?, "Save Copy of ${fileMeta.name}", FileDialog.SAVE)
+    fd.file = fileMeta.name
+    fd.isVisible = true
+    val chosen = fd.file ?: return
+    val dest = File(fd.directory, chosen)
+    scope.launch {
+      DesktopTorrentFileActions.saveCopyToFile(localFile, dest)
+        .onSuccess { bytes -> onShowMessage("Saved ${formatBytes(bytes)} to ${dest.absolutePath}") }
+        .onFailure { onShowMessage(it.message ?: "Failed to save copy.") }
+    }
+  }
+
+  fun pickResumeFile(): AudioFile? {
+    if (sortedAudio.isEmpty()) return null
+    val inProgress = sortedAudio.firstOrNull { it.savedPositionMs > 0L && !it.isPlayed }
+    if (inProgress != null) return inProgress
+    return sortedAudio.firstOrNull { !it.isPlayed } ?: sortedAudio.first()
   }
 
   Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -596,14 +731,30 @@ fun DesktopBookDetailScreen(
       DesktopAsyncImage(book.coverUrl, book.name, Modifier.size(64.dp).clip(RoundedCornerShape(10.dp)))
       Column(Modifier.weight(1f)) {
         Text(book.catalogTitle ?: book.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Text(
-          "${if (book.isDirectHttp) "Direct HTTP" else "BitTorrent"} · ${book.state} · ${formatBytes(book.doneBytes)} / ${formatBytes(book.totalBytes)}",
-          style = MaterialTheme.typography.labelMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        val summary = buildString {
+          append(if (book.isDirectHttp) "Direct HTTP" else "BitTorrent")
+          append(" · ")
+          append(book.state)
+          if (book.totalBytes > 0L) append(" · ${formatBytes(book.doneBytes)} / ${formatBytes(book.totalBytes)}")
+          if (hasNonAudio && hasAudio) append(" · ${book.audioFiles.size} audio, ${book.nonAudioFiles.size} other")
+          else if (!hasAudio && book.files.isNotEmpty()) append(" · ${book.files.size} files")
+        }
+        Text(summary, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
       }
-      OutlinedButton(onClick = { container.setAllFilesWanted(book.infoHash, true) }) { Text("Download all") }
-      if (book.audioFiles.any { it.downloadedBytes > 0L }) {
+      if (hasAudio) {
+        Button(onClick = {
+          val target = pickResumeFile() ?: return@Button
+          onPlayFile(book.infoHash, target.index, sortedAudio)
+        }) {
+          Icon(Icons.Default.PlayArrow, null, Modifier.size(18.dp))
+          Spacer(Modifier.width(4.dp))
+          Text(if (hasAnyPlaybackProgress) "Resume" else "Play")
+        }
+      }
+      if (!book.isFullyDownloaded) {
+        OutlinedButton(onClick = { container.setAllFilesWanted(book.infoHash, true) }) { Text("Download all") }
+      }
+      if (book.files.any { it.downloadedBytes > 0L }) {
         OutlinedButton(onClick = { pendingDeleteAll = true }) { Text("Delete local files") }
       }
     }
@@ -612,7 +763,7 @@ fun DesktopBookDetailScreen(
       OutlinedTextField(
         value = fileQuery,
         onValueChange = { fileQuery = it },
-        placeholder = { Text("Filter chapters / files…") },
+        placeholder = { Text(if (hasNonAudio) "Filter chapters or files…" else "Filter chapters / files…") },
         singleLine = true,
         trailingIcon = {
           if (fileQuery.isNotEmpty()) IconButton(onClick = { fileQuery = "" }) { Icon(Icons.Default.Close, "Clear") }
@@ -622,46 +773,280 @@ fun DesktopBookDetailScreen(
       FilterChip(selected = naturalSort, onClick = { naturalSort = !naturalSort }, label = { Text(if (naturalSort) "Natural order" else "Source order") })
     }
 
-    Text(
-      if (fileQuery.isBlank()) "Audio files (${sortedFiles.size})" else "Audio files (${filteredFiles.size} of ${sortedFiles.size})",
-      style = MaterialTheme.typography.labelLarge,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
+    // Filter chips: All / Audio / Other + All / Unplayed / Played
+    if (hasNonAudio || hasAnyPlaybackProgress) {
+      Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        if (hasNonAudio) {
+          FilterChip(
+            selected = fileTypeFilter == DesktopFileTypeFilter.ALL,
+            onClick = { fileTypeFilter = DesktopFileTypeFilter.ALL },
+            label = { Text("All (${book.files.size})") },
+          )
+          if (hasAudio) {
+            FilterChip(
+              selected = fileTypeFilter == DesktopFileTypeFilter.AUDIO,
+              onClick = { fileTypeFilter = DesktopFileTypeFilter.AUDIO },
+              label = { Text("Audio (${book.audioFiles.size})") },
+            )
+          }
+          FilterChip(
+            selected = fileTypeFilter == DesktopFileTypeFilter.OTHER,
+            onClick = { fileTypeFilter = DesktopFileTypeFilter.OTHER },
+            label = { Text("Other (${book.nonAudioFiles.size})") },
+          )
+        }
+        if (hasAudio && hasAnyPlaybackProgress && fileTypeFilter != DesktopFileTypeFilter.OTHER) {
+          if (hasNonAudio) {
+            VerticalDivider(Modifier.height(22.dp), color = MaterialTheme.colorScheme.outlineVariant)
+          }
+          FilterChip(
+            selected = playedFilter == DesktopPlayedFilter.ALL,
+            onClick = { playedFilter = DesktopPlayedFilter.ALL },
+            label = { Text("All tracks") },
+          )
+          if (unplayedCount > 0) {
+            FilterChip(
+              selected = playedFilter == DesktopPlayedFilter.UNPLAYED,
+              onClick = { playedFilter = DesktopPlayedFilter.UNPLAYED },
+              label = { Text("Unplayed ($unplayedCount)") },
+            )
+          }
+          if (playedCount > 0) {
+            FilterChip(
+              selected = playedFilter == DesktopPlayedFilter.PLAYED,
+              onClick = { playedFilter = DesktopPlayedFilter.PLAYED },
+              label = { Text("Played ($playedCount)") },
+            )
+          }
+        }
+      }
+    }
 
+    val listHeading = when (fileTypeFilter) {
+      DesktopFileTypeFilter.ALL -> if (fileQuery.isBlank()) "Files (${baseList.size})" else "Files (${filteredFiles.size} of ${baseList.size})"
+      DesktopFileTypeFilter.AUDIO -> if (fileQuery.isBlank()) "Audio files (${baseList.size})" else "Audio files (${filteredFiles.size} of ${baseList.size})"
+      DesktopFileTypeFilter.OTHER -> if (fileQuery.isBlank()) "Other files (${baseList.size})" else "Other files (${filteredFiles.size} of ${baseList.size})"
+    }
+    Text(listHeading, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+    val primaryColor = MaterialTheme.colorScheme.primary
     LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
       items(filteredFiles, key = { it.index }) { file ->
-        Surface(
-          shape = RoundedCornerShape(10.dp),
-          color = MaterialTheme.colorScheme.surfaceContainerLow,
-          modifier = Modifier.fillMaxWidth().clickable { onPlayFile(book.infoHash, file.index, sortedFiles) },
-        ) {
-          Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            IconButton(onClick = { onPlayFile(book.infoHash, file.index, sortedFiles) }) {
-              Icon(Icons.Default.PlayArrow, "Play", tint = MaterialTheme.colorScheme.primary)
+        if (file.isAudio) {
+          val fillRatio = file.playbackProgress
+          val fillAlpha = if (file.isPlayed) 0.16f else 0.11f
+          val borderStroke = if (file.isPlayed) {
+            BorderStroke(1.dp, primaryColor.copy(alpha = 0.45f))
+          } else if (file.isTouched) {
+            BorderStroke(0.75.dp, primaryColor.copy(alpha = 0.30f))
+          } else null
+
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = borderStroke,
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(10.dp))
+              .clickable { onPlayFile(book.infoHash, file.index, sortedAudio) },
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .drawBehind {
+                  if (fillRatio > 0f) {
+                    val w = size.width * fillRatio.coerceIn(0f, 1f)
+                    drawRect(color = primaryColor.copy(alpha = fillAlpha), topLeft = Offset.Zero, size = Size(w, size.height))
+                    drawRect(color = primaryColor.copy(alpha = if (file.isPlayed) 0.85f else 0.65f), topLeft = Offset.Zero, size = Size(3.dp.toPx(), size.height))
+                  }
+                }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              IconButton(onClick = { onPlayFile(book.infoHash, file.index, sortedAudio) }) {
+                Icon(Icons.Default.PlayArrow, "Play", tint = primaryColor)
+              }
+              Column(Modifier.weight(1f)) {
+                Text(file.displayTitle, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                  buildString {
+                    if (file.size > 0) append("${formatBytes(file.downloadedBytes)} / ${formatBytes(file.size)}")
+                    if (file.isPlayed) {
+                      append(" · Played")
+                    } else if (file.savedPositionMs > 0) {
+                      append(" · Resume ${formatDuration(file.savedPositionMs)}")
+                      if (file.savedDurationMs > 0) append(" / ${formatDuration(file.savedDurationMs)}")
+                    }
+                  },
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              IconButton(onClick = {
+                container.setFilePlayed(book.infoHash, file.index, !file.isPlayed, file.savedDurationMs)
+              }) {
+                Icon(
+                  imageVector = if (file.isPlayed) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
+                  contentDescription = if (file.isPlayed) "Mark unplayed" else "Mark played",
+                  tint = if (file.isPlayed) primaryColor else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                  modifier = Modifier.size(20.dp),
+                )
+              }
+              TextButton(onClick = { container.setFileWanted(book.infoHash, file.index, !file.isWanted) }) {
+                Text(if (file.isDownloaded) "Saved" else if (file.isWanted) "Pause" else "Get")
+              }
+              if (file.downloadedBytes > 0L) {
+                IconButton(onClick = { pendingDeleteFile = file }) {
+                  Icon(Icons.Default.DeleteOutline, "Delete local file", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+              }
             }
-            Column(Modifier.weight(1f)) {
-              Text(file.displayTitle, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-              Text(
-                buildString {
-                  if (file.size > 0) append("${formatBytes(file.downloadedBytes)} / ${formatBytes(file.size)}")
-                  if (file.savedPositionMs > 0) append(" · Resume ${formatDuration(file.savedPositionMs)}")
-                },
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+          }
+        } else {
+          // Non-audio file row (images, PDFs, ebooks, text/NFO/SRT/LRC, video, archives, other)
+          val waitingToOpen = pendingOpenFileIndex == file.index
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+            border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(10.dp))
+              .clickable { openNonAudioFile(file, preferViewer = true) },
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              Icon(
+                imageVector = DesktopTorrentFileActions.iconForKind(file.fileKind),
+                contentDescription = file.fileKind.label,
+                tint = if (file.isDownloaded) primaryColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(24.dp),
               )
-            }
-            TextButton(onClick = { container.setFileWanted(book.infoHash, file.index, !file.isWanted) }) {
-              Text(if (file.isDownloaded) "Saved" else if (file.isWanted) "Pause" else "Get")
-            }
-            if (file.downloadedBytes > 0L) {
-              IconButton(onClick = { pendingDeleteFile = file }) {
-                Icon(Icons.Default.DeleteOutline, "Delete local file", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+              Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(file.displayTitle, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val statusText = buildString {
+                  append(file.extension.ifBlank { file.fileKind.label })
+                  if (file.size > 0L) append(" · ${formatBytes(file.size)}")
+                  when {
+                    file.isDownloaded -> append(if (file.canViewInApp) " · Ready to view" else " · Downloaded")
+                    waitingToOpen -> append(" · Downloading ${(file.progress * 100).toInt()}% (will open)…")
+                    file.isWanted -> append(" · Downloading ${(file.progress * 100).toInt()}%")
+                    file.downloadedBytes > 0L -> append(" · Partial (${(file.progress * 100).toInt()}%)")
+                    else -> append(" · Tap to download")
+                  }
+                }
+                Text(statusText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+              }
+              if (file.isDownloaded && file.canAttachToReadAlong && hasAudio) {
+                TextButton(onClick = { triggerAttachToReadAlong(file) }) {
+                  Icon(Icons.AutoMirrored.Filled.MenuBook, null, Modifier.size(16.dp))
+                  Spacer(Modifier.width(4.dp))
+                  Text("Read-Along")
+                }
+              }
+              if (file.isDownloaded) {
+                TextButton(onClick = { openNonAudioFile(file, preferViewer = true) }) {
+                  Text(if (file.canViewInApp) "View" else "Open")
+                }
+                IconButton(onClick = { openNonAudioFile(file, preferViewer = false) }) {
+                  Icon(Icons.Default.MoreVert, "More actions")
+                }
+              } else {
+                TextButton(onClick = {
+                  val nextWanted = !file.isWanted
+                  if (!nextWanted && pendingOpenFileIndex == file.index) pendingOpenFileIndex = null
+                  container.setFileWanted(book.infoHash, file.index, nextWanted)
+                }) {
+                  Text(if (file.isWanted) "Pause" else "Get")
+                }
+              }
+              if (file.downloadedBytes > 0L) {
+                IconButton(onClick = { pendingDeleteFile = file }) {
+                  Icon(Icons.Default.DeleteOutline, "Delete local file", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
               }
             }
           }
         }
       }
     }
+  }
+
+  viewingFile?.let { (fileMeta, localFile) ->
+    DesktopTorrentFileViewerDialog(
+      fileMeta = fileMeta,
+      localFile = localFile,
+      canAttachToReadAlong = fileMeta.canAttachToReadAlong && hasAudio,
+      onAttachToReadAlong = {
+        viewingFile = null
+        triggerAttachToReadAlong(fileMeta)
+      },
+      onOpenExternal = {
+        DesktopTorrentFileActions.openWithSystemApp(localFile, fileMeta.name)
+          .onFailure { onShowMessage(it.message ?: "Could not open externally.") }
+      },
+      onRevealInExplorer = {
+        DesktopTorrentFileActions.revealInExplorer(localFile)
+          .onFailure { onShowMessage(it.message ?: "Could not open File Explorer.") }
+      },
+      onSaveCopy = { saveCopyDialog(fileMeta, localFile) },
+      onDismiss = { viewingFile = null },
+    )
+  }
+
+  actionDialogFile?.let { (fileMeta, localFile) ->
+    DesktopOtherFileActionsDialog(
+      file = fileMeta,
+      hasAudioInTorrent = hasAudio,
+      onViewInApp = { viewingFile = fileMeta to localFile },
+      onAttachToReadAlong = { triggerAttachToReadAlong(fileMeta) },
+      onOpenExternal = {
+        DesktopTorrentFileActions.openWithSystemApp(localFile, fileMeta.name)
+          .onFailure { onShowMessage(it.message ?: "Could not open externally.") }
+      },
+      onRevealInExplorer = {
+        DesktopTorrentFileActions.revealInExplorer(localFile)
+          .onFailure { onShowMessage(it.message ?: "Could not open File Explorer.") }
+      },
+      onSaveCopy = { saveCopyDialog(fileMeta, localFile) },
+      onDeleteLocal = { pendingDeleteFile = fileMeta },
+      onDismiss = { actionDialogFile = null },
+    )
+  }
+
+  attachScopePrompt?.let { (fileMeta, attachScope) ->
+    AlertDialog(
+      onDismissRequest = { attachScopePrompt = null },
+      title = { Text("Attach Read-Along text") },
+      text = {
+        Text(
+          "\"${fileMeta.name}\" is inside folder \"${fileMeta.directory}\". Attach it only to the ${attachScope.matchingFolderIndices.size} audio tracks in this folder, or to all ${attachScope.allAudioIndices.size} audio tracks in the torrent?"
+        )
+      },
+      confirmButton = {
+        Button(onClick = {
+          attachScopePrompt = null
+          performAttachToReadAlong(fileMeta, attachScope.matchingFolderIndices)
+        }) { Text("This folder (${attachScope.matchingFolderIndices.size})") }
+      },
+      dismissButton = {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          TextButton(onClick = { attachScopePrompt = null }) { Text("Cancel") }
+          OutlinedButton(onClick = {
+            attachScopePrompt = null
+            performAttachToReadAlong(fileMeta, attachScope.allAudioIndices)
+          }) { Text("All tracks (${attachScope.allAudioIndices.size})") }
+        }
+      },
+    )
   }
 
   pendingDeleteFile?.let { file ->
@@ -683,11 +1068,11 @@ fun DesktopBookDetailScreen(
     AlertDialog(
       onDismissRequest = { pendingDeleteAll = false },
       title = { Text("Delete all local files?") },
-      text = { Text("Remove all downloaded audio files for \"${book.name}\" without removing the book from your library?") },
+      text = { Text("Remove all downloaded files for \"${book.name}\" without removing the torrent from your library?") },
       confirmButton = {
         Button(
           onClick = {
-            container.deleteLocalFiles(book.infoHash, book.audioFiles.map { it.index }.toSet())
+            container.deleteLocalFiles(book.infoHash, book.files.filter { it.downloadedBytes > 0L }.map { it.index }.toSet())
             pendingDeleteAll = false
           },
           colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
@@ -1038,10 +1423,11 @@ fun DesktopPlayerScreen(
               Text(if (readAlong.searching) "Searching…" else "Search")
             }
             OutlinedButton(onClick = ::pickBookFile) { Text("Import local file") }
-            if (!readAlong.accessUrl.isNullOrBlank()) {
+            val accessUrl = readAlong.accessUrl
+            if (!accessUrl.isNullOrBlank()) {
               OutlinedButton(onClick = {
                 DesktopSiteAccessDialog.open(
-                  url = readAlong.accessUrl!!,
+                  url = accessUrl,
                   onResultHtml = { html, finalUrl -> container.readAlong.acceptRenderedSearch(html, finalUrl) },
                 )
               }) { Text("Open site access") }
@@ -1248,7 +1634,8 @@ fun DesktopHistoryScreen(
   container: DesktopAppContainer,
   onResume: (String, Int) -> Unit,
 ) {
-  var grouped by remember { mutableStateOf(container.database.getOrganizedHistory()) }
+  val historyRev by container.playback.historyRevision.collectAsState()
+  var grouped by remember(historyRev) { mutableStateOf(container.database.getOrganizedHistory()) }
   Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
       Text("Listening History", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
@@ -1293,10 +1680,9 @@ fun DesktopHistoryScreen(
 @Composable
 fun DesktopWishlistScreen(
   container: DesktopAppContainer,
-  onOpenBook: (String) -> Unit,
+  onPreviewMagnet: (String, String, String?) -> Unit,
   onShowMessage: (String) -> Unit,
 ) {
-  val scope = rememberCoroutineScope()
   var itemsList by remember { mutableStateOf(container.database.getWishlist()) }
   Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
     Text("Want to Listen", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
@@ -1311,12 +1697,10 @@ fun DesktopWishlistScreen(
             shape = RoundedCornerShape(12.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             modifier = Modifier.fillMaxWidth().clickable {
-              if (w.magnetUri.startsWith("magnet:")) {
-                scope.launch {
-                  container.torrentEngine.addMagnet(w.magnetUri, w.coverUrl)
-                    .onSuccess(onOpenBook)
-                    .onFailure { onShowMessage(it.message ?: "Failed to add magnet.") }
-                }
+              if (w.magnetUri.startsWith("magnet:", ignoreCase = true)) {
+                onPreviewMagnet(w.magnetUri, w.title, w.coverUrl)
+              } else {
+                onShowMessage("Open this book from Search to preview its chapters.")
               }
             },
           ) {
@@ -1348,14 +1732,14 @@ fun DesktopAboutDialog(onDismiss: () -> Unit) {
         Text(DesktopPaths.dataDir.absolutePath, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
         Text("Bundled Whisper speech models (zero download needed): tiny.en-q8_0, base.en-q8_0, small.en-q5_1.", style = MaterialTheme.typography.bodySmall)
         HorizontalDivider()
-        Text("What's New in v0.5.1-beta", style = MaterialTheme.typography.labelLarge)
+        Text("What's New in v0.7.0 (Matches Android v0.7.0)", style = MaterialTheme.typography.labelLarge)
         listOf(
-          "Embedded book images in EPUB, PDF, and FB2 render inline with click-to-zoom & pan.",
-          "Book search shows subtle file sizes (KB/MB/GB) ordered LibGen → Z-Library → WeLib → Gutenberg.",
-          "All 3 audio sources (AudiobookBay, HDAudiobooks direct HTTP, LibriVox) with homepage Discover switcher.",
-          "10 paired Light & Dark themes (including Dark Forest), accent colors, Pure Black OLED, and text contrast.",
-          "Per-file local deletion without removing books, plus scoped search inside any book's file list.",
-          "Improved search consistency across all 7 audio and text sources.",
+          "Non-audio torrent file support: view and manage images, PDFs, EPUB/FB2 ebooks, text/NFO/CUE/SRT/LRC notes, videos, and archives alongside audio tracks with All / Audio / Other filters.",
+          "Built-in Desktop viewers for zoomable images, page-by-page PDFs (PDFBox renderer with zoom & page jump), encoding-safe UTF-8/UTF-16/CP437 text files, and EPUB/FB2 chapter previews.",
+          "One-tap 'Use for Read-Along' on companion EPUB, PDF, FB2, TXT, LRC, or SRT files bundled inside audiobook torrents, with folder-aware track targeting.",
+          "Pre-add file preview dialog before adding torrents or catalog audiobooks (caches magnet metadata for instant add, supports non-audio-only torrents).",
+          "Theme-matched proportional playback progress fill on chapter rows, Mark Played / Unplayed toggles, All / Unplayed / Played filters, and SQLite v11 automatic migration.",
+          "Reliability & sync hardening: load-time corrupted Read-Along timing cleanup, deduplicated Listening History, hardened HTTP range downloads with 416 retry, Base32 magnet support, and O(1) reader auto-scroll.",
         ).forEach { Text("• $it", style = MaterialTheme.typography.bodySmall) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           OutlinedButton(onClick = { runCatching { Desktop.getDesktop().open(DesktopPaths.dataDir) } }) { Text("Open data folder") }

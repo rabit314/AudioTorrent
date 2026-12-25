@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -38,10 +39,11 @@ data class DesktopTrackSnapshot(
 )
 
 /**
- * Full v0.5.1-beta Read-Along & Whisper Script repository for Windows Desktop.
+ * Full v0.7.0 Read-Along & Whisper Script repository for Windows Desktop.
  * Supports explicit lookup across LibGen -> Z-Library -> WeLib -> Project Gutenberg,
- * local EPUB/PDF/FB2/TXT/LRC/SRT import (with embedded images), pre-bundled Whisper models,
- * hysteresis lookahead, cross-window word stitching, and TXT/SRT export.
+ * local & bundled-torrent EPUB/PDF/FB2/TXT/LRC/SRT import (with embedded images),
+ * pre-bundled Whisper models, hysteresis lookahead, load-time corrupted-timing self-healing,
+ * cross-window word stitching, and TXT/SRT export.
  */
 class DesktopReadAlongRepository(
   private val database: TorrentDatabase,
@@ -156,7 +158,10 @@ class DesktopReadAlongRepository(
     sentences = loadedSentences
     matcher = if (stored.source == TextSyncSource.NARRATION && loadedSentences.isNotEmpty()) NarrationMatcher(loadedSentences) else null
     val rawTimings = store.timings(track, stored.id)
-    baseTimings = rawTimings.associateBy { it.id }.toMutableMap()
+    val sanitizedTimings = if (stored.source == TextSyncSource.NARRATION) {
+      sanitizePersistedTimings(track, stored.id, loadedSentences, rawTimings)
+    } else rawTimings
+    baseTimings = sanitizedTimings.associateBy { it.id }.toMutableMap()
     val offset = store.offset(track)
     chapterHint = store.chapterHint(track)
     val windows = store.windows(track, stored.id)
@@ -221,6 +226,38 @@ class DesktopReadAlongRepository(
     return if (source == TextSyncSource.NARRATION) interpolateGaps(raw) else raw
   }
 
+  private fun sanitizePersistedTimings(
+    track: ReadAlongTrack,
+    bookId: String,
+    loadedSentences: List<BookSentence>,
+    rawTimings: List<TimedLine>,
+  ): List<TimedLine> {
+    if (rawTimings.isEmpty() || loadedSentences.isEmpty()) return rawTimings
+    val tokensById = HashMap<Long, Int>(loadedSentences.size)
+    loadedSentences.forEach { s -> tokensById[s.id] = ReadAlongText.tokens(s.text).size.coerceAtLeast(1) }
+    val badIds = ArrayList<Long>()
+    val badWindows = LinkedHashSet<Long>()
+    val kept = ArrayList<TimedLine>(rawTimings.size)
+    for (line in rawTimings) {
+      val tokenCount = tokensById[line.id]
+      val valid = tokenCount != null &&
+        line.startTimeMs >= 0L &&
+        line.endTimeMs > line.startTimeMs &&
+        NarrationMatcher.isPlausibleTiming(tokenCount, line.startTimeMs, line.endTimeMs)
+      if (!valid) {
+        badIds += line.id
+        if (line.startTimeMs >= 0L) badWindows += (line.startTimeMs / 20_000L) * 20_000L
+      } else {
+        kept += line
+      }
+    }
+    if (badIds.isNotEmpty()) {
+      Log.i(TAG, "ReadAlongPerf: prunedCorrupted=${badIds.size} invalidatedWindows=${badWindows.size}")
+      store.pruneCorruptedTimings(track, bookId, badIds, badWindows)
+    }
+    return kept
+  }
+
   private fun interpolateGaps(lines: List<TimedLine>): List<TimedLine> {
     val result = lines.toMutableList()
     var lastTimedIdx = -1
@@ -233,7 +270,7 @@ class DesktopReadAlongRepository(
         val gapLines = (lastTimedIdx + 1) until i
         val totalWords = gapLines.sumOf { ReadAlongText.tokens(result[it].text).size.coerceAtLeast(1) }
         val wps = if (gapMs > 0L) totalWords / (gapMs / 1000.0) else 0.0
-        if (gapMs > 200L && wps in 0.8..7.5) {
+        if (gapMs in 201L..30_000L && wps in 1.1..6.5) {
           var cursor = left.endTimeMs
           gapLines.forEachIndexed { offset, idx ->
             val words = ReadAlongText.tokens(result[idx].text).size.coerceAtLeast(1)
@@ -287,7 +324,7 @@ class DesktopReadAlongRepository(
     searchJob = scope.launch {
       mutable.update { it.copy(searching = true, lookupMessage = "Searching ${provider.label}…", accessUrl = null, editions = emptyList()) }
       try {
-        val result = catalog.lookup(request)
+        val result = runInterruptible(Dispatchers.IO) { catalog.lookup(request) }
         val ranked = BookSearch.rank(result.editions, request.query, request.title, request.author)
         val triggerDialog = result.accessUrl != null && ranked.isEmpty() && provider in setOf(TextProvider.WELIB, TextProvider.ZLIBRARY)
         mutable.update {
@@ -326,9 +363,9 @@ class DesktopReadAlongRepository(
       return
     }
     val provider = when {
-      targetUrl.contains("welib", true) -> TextProvider.WELIB
-      targetUrl.contains("z-lib", true) || targetUrl.contains("1lib", true) -> TextProvider.ZLIBRARY
-      targetUrl.contains("libgen", true) -> TextProvider.LIBGEN
+      targetUrl.contains("welib", true) || renderedHtml.contains("aarecord-list", true) -> TextProvider.WELIB
+      targetUrl.contains("z-lib", true) || targetUrl.contains("1lib", true) || targetUrl.contains("z-library", true) || renderedHtml.contains("z-bookcard", true) -> TextProvider.ZLIBRARY
+      targetUrl.contains("libgen", true) || renderedHtml.contains("tablelibgen", true) -> TextProvider.LIBGEN
       else -> request?.provider ?: TextProvider.LIBGEN
     }
     val parsed = when (provider) {
@@ -354,7 +391,7 @@ class DesktopReadAlongRepository(
     searchJob = scope.launch {
       mutable.update { it.copy(searching = true, lookupMessage = "Downloading ${edition.title}…", accessUrl = null) }
       try {
-        val (bytes, fileName, mime) = catalog.download(edition, renderedHtml)
+        val (bytes, fileName, mime) = runInterruptible(Dispatchers.IO) { catalog.download(edition, renderedHtml) }
         importBytes(bytes, fileName, mime, snap)
         activePendingEdition = null
         mutable.update { it.copy(searching = false, lookupMessage = null) }
@@ -386,6 +423,81 @@ class DesktopReadAlongRepository(
       }.onFailure { t ->
         mutable.update { it.copy(phase = ReadAlongPhase.ERROR, message = t.message ?: "Could not import file.") }
       }
+    }
+  }
+
+  /**
+   * Attaches a downloaded local ebook/transcript file directly from a torrent to one or more of
+   * that torrent's audio tracks, even if another book (or no book) is currently loaded in the player.
+   */
+  suspend fun attachLocalFileToTorrent(
+    infoHash: String,
+    targetTrackIndices: Set<Int>,
+    file: File,
+    displayName: String = file.name,
+  ): Result<String> {
+    if (targetTrackIndices.isEmpty()) {
+      return Result.failure(IllegalArgumentException("Select at least one audio track for read-along."))
+    }
+    return runCatching {
+      val bookTitle = withContext(Dispatchers.IO) {
+        require(file.isFile) { "The selected file is no longer available on disk." }
+        require(file.length() <= BookImport.MAX_BYTES) {
+          "File exceeds the ${BookImport.MAX_BYTES / 1024 / 1024} MB read-along import limit."
+        }
+        val bytes = file.inputStream().use { BookImport.read(it) }
+        val mime = com.example.audiotorrent.data.mimeTypeForFileName(displayName)
+        val source = BookImport.source(bytes, displayName, mime)
+        val textContent = String(bytes, Charsets.UTF_8)
+        val book = when (source) {
+          TextSyncSource.LRC -> {
+            val lines = LrcParser.parseLrc(textContent)
+            require(lines.isNotEmpty()) { "No valid timestamps were found in this file." }
+            val ch = EpubChapter(1, "lrc", displayName, "Lyrics", lines.joinToString("\n\n") { it.text }, lines.size)
+            EpubBook(displayName.substringBeforeLast('.'), "Attached LRC", listOf(ch))
+          }
+          TextSyncSource.SRT -> {
+            val lines = LrcParser.parseSrt(textContent)
+            require(lines.isNotEmpty()) { "No valid timestamps were found in this file." }
+            val ch = EpubChapter(1, "srt", displayName, "Subtitles", lines.joinToString("\n\n") { it.text }, lines.size)
+            EpubBook(displayName.substringBeforeLast('.'), "Attached SRT", listOf(ch))
+          }
+          else -> BookImport.book(bytes, displayName)
+        }
+        require(book.chapters.isNotEmpty()) { "The selected file has no readable book text." }
+        val primaryTrack = ReadAlongTrack(infoHash, targetTrackIndices.min())
+        val bookId = "$infoHash:${ReadAlongText.digest(bytes).take(24)}"
+        val stored = StoredReadAlongBook(bookId, book, displayName, source)
+        store.attach(primaryTrack, stored, targetTrackIndices)
+        if (source == TextSyncSource.LRC || source == TextSyncSource.SRT) {
+          val parsed = if (source == TextSyncSource.LRC) LrcParser.parseLrc(textContent) else LrcParser.parseSrt(textContent)
+          val sents = ReadAlongText.sentences(book, bookId)
+          val mapped = parsed.mapIndexedNotNull { idx, line ->
+            sents.getOrNull(idx)?.let { TimedLine(it.id, line.startTimeMs, line.endTimeMs, it.text) }
+          }
+          targetTrackIndices.forEach { idx ->
+            store.saveWindow(
+              ReadAlongTrack(infoHash, idx),
+              bookId,
+              0L,
+              mapped.lastOrNull()?.endTimeMs ?: 1L,
+              mapped,
+              complete = true,
+              persistText = false,
+            )
+          }
+        }
+        catalogMetadata.setScriptModeEnabled(infoHash, false)
+        book.title.ifBlank { displayName }
+      }
+      val activeSnap = lastTrack
+      if (activeSnap != null && activeSnap.infoHash == infoHash && activeSnap.fileIndex in targetTrackIndices) {
+        restingAtHorizon = false
+        lastWindowEndMs = -1L
+        lastWindowTailWords = emptyList()
+        loadTrack(ReadAlongTrack(infoHash, activeSnap.fileIndex), activeSnap)
+      }
+      bookTitle
     }
   }
 
@@ -453,6 +565,11 @@ class DesktopReadAlongRepository(
   fun removeBookText() {
     val track = mutable.value.track ?: return
     val bookId = mutable.value.bookId ?: return
+    searchJob?.cancel()
+    activePendingEdition = null
+    restingAtHorizon = false
+    lastWindowEndMs = -1L
+    lastWindowTailWords = emptyList()
     scope.launch {
       store.clearScriptBook(track, bookId)
       catalogMetadata.setScriptModeEnabled(track.infoHash, false)
@@ -467,6 +584,11 @@ class DesktopReadAlongRepository(
   fun clearBook(infoHash: String) {
     if (mutable.value.track?.infoHash == infoHash) {
       loadJob?.cancel()
+      searchJob?.cancel()
+      activePendingEdition = null
+      restingAtHorizon = false
+      lastWindowEndMs = -1L
+      lastWindowTailWords = emptyList()
       currentBook = null
       sentences = emptyList()
       matcher = null

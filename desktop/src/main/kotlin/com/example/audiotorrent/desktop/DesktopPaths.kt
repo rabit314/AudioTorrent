@@ -14,8 +14,8 @@ import java.util.concurrent.TimeUnit
  * so deleting the unzipped folder completely removes the application and all state.
  */
 object DesktopPaths {
-  const val APP_VERSION = "0.5.1-beta"
-  const val APP_BUILD = 7
+  const val APP_VERSION = "0.7.0"
+  const val APP_BUILD = 14
 
   val appRoot: File by lazy { resolveAppRoot() }
   val dataDir: File by lazy { File(appRoot, "data").apply { mkdirs() } }

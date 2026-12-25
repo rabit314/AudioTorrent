@@ -66,14 +66,19 @@ fun DesktopFlowingReader(
   modifier: Modifier = Modifier,
 ) {
   var expandedImage by remember { mutableStateOf<ReaderImage?>(null) }
-
-  LaunchedEffect(activeSentenceId, following, paragraphs) {
-    if (!following || activeSentenceId == null) return@LaunchedEffect
-    val idx = paragraphs.indexOfFirst { p -> p.ranges.any { it.sentenceId == activeSentenceId } }
-    if (idx >= 0) {
-      val visible = listState.layoutInfo.visibleItemsInfo.any { it.index == idx }
-      if (!visible) listState.animateScrollToItem((idx - 1).coerceAtLeast(0))
+  val sentenceToParagraphIndex = remember(paragraphs) {
+    buildMap<Long, Int>(paragraphs.size * 4) {
+      paragraphs.forEachIndexed { idx, p ->
+        p.ranges.forEach { range -> put(range.sentenceId, idx) }
+      }
     }
+  }
+
+  LaunchedEffect(activeSentenceId, following, sentenceToParagraphIndex) {
+    if (!following || activeSentenceId == null) return@LaunchedEffect
+    val idx = sentenceToParagraphIndex[activeSentenceId] ?: return@LaunchedEffect
+    val visible = listState.layoutInfo.visibleItemsInfo.any { it.index == idx }
+    if (!visible) listState.animateScrollToItem((idx - 1).coerceAtLeast(0))
   }
 
   LazyColumn(

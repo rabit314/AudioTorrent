@@ -22,10 +22,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import com.example.audiotorrent.data.TorrentPreview
+import com.example.audiotorrent.data.audiobookbay.AudioBookItem
 import com.example.audiotorrent.data.lyrics.BookImport
 import com.example.audiotorrent.desktop.*
 import com.example.audiotorrent.theme.AudioTorrentTheme
 import com.example.audiotorrent.theme.ThemeCustomizationSection
+import com.example.audiotorrent.torrent.TorrentEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.awt.FileDialog
 import java.awt.Frame
@@ -107,17 +112,96 @@ fun main(args: Array<String>) {
       var showThemeDialog by remember { mutableStateOf(false) }
       var showAboutDialog by remember { mutableStateOf(false) }
 
+      // Pre-add torrent/audiobook file preview dialog state (v0.6.0+ / v0.7.0)
+      var previewVisible by remember { mutableStateOf(false) }
+      var previewTitle by remember { mutableStateOf("") }
+      var previewSourceLabel by remember { mutableStateOf("") }
+      var previewCoverUrl by remember { mutableStateOf<String?>(null) }
+      var previewLoading by remember { mutableStateOf(false) }
+      var previewData by remember { mutableStateOf<TorrentPreview?>(null) }
+      var previewError by remember { mutableStateOf<String?>(null) }
+      var previewAdding by remember { mutableStateOf(false) }
+      var previewAddError by remember { mutableStateOf<String?>(null) }
+      var previewJob by remember { mutableStateOf<Job?>(null) }
+      var previewRetry by remember { mutableStateOf<(() -> Unit)?>(null) }
+
       fun showMsg(msg: String) {
         scope.launch { snackbar.showSnackbar(msg) }
+      }
+
+      fun dismissPreview() {
+        previewJob?.cancel()
+        previewJob = null
+        previewVisible = false
+        previewLoading = false
+        previewAdding = false
+        previewData = null
+        previewError = null
+        previewAddError = null
+        previewRetry = null
+      }
+
+      fun startPreview(
+        title: String,
+        sourceLabel: String,
+        coverUrl: String? = null,
+        loader: suspend () -> Result<TorrentPreview>,
+      ) {
+        previewJob?.cancel()
+        previewTitle = title
+        previewSourceLabel = sourceLabel
+        previewCoverUrl = coverUrl
+        previewData = null
+        previewError = null
+        previewAddError = null
+        previewAdding = false
+        previewLoading = true
+        previewVisible = true
+        previewRetry = { startPreview(title, sourceLabel, coverUrl, loader) }
+        previewJob = scope.launch {
+          val result = try {
+            loader()
+          } catch (ce: CancellationException) {
+            throw ce
+          } catch (t: Throwable) {
+            Result.failure(t)
+          }
+          previewLoading = false
+          result
+            .onSuccess { previewData = it }
+            .onFailure { previewError = it.message ?: "Failed to inspect file list." }
+        }
+      }
+
+      fun previewAudiobook(item: AudioBookItem) {
+        startPreview(item.title, item.source.label, item.coverUrl) {
+          runCatching {
+            val detail = container.catalog.detail(item)
+            container.inspectAudiobook(detail).getOrThrow()
+          }
+        }
+      }
+
+      fun previewMagnet(uri: String, titleHint: String? = null, coverUrl: String? = null) {
+        val label = titleHint?.takeIf { it.isNotBlank() } ?: TorrentEngine.extractDisplayName(uri) ?: "Magnet link"
+        startPreview(label, "Magnet link", coverUrl) {
+          container.torrentEngine.inspectMagnet(uri, coverUrl, titleHint)
+        }
       }
 
       fun handleIncomingFile(file: File) {
         val name = file.name.lowercase()
         when {
-          name.endsWith(".torrent") -> scope.launch {
-            runCatching { container.torrentEngine.addTorrentBytes(file.readBytes()).getOrThrow() }
-              .onSuccess { hash -> route = DesktopRoute.BookDetail(hash) }
-              .onFailure { showMsg(it.message ?: "Could not open .torrent file.") }
+          name.endsWith(".torrent") -> {
+            startPreview(file.nameWithoutExtension.ifBlank { file.name }, "Torrent file", null) {
+              runCatching {
+                container.torrentEngine.inspectTorrentBytes(
+                  bytes = file.readBytes(),
+                  sourceLabel = "Torrent file",
+                  titleHint = file.nameWithoutExtension.takeIf { it.isNotBlank() },
+                ).getOrThrow()
+              }
+            }
           }
           name.endsWith(".epub") || name.endsWith(".pdf") || name.endsWith(".fb2") ||
             name.endsWith(".txt") || name.endsWith(".lrc") || name.endsWith(".srt") || name.endsWith(".zip") -> {
@@ -153,11 +237,7 @@ fun main(args: Array<String>) {
       LaunchedEffect(initialArg) {
         val arg = initialArg ?: return@LaunchedEffect
         when {
-          arg.startsWith("magnet:", ignoreCase = true) -> {
-            container.torrentEngine.addMagnet(arg)
-              .onSuccess { hash -> route = DesktopRoute.BookDetail(hash) }
-              .onFailure { showMsg(it.message ?: "Invalid magnet link.") }
-          }
+          arg.startsWith("magnet:", ignoreCase = true) -> previewMagnet(arg)
           else -> {
             val f = File(arg)
             if (f.isFile) handleIncomingFile(f)
@@ -239,6 +319,7 @@ fun main(args: Array<String>) {
                     library = library,
                     onOpenBook = { route = DesktopRoute.BookDetail(it) },
                     onOpenSearch = { route = DesktopRoute.Search(it) },
+                    onPreviewAudiobook = ::previewAudiobook,
                     onResumePlay = { hash, idx ->
                       container.playback.requestPlayback(hash, idx)
                       route = DesktopRoute.Player
@@ -256,7 +337,7 @@ fun main(args: Array<String>) {
                   is DesktopRoute.Search -> DesktopSearchScreen(
                     container = container,
                     initialSource = r.initialSource,
-                    onOpenBook = { route = DesktopRoute.BookDetail(it) },
+                    onPreviewAudiobook = ::previewAudiobook,
                     onShowMessage = ::showMsg,
                   )
                   is DesktopRoute.History -> DesktopHistoryScreen(
@@ -268,7 +349,7 @@ fun main(args: Array<String>) {
                   )
                   is DesktopRoute.Wishlist -> DesktopWishlistScreen(
                     container = container,
-                    onOpenBook = { route = DesktopRoute.BookDetail(it) },
+                    onPreviewMagnet = { uri, title, cover -> previewMagnet(uri, title, cover) },
                     onShowMessage = ::showMsg,
                   )
                   is DesktopRoute.BookDetail -> {
@@ -282,6 +363,7 @@ fun main(args: Array<String>) {
                           container.playback.requestPlayback(hash, idx, queueOverride = queue)
                           route = DesktopRoute.Player
                         },
+                        onShowMessage = ::showMsg,
                       )
                     } else {
                       Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -359,15 +441,42 @@ fun main(args: Array<String>) {
                 val uri = magnet.trim()
                 showMagnetDialog = false
                 if (uri.startsWith("magnet:", true)) {
-                  scope.launch {
-                    container.torrentEngine.addMagnet(uri)
-                      .onSuccess { hash -> route = DesktopRoute.BookDetail(hash) }
-                      .onFailure { showMsg(it.message ?: "Failed to add magnet link.") }
-                  }
+                  previewMagnet(uri)
                 } else showMsg("Enter a valid magnet:? URI.")
-              }) { Text("Add") }
+              }) { Text("Inspect & Add") }
             },
             dismissButton = { TextButton(onClick = { showMagnetDialog = false }) { Text("Cancel") } },
+          )
+        }
+
+        if (previewVisible) {
+          DesktopTorrentPreviewDialog(
+            title = previewTitle,
+            sourceLabel = previewSourceLabel,
+            coverUrl = previewCoverUrl,
+            preview = previewData,
+            loading = previewLoading,
+            error = previewError,
+            adding = previewAdding,
+            addError = previewAddError,
+            onRetry = previewRetry,
+            onAdd = { preview ->
+              if (previewAdding) return@DesktopTorrentPreviewDialog
+              previewAdding = true
+              previewAddError = null
+              scope.launch {
+                container.addPreview(preview)
+                  .onSuccess { id ->
+                    dismissPreview()
+                    route = DesktopRoute.BookDetail(id)
+                  }
+                  .onFailure { err ->
+                    previewAdding = false
+                    previewAddError = err.message ?: "Failed to add torrent to library."
+                  }
+              }
+            },
+            onDismiss = ::dismissPreview,
           )
         }
 

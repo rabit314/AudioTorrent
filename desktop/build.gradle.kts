@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "com.example.audiotorrent"
-version = "0.5.1"
+version = "0.7.0"
 
 val appJavaRoot = rootProject.file("app/src/main/java")
 val appResRoot = rootProject.file("app/src/main/res")
@@ -43,6 +43,8 @@ val excludedAndroidFiles = setOf(
   "com/example/audiotorrent/ui/player/PlayerLayout.kt",
   "com/example/audiotorrent/ui/player/PlayerScreen.kt",
   "com/example/audiotorrent/ui/player/SiteAccessDialog.kt",
+  "com/example/audiotorrent/ui/torrent/TorrentFileActions.kt",
+  "com/example/audiotorrent/ui/torrent/TorrentFileViewerDialog.kt",
   "com/example/audiotorrent/ui/torrent/TorrentScreen.kt",
 )
 
@@ -125,7 +127,7 @@ compose.desktop {
     nativeDistributions {
       targetFormats(TargetFormat.AppImage)
       packageName = "AudioTorrent"
-      packageVersion = "0.5.1"
+      packageVersion = "0.7.0"
       description = "AudioTorrent — Portable Audiobook Streaming & Read-Along Player"
       vendor = "AudioTorrent"
       modules(

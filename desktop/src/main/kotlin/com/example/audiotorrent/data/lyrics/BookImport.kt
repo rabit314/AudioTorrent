@@ -21,7 +21,8 @@ object BookImport {
 
   fun isFb2Xml(bytes: ByteArray, displayName: String = ""): Boolean {
     if (displayName.endsWith(".fb2", ignoreCase = true)) return true
-    return bytes.take(1024).toByteArray().toString(Charsets.UTF_8).contains("<FictionBook", ignoreCase = true)
+    val head = EpubExtractor.decodeXmlBytes(bytes.take(2048).toByteArray())
+    return head.contains("<FictionBook", ignoreCase = true)
   }
 
   fun normalizeSupportedFormat(rawFormat: String): String? {
@@ -76,7 +77,11 @@ object BookImport {
     }
     if (isZip(bytes) || isPdf(bytes)) return TextSyncSource.NARRATION
     if (isFb2Xml(bytes, name)) {
-      require(bytes.none { it == 0.toByte() }) { "This FB2 file is invalid." }
+      val isUtf16Bom = bytes.size >= 2 && (
+        (bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) ||
+          (bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte())
+        )
+      require(isUtf16Bom || bytes.none { it == 0.toByte() }) { "This FB2 file is invalid." }
       return TextSyncSource.NARRATION
     }
     return when {
@@ -93,7 +98,7 @@ object BookImport {
   fun book(bytes: ByteArray, displayName: String): EpubBook = when {
     isZip(bytes) -> EpubExtractor.extractZipBookFromBytes(bytes, displayName)
     isPdf(bytes) -> PdfTextCleanup.toBook((pdfExtractor ?: DesktopPdfPageReader()).readPages(bytes), displayName)
-    isFb2Xml(bytes, displayName) -> EpubExtractor.parseFb2(String(bytes, Charsets.UTF_8), displayName)
+    isFb2Xml(bytes, displayName) -> EpubExtractor.parseFb2Bytes(bytes, displayName)
     else -> EpubExtractor.extractBookFromBytes(bytes, displayName.substringBeforeLast('.') + ".txt")
   }
 }

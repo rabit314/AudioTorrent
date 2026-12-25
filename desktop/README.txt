@@ -1,7 +1,8 @@
-AudioTorrent - Windows x64 Portable (v0.5.1-beta)
-==================================================
+AudioTorrent - Windows x64 Portable (v0.7.0)
+=============================================
 
 UNZIP AND GO. No installer, no extra downloads, and nothing left behind when deleted.
+Matches Android v0.7.0 (Build 14) feature parity.
 
 Everything needed is bundled inside this folder: private Java 21 runtime,
 libtorrent4j, libmpv, ffmpeg, whisper-server, and ALL 3 Whisper English models
@@ -15,15 +16,17 @@ QUICK START
 2. Double-click AudioTorrent.exe.
 3. First launch only: Windows SmartScreen may warn because the .exe is unsigned.
    Click "More info" -> "Run anyway".
-4. To remove completely: close the app and delete the "AudioTorrent" folder.
+4. Upgrading from an older portable version: copy your old "data\" folder into
+   the new "AudioTorrent\" folder before launching (SQLite auto-upgrades to v11).
+5. To remove completely: close the app and delete the "AudioTorrent" folder.
    Nothing is written to %APPDATA%, %LOCALAPPDATA%, %TEMP%, or the Registry.
 
 WHERE YOUR DATA IS STORED
 -------------------------
 Everything writable stays strictly inside: AudioTorrent\data\
-  audiotorrent.db   Library, resume positions, history, bookmarks, synced text
+  audiotorrent.db   Library, resume positions, played flags, history, bookmarks, synced text
   prefs\            Themes, reader settings, cookies, catalog metadata
-  torrents\         Downloaded BitTorrent audiobooks
+  torrents\         Downloaded BitTorrent files (audio & companion files)
   direct_audio\     Downloaded HDAudiobooks chapters
   readalong_images\ Extracted book illustrations (EPUB / PDF / FB2)
   webview\          Edge WebView2 profile & cookies
@@ -35,13 +38,19 @@ deleting data\ keeps all 3 models ready offline.
 
 KEY FEATURES
 ------------
+- Pre-add file preview for Discover, Search, Wishlist, Magnet links, and .torrent files
+  (inspect file lists & sizes before adding; cached metadata makes Add instant).
+- Non-audio torrent file support (v0.7.0): view and manage images, PDFs, EPUB/FB2 ebooks,
+  text/NFO/CUE/SRT/LRC notes, videos, and archives alongside audio chapters with
+  All / Audio / Other filters and built-in viewers (zoomable images, PDFBox page viewer,
+  UTF-8/UTF-16/CP437 text viewer, EPUB/FB2 chapter previewer).
+- One-tap "Read-Along" attach for companion ebooks/subtitles bundled inside torrents,
+  plus Open with system app, Reveal in File Explorer, and Save copy.
+- Theme-matched proportional playback progress fill on chapter rows, Mark Played/Unplayed,
+  and All / Unplayed / Played filters.
 - Discover & search AudiobookBay, HDAudiobooks (direct HTTP streaming), and LibriVox.
-- Drag and drop .torrent files onto the window (or use Add Magnet / Open .torrent).
-- Filter chapters inside any book, and delete individual downloaded files without
-  removing the book from your library.
-- Read-along text lookup: LibGen -> Z-Library -> WeLib -> Project Gutenberg
-  (shows file sizes when available).
-- Local book import: EPUB, PDF, FB2, TXT, LRC, SRT (with inline zoomable images).
+- Drag and drop .torrent or ebook files onto the window (or use Add Magnet / Open .torrent).
+- Read-along text lookup: LibGen -> Z-Library -> WeLib -> Project Gutenberg (with file sizes).
 - All 3 Whisper speech models pre-bundled for offline sync & script generation:
     Fast (tiny.en-q8_0, 44 MB)
     Accurate (base.en-q8_0, 82 MB) - default

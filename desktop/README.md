@@ -1,8 +1,8 @@
-# AudioTorrent — Windows x64 Portable (`v0.5.1-beta`)
+# AudioTorrent — Windows x64 Portable (`v0.7.0`)
 
 **Unzip and run. No installer, no downloads, and nothing left behind when you delete the folder.**
 
-Everything AudioTorrent needs is already inside this folder — including the Java runtime, `libtorrent4j`, `libmpv`, `ffmpeg`, `whisper-server`, and **all 3 Whisper English speech models** (`tiny.en-q8_0`, `base.en-q8_0`, and `small.en-q5_1`).
+Everything AudioTorrent needs is already inside this folder — including the Java runtime, `libtorrent4j`, `libmpv`, `ffmpeg`, `whisper-server`, and **all 3 Whisper English speech models** (`tiny.en-q8_0`, `base.en-q8_0`, and `small.en-q5_1`). Matches Android **`v0.7.0` (Build 14)** feature parity.
 
 ---
 
@@ -15,7 +15,8 @@ Everything AudioTorrent needs is already inside this folder — including the Ja
    > **Important:** Do **not** unzip into `C:\Program Files\` or `C:\Program Files (x86)\`, because Windows blocks portable apps from saving their `data\` folder there.
 2. **Double-click `AudioTorrent.exe`** inside the `AudioTorrent\` folder.
 3. **Windows SmartScreen notice (first run only):** Because this `.exe` is unsigned, Windows may show *"Windows protected your PC"*. Click **More info** → **Run anyway**.
-4. **How to uninstall / remove completely:** Close AudioTorrent and **delete the `AudioTorrent\` folder**. Nothing is stored in `%APPDATA%`, `%LOCALAPPDATA%`, `%TEMP%`, or the Windows Registry.
+4. **Upgrading from an older portable version:** Copy your existing `data\` folder into the new unzipped `AudioTorrent\` folder before launching — SQLite upgrades automatically (`v10 → v11`).
+5. **How to uninstall / remove completely:** Close AudioTorrent and **delete the `AudioTorrent\` folder**. Nothing is stored in `%APPDATA%`, `%LOCALAPPDATA%`, `%TEMP%`, or the Windows Registry.
 
 ### What's Inside This Folder
 
@@ -30,9 +31,9 @@ AudioTorrent\
 │       └── models\         # All 3 pre-bundled Whisper speech models (~301 MB)
 ├── runtime\                # Private bundled Java 21 runtime
 └── data\                   # Created automatically on first launch (all user data)
-    ├── audiotorrent.db     # Library, resume positions, history, bookmarks, synced text
+    ├── audiotorrent.db     # Library, resume positions, played flags, history, bookmarks, synced text
     ├── prefs\              # Theme, reader settings, cookies, catalog metadata
-    ├── torrents\           # Downloaded BitTorrent audiobooks
+    ├── torrents\           # Downloaded BitTorrent files
     ├── direct_audio\       # Downloaded HDAudiobooks chapters
     ├── readalong_images\   # Extracted illustrations from EPUB / PDF / FB2
     ├── webview\            # Edge WebView2 profile & cookies
@@ -47,12 +48,24 @@ AudioTorrent\
 
 ## 2. Features & How to Use
 
-### Finding & Playing Audiobooks
+### Finding, Previewing & Playing Audiobooks
+- **Pre-Add File Preview:** Clicking any audiobook in **Discover**, **Search**, or **Wishlist** — or opening a `.torrent` file / magnet link — opens a file preview dialog first so you can inspect formats, sizes, and bundled files before adding. Magnet metadata is cached so clicking **Add to Library** is instant.
 - **Discover shelf (Home):** Switch between **AudiobookBay**, **HDAudiobooks** (direct HTTP streaming — no torrent needed), and **LibriVox** (public domain). Click **See All →** to browse that source in Search.
 - **Search:** Open **Search** in the left bar to search across one or all 3 audio sources, clear queries with `×`, manage recent searches, load more pages, or bookmark books to **Wishlist**.
-- **Add your own:** Click **Add Magnet** or **Open .torrent** — or **drag and drop** a `.torrent` file straight onto the AudioTorrent window.
+- **Add your own:** Click **Add Magnet** or **Open .torrent** — or **drag and drop** a `.torrent` file straight onto the AudioTorrent window (including non-audio-only torrents).
 - **Command-line launch (optional):** `AudioTorrent.exe "magnet:?..."` or `AudioTorrent.exe "C:\path\to\book.torrent"`.
-- **Stream vs. Offline:** Open any book to filter chapters (`Filter chapters / files…`), toggle **Natural order / Source order**, click any chapter to stream immediately, click **Get** / **Download all** to save offline inside `data\`, or click the trash icon next to any chapter to delete just that local file without removing the book.
+- **Playback Progress & Filtering:** Chapter rows display a theme-matched proportional playback progress fill and accent bar. Toggle **Mark played / Mark unplayed** per track, filter by **All / Unplayed / Played**, toggle **Natural order / Source order**, click **Resume** to jump straight to the next unfinished chapter, or delete individual local files without removing the book.
+
+### Non-Audio Torrent Files & Built-In Viewers (`v0.7.0`)
+- **All / Audio / Other filters:** Mixed torrents display images, PDFs, EPUB/FB2 ebooks, text/NFO/CUE/SRT/LRC notes, videos, and archives alongside audio chapters with unified search and per-file downloads.
+- **Built-in viewers:**
+  - **Images:** Full-screen viewer with mouse-wheel zoom, click-drag pan, and double-click reset.
+  - **PDFs:** Native page-by-page PDFBox viewer (including scanned companion maps & booklets) with page jump and zoom.
+  - **Text / NFO / CUE / SRT / LRC:** Encoding-safe viewer (UTF-8, UTF-16, CP437 for `.nfo`, Windows-1252) with selectable text.
+  - **EPUB / FB2 / TXT.ZIP:** Chapter-by-chapter previewer with inline illustrations and table of contents.
+- **Tap to download & auto-open:** Clicking an undownloaded non-audio file starts downloading it and opens it automatically when complete.
+- **One-tap Read-Along attach:** Click **Read-Along** on any downloaded companion `.epub`, `.pdf`, `.fb2`, `.txt`, `.lrc`, or `.srt` file inside a torrent to attach it to the audiobook's tracks (with folder-aware scope selection for multi-book omnibuses).
+- **External actions:** Open safe non-audio files in your default Windows app, **Reveal in File Explorer**, or **Save copy…** anywhere on disk (direct execution of `.exe`/`.bat`/`.ps1`/`.msi`/`.apk` files is blocked for safety).
 
 ### Player & Keyboard Shortcuts
 - **Controls:** Previous/Next chapter, **−10s / +30s**, Play/Pause, scrubbable seek slider, **Speed** (`0.5×–3.0×`, remembered per book), **Boost** (Voice Boost audio normalization), smart auto-rewind after pauses longer than 60 seconds, and timestamped **Bookmarks** with notes.
@@ -63,7 +76,7 @@ AudioTorrent\
 
 ### Synchronized Read-Along, Book Images & Whisper Scripts
 - **Find book text:** Inside the Player, click **Find book text** (or **Replace edition**) to search **LibGen → Z-Library → WeLib → Project Gutenberg**, showing subtle file sizes (`KB/MB/GB`) when available.
-- **Import local books:** Click **Import file** (or drag and drop `.epub`, `.pdf`, `.fb2`, `.txt`, `.lrc`, or `.srt` onto the window while a book is open).
+- **Import local books:** Click **Import file** (or drag and drop `.epub`, `.pdf`, `.fb2`, `.txt`, `.lrc`, or `.srt` onto the window while a book is open), or attach a bundled torrent book in one click.
 - **Embedded book images:** Illustrations inside EPUB, PDF, and FB2 appear inline in the reader. Click any image to open the full-screen viewer with **mouse-wheel zoom**, **click-drag pan**, and **double-click reset**.
 - **All 3 Whisper Models Pre-Bundled (offline-ready, no downloads):**
   - **Fast (`tiny.en-q8_0`, 44 MB)** — fastest sync for older PCs or high playback speed.

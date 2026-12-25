@@ -297,6 +297,50 @@ class ReadAlongStore(private val database: TorrentDatabase) {
     }
   }
 
+  /**
+   * Prunes specifically corrupted narration timing rows (e.g. legacy prompt-echo bursts) and
+   * invalidates only their enclosing 20s window markers so those passages re-sync cleanly without
+   * disturbing valid cached timings elsewhere in the track.
+   */
+  fun pruneCorruptedTimings(
+    track: ReadAlongTrack,
+    bookId: String,
+    badSentenceIds: Collection<Long>,
+    windowStartsToInvalidate: Collection<Long>,
+  ) {
+    if (badSentenceIds.isEmpty() && windowStartsToInvalidate.isEmpty()) return
+    database.inTransaction { conn ->
+      val current = conn.prepareStatement("SELECT book_id FROM readalong_tracks WHERE info_hash = ? AND file_index = ?").use { ps ->
+        ps.setString(1, track.infoHash); ps.setInt(2, track.fileIndex)
+        ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+      }
+      if (current != bookId) return@inTransaction
+      if (badSentenceIds.isNotEmpty()) {
+        conn.prepareStatement(
+          "DELETE FROM readalong_timings WHERE info_hash = ? AND file_index = ? AND book_id = ? AND sentence_id = ?"
+        ).use { ps ->
+          badSentenceIds.forEach { sentenceId ->
+            ps.setString(1, track.infoHash); ps.setInt(2, track.fileIndex); ps.setString(3, bookId); ps.setLong(4, sentenceId)
+            ps.addBatch()
+          }
+          ps.executeBatch()
+        }
+      }
+      if (windowStartsToInvalidate.isNotEmpty()) {
+        conn.prepareStatement(
+          "DELETE FROM readalong_windows WHERE info_hash = ? AND file_index = ? AND book_id = ? AND start_ms <= ? AND end_ms > ?"
+        ).use { ps ->
+          windowStartsToInvalidate.forEach { startMs ->
+            ps.setString(1, track.infoHash); ps.setInt(2, track.fileIndex); ps.setString(3, bookId)
+            ps.setLong(4, startMs); ps.setLong(5, startMs)
+            ps.addBatch()
+          }
+          ps.executeBatch()
+        }
+      }
+    }
+  }
+
   private fun persistImageAssets(bookId: String, assets: Map<String, BookImageAsset>): Map<String, String> {
     if (assets.isEmpty()) return emptyMap()
     val dir = BookImageUtils.safeBookDir(database.readAlongImagesDir, bookId)

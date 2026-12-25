@@ -120,8 +120,23 @@ class TorrentDatabase(
       st.execute(
         "CREATE TABLE IF NOT EXISTS playback_state (" +
           "info_hash TEXT NOT NULL, file_index INTEGER NOT NULL, position_ms INTEGER NOT NULL, " +
-          "duration_ms INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (info_hash, file_index))"
+          "duration_ms INTEGER NOT NULL, updated_at INTEGER NOT NULL, completed INTEGER NOT NULL DEFAULT 0, " +
+          "PRIMARY KEY (info_hash, file_index))"
       )
+      // Safe v10 -> v11 migration for existing portable data/audiotorrent.db databases.
+      val hasCompletedColumn = st.executeQuery("PRAGMA table_info(playback_state)").use { rs ->
+        var found = false
+        while (rs.next()) {
+          if (rs.getString("name").equals("completed", ignoreCase = true)) {
+            found = true
+            break
+          }
+        }
+        found
+      }
+      if (!hasCompletedColumn) {
+        st.execute("ALTER TABLE playback_state ADD COLUMN completed INTEGER NOT NULL DEFAULT 0")
+      }
       st.execute(
         "CREATE TABLE IF NOT EXISTS file_priorities (" +
           "info_hash TEXT NOT NULL, file_index INTEGER NOT NULL, wanted INTEGER NOT NULL, " +
@@ -305,9 +320,60 @@ class TorrentDatabase(
   fun savePlaybackPosition(infoHash: String, fileIndex: Int, positionMs: Long, durationMs: Long) {
     if (positionMs <= 0L && durationMs <= 0L) return
     runCatching {
+      val existingCompleted = isFileCompletedInternal(infoHash, fileIndex)
+      val reachedThreshold =
+        durationMs > 0L && positionMs >= (durationMs * AudioFile.PLAYED_COMPLETION_RATIO).toLong()
+      val completed = existingCompleted || reachedThreshold
       update(
-        "INSERT OR REPLACE INTO playback_state(info_hash, file_index, position_ms, duration_ms, updated_at) VALUES (?, ?, ?, ?, ?)",
-        listOf(infoHash, fileIndex, positionMs, durationMs, System.currentTimeMillis()),
+        "INSERT OR REPLACE INTO playback_state(info_hash, file_index, position_ms, duration_ms, updated_at, completed) VALUES (?, ?, ?, ?, ?, ?)",
+        listOf(infoHash, fileIndex, positionMs, durationMs, System.currentTimeMillis(), completed),
+      )
+    }
+  }
+
+  private fun isFileCompletedInternal(infoHash: String, fileIndex: Int): Boolean = runCatching {
+    query(
+      "SELECT completed FROM playback_state WHERE info_hash = ? AND file_index = ?",
+      listOf(infoHash, fileIndex),
+    ) { rs -> rs.next() && rs.getInt(1) != 0 }
+  }.getOrDefault(false)
+
+  private fun getPlaybackUpdatedAtInternal(infoHash: String, fileIndex: Int): Long = runCatching {
+    query(
+      "SELECT updated_at FROM playback_state WHERE info_hash = ? AND file_index = ?",
+      listOf(infoHash, fileIndex),
+    ) { rs -> if (rs.next()) rs.getLong(1) else 0L }
+  }.getOrDefault(0L)
+
+  /**
+   * Marks a file played (`completed = 1`) or resets it to unplayed (deletes `playback_state` row).
+   * When [preserveOrder] is true, preserves existing `updated_at` (or `0L` if never played) so
+   * manual marks do not hijack Continue Listening.
+   */
+  fun setFilePlayed(
+    infoHash: String,
+    fileIndex: Int,
+    played: Boolean,
+    durationMs: Long = 0L,
+    preserveOrder: Boolean = false,
+  ) {
+    runCatching {
+      if (!played) {
+        update(
+          "DELETE FROM playback_state WHERE info_hash = ? AND file_index = ?",
+          listOf(infoHash, fileIndex),
+        )
+        return
+      }
+      val existingDuration = if (durationMs > 0L) durationMs else getPlaybackDuration(infoHash, fileIndex)
+      val updatedAt = if (preserveOrder) {
+        getPlaybackUpdatedAtInternal(infoHash, fileIndex)
+      } else {
+        System.currentTimeMillis()
+      }
+      update(
+        "INSERT OR REPLACE INTO playback_state(info_hash, file_index, position_ms, duration_ms, updated_at, completed) VALUES (?, ?, ?, ?, ?, 1)",
+        listOf(infoHash, fileIndex, existingDuration, existingDuration, updatedAt),
       )
     }
   }
@@ -327,6 +393,24 @@ class TorrentDatabase(
   fun getAllPlaybackPositions(infoHash: String): Map<Int, Long> = runCatching {
     query("SELECT file_index, position_ms FROM playback_state WHERE info_hash = ?", listOf(infoHash)) { rs ->
       buildMap { while (rs.next()) put(rs.getInt(1), rs.getLong(2)) }
+    }
+  }.getOrDefault(emptyMap())
+
+  fun getAllPlaybackStates(infoHash: String): Map<Int, FilePlaybackState> = runCatching {
+    query(
+      "SELECT file_index, position_ms, duration_ms, completed FROM playback_state WHERE info_hash = ?",
+      listOf(infoHash),
+    ) { rs ->
+      buildMap {
+        while (rs.next()) {
+          val fileIndex = rs.getInt(1)
+          val positionMs = rs.getLong(2)
+          val durationMs = rs.getLong(3)
+          val completed = rs.getInt(4) != 0 ||
+            (durationMs > 0L && positionMs >= (durationMs * AudioFile.PLAYED_COMPLETION_RATIO).toLong())
+          put(fileIndex, FilePlaybackState(positionMs = positionMs, durationMs = durationMs, completed = completed))
+        }
+      }
     }
   }.getOrDefault(emptyMap())
 
@@ -352,10 +436,23 @@ class TorrentDatabase(
   }.getOrDefault(false)
 
   fun getListeningHistory(limit: Int = 10): List<ListeningHistoryItem> = runCatching {
+    if (limit <= 0) return emptyList()
+    val sqlLimit = (limit * 2).coerceAtLeast(limit)
     query(
-      "SELECT t.info_hash, t.name, t.cover_url, p.file_index, p.position_ms, p.duration_ms, p.updated_at " +
-        "FROM playback_state p JOIN torrents t ON t.info_hash = p.info_hash ORDER BY p.updated_at DESC LIMIT ?",
-      listOf(limit * 4),
+      """
+      SELECT t.info_hash, t.name, t.cover_url, p.file_index, p.position_ms, p.duration_ms, p.updated_at
+      FROM playback_state p
+      JOIN (
+        SELECT info_hash, MAX(updated_at) AS max_updated
+        FROM playback_state
+        WHERE updated_at > 0
+        GROUP BY info_hash
+      ) latest ON latest.info_hash = p.info_hash AND latest.max_updated = p.updated_at
+      JOIN torrents t ON t.info_hash = p.info_hash
+      ORDER BY p.updated_at DESC
+      LIMIT ?
+      """.trimIndent(),
+      listOf(sqlLimit),
     ) { rs ->
       val seen = HashSet<String>()
       val items = ArrayList<ListeningHistoryItem>()
@@ -562,6 +659,6 @@ class TorrentDatabase(
 
   companion object {
     private const val TAG = "AudioTorrentDB"
-    private const val DATABASE_VERSION = 10
+    private const val DATABASE_VERSION = 11
   }
 }
