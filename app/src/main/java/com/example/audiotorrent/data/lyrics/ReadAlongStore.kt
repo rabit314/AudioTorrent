@@ -228,14 +228,28 @@ class ReadAlongStore(private val database: TorrentDatabase) {
     endMs: Long = startMs + 20_000L,
     clearTimingsInWindow: Boolean = false,
   ) {
+    retryWindowsRange(track, bookId, startMs, endMs, clearTimingsInWindow)
+  }
+
+  /** Clears completion markers across a passage span [rangeStartMs, rangeEndMs). */
+  fun retryWindowsRange(
+    track: ReadAlongTrack,
+    bookId: String,
+    rangeStartMs: Long,
+    rangeEndMs: Long,
+    clearTimingsInWindow: Boolean = false,
+  ) {
+    if (rangeEndMs <= rangeStartMs) return
     val db = database.writableDatabase
     db.beginTransaction()
     try {
-      db.delete("readalong_windows",
-        "info_hash=? AND file_index=? AND book_id=? AND start_ms<=? AND end_ms>?",
-        arrayOf(track.infoHash, track.fileIndex.toString(), bookId, startMs.toString(), startMs.toString()))
+      db.delete(
+        "readalong_windows",
+        "info_hash=? AND file_index=? AND book_id=? AND start_ms<? AND end_ms>?",
+        arrayOf(track.infoHash, track.fileIndex.toString(), bookId, rangeEndMs.toString(), rangeStartMs.toString()),
+      )
       if (clearTimingsInWindow) {
-        val overlapFloor = (startMs - 500L).coerceAtLeast(0L)
+        val overlapFloor = (rangeStartMs - 500L).coerceAtLeast(0L)
         db.delete(
           "readalong_timings",
           "info_hash=? AND file_index=? AND book_id=? AND ((start_ms>=CAST(? AS INTEGER) AND start_ms<CAST(? AS INTEGER)) OR (start_ms>=CAST(? AS INTEGER) AND ((start_ms+end_ms)/2)>=CAST(? AS INTEGER) AND ((start_ms+end_ms)/2)<CAST(? AS INTEGER)))",
@@ -243,13 +257,55 @@ class ReadAlongStore(private val database: TorrentDatabase) {
             track.infoHash,
             track.fileIndex.toString(),
             bookId,
-            startMs.toString(),
-            endMs.toString(),
+            rangeStartMs.toString(),
+            rangeEndMs.toString(),
             overlapFloor.toString(),
-            startMs.toString(),
-            endMs.toString(),
+            rangeStartMs.toString(),
+            rangeEndMs.toString(),
           ),
         )
+      }
+      db.setTransactionSuccessful()
+    } finally { db.endTransaction() }
+  }
+
+  /**
+   * Atomically replaces stale narration timings inside an explicitly retried window only when
+   * fresh alignment produced valid replacement lines.
+   */
+  fun replaceWindowTimings(
+    track: ReadAlongTrack,
+    bookId: String,
+    replacedSentenceIds: Collection<Long>,
+    lines: List<TimedLine>,
+  ) {
+    val validLines = lines.filter { it.isTimed }
+    if (validLines.isEmpty()) return
+    val db = database.writableDatabase
+    db.beginTransaction()
+    try {
+      val current = db.rawQuery(
+        "SELECT book_id FROM readalong_tracks WHERE info_hash=? AND file_index=?",
+        arrayOf(track.infoHash, track.fileIndex.toString()),
+      ).use { if (it.moveToFirst()) it.getString(0) else null }
+      if (current != bookId) return
+      val fileIdx = track.fileIndex.toString()
+      val keptIds = validLines.mapTo(HashSet()) { it.id }
+      replacedSentenceIds.forEach { oldId ->
+        if (oldId !in keptIds) {
+          db.delete(
+            "readalong_timings",
+            "info_hash=? AND file_index=? AND book_id=? AND sentence_id=?",
+            arrayOf(track.infoHash, fileIdx, bookId, oldId.toString()),
+          )
+        }
+      }
+      validLines.forEach { line ->
+        db.insertWithOnConflict("readalong_timings", null, ContentValues().apply {
+          put("info_hash", track.infoHash); put("file_index", track.fileIndex); put("book_id", bookId)
+          put("sentence_id", line.id); put("start_ms", line.startTimeMs); put("end_ms", line.endTimeMs)
+          put("text", "")
+        }, SQLiteDatabase.CONFLICT_REPLACE)
       }
       db.setTransactionSuccessful()
     } finally { db.endTransaction() }

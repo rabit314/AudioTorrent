@@ -68,8 +68,19 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.7.1 (Build 15)",
+    subtitle = "Current · Read-Along Sync Reliability & Full-Passage Re-Sync",
+    highlights = listOf(
+      "Switched Read-Along background lookahead to the same balanced ~12.5s pure-acoustic Whisper chunking used by playhead sync (keeping audio_ctx=768 and zero prompt-echo risk), eliminating long 23s greedy lookahead dropouts.",
+      "Upgraded chunk seam merging to overlap-anchored word splicing so words spoken near the 11.5s half-window seam are never silently dropped or duplicated.",
+      "Added acoustic single-boundary-word recovery, expanded local drift fallback, zero-cost unstitched/unhinted alignment retries, and broader English contraction matching so misheard proper nouns at sentence edges no longer drop entire sentences.",
+      "Expanded 'Re-sync passage' to clear the active and immediately following 20s windows (40–60s span) and atomically replace stale blocking anchors so multi-sentence passages recover in one tap instead of sentence by sentence.",
+      "Added once-per-session automatic playhead self-healing for legacy empty (matched=0) cached windows without looping on genuine silence or credits.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.7.0 (Build 14)",
-    subtitle = "Current · Full Support for Non-Audio Files in Torrents",
+    subtitle = "Dec 25, 2026 · Full Support for Non-Audio Files in Torrents",
     highlights = listOf(
       "View and manage every file inside a torrent — images, PDFs, EPUB/FB2 ebooks, text/NFO/CUE/SRT/LRC notes, videos, and archives — right alongside audio tracks with All / Audio / Other filter chips and unified search.",
       "Built-in in-app viewers for zoomable images, native page-by-page PDFs (including scanned companion maps and booklets), encoding-safe plain text/NFO files, and EPUB/FB2 chapter previews.",

@@ -66,6 +66,12 @@ fun interface SpeechRecognizer {
     nThreads: Int,
   ): List<SpeechWord> = transcribeScriptWindow(model, pcm, initialPrompt)
 
+  suspend fun transcribeNarrationWindow(
+    model: File,
+    pcm: FloatArray,
+    nThreads: Int = 0,
+  ): List<SpeechWord> = transcribe(model, pcm, nThreads)
+
   fun release() {}
   fun close() {}
 }
@@ -233,6 +239,23 @@ class WhisperEngine(private val idleMillis: Long = 60_000, private val adaptiveC
       val chunkPrompt = resolveBatchPrompt(basePrompt, batch, completed, allowChaining = true)
       val slice = if (batch.startSample == 0 && batch.endSample == pcm.size) pcm else pcm.copyOfRange(batch.startSample, batch.endSample)
       val words = transcribeWithPrompt(model, slice, chunkPrompt, nThreads)
+      completed[batch] = words.map { it.copy(startMs = it.startMs + batch.startMs, endMs = it.endMs + batch.startMs) }
+    }
+    return SpeechBatches.merge(completed)
+  }
+
+  override suspend fun transcribeNarrationWindow(
+    model: File,
+    pcm: FloatArray,
+    nThreads: Int,
+  ): List<SpeechWord> {
+    val batches = SpeechBatches.planBalanced(pcm.size)
+    if (batches.size <= 1) return transcribeWithPrompt(model, pcm, null, nThreads)
+    val completed = LinkedHashMap<SpeechBatch, List<SpeechWord>>(batches.size)
+    for (batch in batches) {
+      val slice = if (batch.startSample == 0 && batch.endSample == pcm.size) pcm else pcm.copyOfRange(batch.startSample, batch.endSample)
+      // Strictly pure-acoustic (initialPrompt = null): prevents Whisper prompt-echo hallucinations at t=0.
+      val words = transcribeWithPrompt(model, slice, null, nThreads)
       completed[batch] = words.map { it.copy(startMs = it.startMs + batch.startMs, endMs = it.endMs + batch.startMs) }
     }
     return SpeechBatches.merge(completed)

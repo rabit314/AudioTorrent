@@ -82,6 +82,8 @@ class ReadAlongRepository(
   private var timings = LinkedHashMap<Long, TimedLine>()
   private var lastNarrationWindowEndMs = -1L
   private var lastNarrationTailWords: List<SpeechWord> = emptyList()
+  private val retryReplaceWindowStarts = HashSet<Long>()
+  private val autoRetriedHoleWindows = HashSet<Long>()
   private val explicitlyDetachedTracks = HashSet<ReadAlongTrack>()
   private var positionMs = 0L
   private var durationMs = 0L
@@ -136,6 +138,7 @@ class ReadAlongRepository(
     source = null; sentences = emptyList(); sentenceIndexById.clear(); sentenceTokenCounts = IntArray(0); cachedParagraphs = emptyList()
     cachedWindows.clear(); matcher = null; timings.clear(); estimated = false
     lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
+    retryReplaceWindowStarts.clear(); autoRetriedHoleWindows.clear()
     measuredSyncSpeedRatio = null
     transcribeFullTrack = false; inFlightWindowStartMs = null; inFlightWindowEndMs = null; inFlightWindowLines = emptyList()
     searchKey = null; searchSucceeded = false; searchResults = emptyList(); lookupSequence++; lookup = null; recoveryAction = null
@@ -205,6 +208,7 @@ class ReadAlongRepository(
           chapterHint = null
           selectedHint = null
           lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
+          retryReplaceWindowStarts.clear(); autoRetriedHoleWindows.clear()
           timings = structured.associateByTo(LinkedHashMap()) { it.id }
           cachedParagraphs = initialParagraphs
           transcribeFullTrack = (readerPreferences.syncMode.value == SyncMode.FULL_TRACK)
@@ -258,6 +262,7 @@ class ReadAlongRepository(
         source = book; sentences = loaded; rebuildSentenceIndex(loaded); sentenceTokenCounts = tokenCounts
         cachedWindows = effectiveWindows.toMutableList(); matcher = loadedMatcher
         lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
+        retryReplaceWindowStarts.clear(); autoRetriedHoleWindows.clear()
         chapterHint = saved.third
         timings = sanitized?.cleanTimings ?: existing.associateByTo(LinkedHashMap()) { it.id }
         // Only seed selectedHint from persisted chapter_hint when no acoustic timings exist yet;
@@ -381,7 +386,40 @@ class ReadAlongRepository(
     if (analysisJob?.isActive == true && analysisStartMs >= 0 && kotlin.math.abs(positionMs - analysisStartMs) > 30_000) {
       analysisJob?.cancel(); analysisJob = null
     }
+    autoHealEmptyWindowIfNeeded()
     scheduleAnalysis()
+  }
+
+  private fun autoHealEmptyWindowIfNeeded() {
+    val book = source ?: return
+    val track = mutable.value.track ?: return
+    if (!visible || !isPlaying || !playbackReady || estimated || book.source != TextSyncSource.NARRATION ||
+      durationMs <= 0L || loadJob?.isActive == true || importJob?.isActive == true ||
+      analysisJob?.isActive == true || correctionJob?.isActive == true || mutable.value.correction.isEditing
+    ) return
+    if (!models.isInstalled(readerPreferences.speechModelTier.value)) return
+    val base = windowBase()
+    val snapshot = mutable.value
+    val activeLine = snapshot.lines.getOrNull(snapshot.activeLineIndex)
+    if (!shouldAutoHealEmptyWindow(base, positionMs, snapshot.offsetMs, cachedWindows, timings, activeLine, autoRetriedHoleWindows)) {
+      return
+    }
+    autoRetriedHoleWindows += base
+    val version = generation
+    val windowEnd = minOf(base + 20_000L, durationMs)
+    scope.launch {
+      withContext(Dispatchers.IO) {
+        store.retryWindow(track, book.id, base, windowEnd, clearTimingsInWindow = false)
+      }
+      if (current(track, version)) {
+        cachedWindows.removeAll { it.first < windowEnd && it.last > base }
+        lastNarrationWindowEndMs = -1L
+        lastNarrationTailWords = emptyList()
+        restingAtHorizon = false
+        Log.d("ReadAlongPerf", "autoHealEmptyWindow=$base..$windowEnd")
+        scheduleAnalysis()
+      }
+    }
   }
 
   fun importDocument(uri: Uri, selectedTracks: Set<Int>) {
@@ -629,6 +667,7 @@ class ReadAlongRepository(
     source = null; sentences = emptyList(); sentenceIndexById.clear(); sentenceTokenCounts = IntArray(0); cachedParagraphs = emptyList()
     cachedWindows.clear(); matcher = null; timings.clear(); estimated = false; restingAtHorizon = false
     lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
+    retryReplaceWindowStarts.clear(); autoRetriedHoleWindows.clear()
     scope.launch {
       withContext(Dispatchers.IO) { store.clearScriptBook(track, book.id) }
       if (current(track, version)) mutable.value = ReadAlongState(track = track)
@@ -964,23 +1003,38 @@ class ReadAlongRepository(
     val book = source ?: return
     val version = generation
     analysisJob?.cancel(); analysisJob = null; analysisSequence++
-    val base = windowBase()
-    val windowEnd = base + 20_000L
     val isScript = book.source == TextSyncSource.WHISPER_SCRIPT
+    val base = windowBase()
+    val span = if (isScript) {
+      base..minOf(base + 20_000L, if (durationMs > 0L) durationMs else base + 20_000L)
+    } else {
+      computeRetryPassageSpan(positionMs, durationMs, cachedWindows, timings)
+    }
+    val spanStart = span.first
+    val spanEnd = span.last.coerceAtLeast(spanStart + 20_000L)
     scope.launch {
       withContext(Dispatchers.IO) {
-        store.retryWindow(track, book.id, base, windowEnd, clearTimingsInWindow = isScript)
+        store.retryWindowsRange(track, book.id, spanStart, spanEnd, clearTimingsInWindow = isScript)
       }
       if (current(track, version)) {
-        cachedWindows.removeAll { base in it.first until it.last }
+        cachedWindows.removeAll { it.first < spanEnd && it.last > spanStart }
+        lastNarrationWindowEndMs = -1L
+        lastNarrationTailWords = emptyList()
         if (isScript) {
-          val overlapFloor = (base - 500L).coerceAtLeast(0L)
+          val overlapFloor = (spanStart - 500L).coerceAtLeast(0L)
           timings.values.removeAll {
             val mid = (it.startTimeMs + it.endTimeMs) / 2L
-            it.startTimeMs in base until windowEnd || (it.startTimeMs >= overlapFloor && mid in base until windowEnd)
+            it.startTimeMs in spanStart until spanEnd || (it.startTimeMs >= overlapFloor && mid in spanStart until spanEnd)
           }
           inFlightWindowStartMs = null; inFlightWindowEndMs = null; inFlightWindowLines = emptyList()
           publishLines(isSyncingNow = false)
+        } else {
+          var ws = spanStart
+          while (ws < spanEnd) {
+            retryReplaceWindowStarts += ws
+            autoRetriedHoleWindows -= ws
+            ws += 20_000L
+          }
         }
         restingAtHorizon = false; clearRecovery()
         mutable.update { it.copy(phase = ReadAlongPhase.READY, message = null) }
@@ -1291,24 +1345,57 @@ class ReadAlongRepository(
             } else {
               emptyList()
             }
-            val initialHint = anchorHintForWindow(start)
+            val replaceWindow = start in retryReplaceWindowStarts
+            val windowCommittedIds = HashSet<Long>()
+            val initialAnchorTimings = if (replaceWindow) {
+              timings.filter { (_, line) ->
+                val mid = (line.startTimeMs + line.endTimeMs) / 2L
+                mid !in start until windowEnd
+              }
+            } else {
+              timings
+            }
+            val initialHint = anchorHintForWindow(start, initialAnchorTimings)
 
             suspend fun applyWords(recognized: List<SpeechWord>, publishNow: Boolean, updateTail: Boolean) {
               ensureActive()
               if (!valid()) return
               val shifted = recognized.map { it.copy(startMs = it.startMs + decodeStart, endMs = it.endMs + decodeStart) }
               val words = stitchNarrationWords(stitchedPrefix, shifted, start)
-              if (updateTail && shifted.isNotEmpty()) {
-                lastNarrationWindowEndMs = windowEnd
-                val tail = shifted.filter { it.endMs >= windowEnd - NARRATION_STITCH_TAIL_MS }
-                // Guard against Whisper repetition loops contaminating the next window's stitch buffer.
-                lastNarrationTailWords = if (tail.size <= MAX_NARRATION_TAIL_WORDS) tail else emptyList()
-              }
               val activeMatcher = matcher
-              val hint = anchorHintForWindow(start)
-              val rawMatched = withContext(Dispatchers.Default) { activeMatcher?.align(words, hint) ?: emptyList() }
+              val existingForMonotonic = if (replaceWindow) {
+                timings.filter { (id, line) ->
+                  if (id in windowCommittedIds) true
+                  else {
+                    val mid = (line.startTimeMs + line.endTimeMs) / 2L
+                    mid !in start until windowEnd
+                  }
+                }
+              } else {
+                timings
+              }
+              val hint = anchorHintForWindow(start, existingForMonotonic)
+              val rawMatched = withContext(Dispatchers.Default) {
+                val m = activeMatcher ?: return@withContext emptyList()
+                val primary = m.align(words, hint)
+                if (primary.isNotEmpty()) return@withContext primary
+                val unstitched = if (stitchedPrefix.isNotEmpty()) m.align(shifted, hint) else emptyList()
+                if (unstitched.isNotEmpty()) return@withContext unstitched
+                if (hint != null) m.align(shifted, null) else emptyList()
+              }
               if (!valid()) return
-              val matched = filterAndClampMonotonicMatches(rawMatched, timings, sentenceIndexById, sentenceTokenCounts)
+              val matched = filterAndClampMonotonicMatches(rawMatched, existingForMonotonic, sentenceIndexById, sentenceTokenCounts)
+              if (updateTail) {
+                if (shifted.isNotEmpty() && matched.isNotEmpty()) {
+                  lastNarrationWindowEndMs = windowEnd
+                  val tail = shifted.filter { it.endMs >= windowEnd - NARRATION_STITCH_TAIL_MS }
+                  // Guard against Whisper repetition loops contaminating the next window's stitch buffer.
+                  lastNarrationTailWords = if (tail.size <= MAX_NARRATION_TAIL_WORDS) tail else emptyList()
+                } else {
+                  lastNarrationWindowEndMs = -1L
+                  lastNarrationTailWords = emptyList()
+                }
+              }
               if (matched.isNotEmpty()) {
                 val lastId = matched.last().id
                 val matchedIdx = sentenceIndexById[lastId] ?: -1
@@ -1317,10 +1404,34 @@ class ReadAlongRepository(
                   selectedHint = null
                 }
               }
-              val lines = matched.filter { it.id !in timings }
-              withContext(Dispatchers.IO) { ensureActive(); store.saveWindow(track, book.id, start, windowEnd, lines, complete = false) }
+              val staleIds = if (replaceWindow && matched.isNotEmpty()) {
+                timings.entries
+                  .filter { (id, line) ->
+                    id !in windowCommittedIds && ((line.startTimeMs + line.endTimeMs) / 2L) in start until windowEnd
+                  }
+                  .map { it.key }
+              } else {
+                emptyList()
+              }
+              val lines = if (replaceWindow) {
+                matched.filter { it.id !in windowCommittedIds }
+              } else {
+                matched.filter { it.id !in timings }
+              }
+              if (replaceWindow && staleIds.isNotEmpty() && lines.isNotEmpty()) {
+                withContext(Dispatchers.IO) { ensureActive(); store.replaceWindowTimings(track, book.id, staleIds, lines) }
+              } else if (lines.isNotEmpty()) {
+                withContext(Dispatchers.IO) { ensureActive(); store.saveWindow(track, book.id, start, windowEnd, lines, complete = false) }
+              }
               if (valid()) {
-                lines.forEach { timings[it.id] = it }
+                if (replaceWindow && staleIds.isNotEmpty() && lines.isNotEmpty()) {
+                  val keptIds = lines.mapTo(HashSet()) { it.id }
+                  staleIds.forEach { oldId -> if (oldId !in keptIds) timings.remove(oldId) }
+                }
+                lines.forEach {
+                  timings[it.id] = it
+                  windowCommittedIds += it.id
+                }
                 matchedCount = maxOf(matchedCount, matched.size)
                 if (publishNow && lines.isNotEmpty()) {
                   mutable.update { it.copy(phase = ReadAlongPhase.READY, preparingAhead = true, message = null) }
@@ -1341,19 +1452,26 @@ class ReadAlongRepository(
               ) { partial ->
                 applyWords(partial, publishNow = true, updateTail = false)
               }
-              if (valid() && fullWords.isNotEmpty()) {
-                val shifted = fullWords.map { it.copy(startMs = it.startMs + decodeStart, endMs = it.endMs + decodeStart) }
-                lastNarrationWindowEndMs = windowEnd
-                val tail = shifted.filter { it.endMs >= windowEnd - NARRATION_STITCH_TAIL_MS }
-                lastNarrationTailWords = if (tail.size <= MAX_NARRATION_TAIL_WORDS) tail else emptyList()
+              if (valid()) {
+                if (fullWords.isNotEmpty() && matchedCount > 0) {
+                  val shifted = fullWords.map { it.copy(startMs = it.startMs + decodeStart, endMs = it.endMs + decodeStart) }
+                  lastNarrationWindowEndMs = windowEnd
+                  val tail = shifted.filter { it.endMs >= windowEnd - NARRATION_STITCH_TAIL_MS }
+                  lastNarrationTailWords = if (tail.size <= MAX_NARRATION_TAIL_WORDS) tail else emptyList()
+                } else {
+                  lastNarrationWindowEndMs = -1L
+                  lastNarrationTailWords = emptyList()
+                }
               }
             } else {
-              // Lookahead windows: single pure-acoustic Whisper pass without prompt priming.
-              val words = speech.transcribe(modelFile, pcm, budget.threads)
+              // Lookahead windows: balanced pure-acoustic ~12.5s halves (same audio_ctx=768 envelope as playhead sync).
+              val words = speech.transcribeNarrationWindow(modelFile, pcm, budget.threads)
               applyWords(words, publishNow = false, updateTail = true)
             }
 
             if (!valid()) return@launch
+            retryReplaceWindowStarts -= start
+            autoRetriedHoleWindows += start
             withContext(Dispatchers.IO) { ensureActive(); store.saveWindow(track, book.id, start, windowEnd, emptyList()) }
             if (!valid()) return@launch
             cachedWindows += start..windowEnd
@@ -1478,6 +1596,7 @@ class ReadAlongRepository(
           chapterHint = chapter.index
           cachedWindows.clear()
           lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
+          retryReplaceWindowStarts.clear(); autoRetriedHoleWindows.clear()
           timings.clear(); publishLines(isSyncingNow = false); scheduleAnalysis()
         }
       } catch (error: Exception) { fail(error, track, version) }
@@ -1730,14 +1849,17 @@ class ReadAlongRepository(
     list.forEachIndexed { index, sentence -> sentenceIndexById[sentence.id] = index }
   }
 
-  private fun anchorHintForWindow(startMs: Long): Int? {
+  private fun anchorHintForWindow(
+    startMs: Long,
+    referenceTimings: Map<Long, TimedLine> = timings,
+  ): Int? {
     selectedHint?.let { return it }
-    if (timings.isNotEmpty() && sentenceIndexById.isNotEmpty()) {
+    if (referenceTimings.isNotEmpty() && sentenceIndexById.isNotEmpty()) {
       var bestBeforeIdx = -1
       var bestBeforeTime = Long.MIN_VALUE
       var bestAfterIdx = -1
       var bestAfterTime = Long.MAX_VALUE
-      for ((id, line) in timings) {
+      for ((id, line) in referenceTimings) {
         if (!line.isTimed) continue
         val idx = sentenceIndexById[id] ?: continue
         val t = line.startTimeMs
@@ -1953,6 +2075,7 @@ class ReadAlongRepository(
     source = null; sentences = emptyList(); sentenceIndexById.clear(); sentenceTokenCounts = IntArray(0); cachedParagraphs = emptyList()
     cachedWindows.clear(); matcher = null; timings.clear(); estimated = false
     lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
+    retryReplaceWindowStarts.clear(); autoRetriedHoleWindows.clear()
     measuredSyncSpeedRatio = null
     transcribeFullTrack = false; inFlightWindowStartMs = null; inFlightWindowEndMs = null; inFlightWindowLines = emptyList()
     searchKey = null; searchSucceeded = false; searchResults = emptyList(); lookupSequence++; lookup = null; recoveryAction = null
@@ -1982,6 +2105,61 @@ class ReadAlongRepository(
       val corruptedIds: List<Long>,
       val invalidatedWindowStarts: Set<Long>,
     )
+
+    internal fun hasTimingInWindow(
+      windowStartMs: Long,
+      windowEndMs: Long,
+      realTimings: Map<Long, TimedLine>,
+    ): Boolean = realTimings.values.any { line ->
+      line.isTimed && line.endTimeMs > windowStartMs && line.startTimeMs < windowEndMs
+    }
+
+    internal fun computeRetryPassageSpan(
+      positionMs: Long,
+      durationMs: Long,
+      cachedWindows: List<LongRange>,
+      realTimings: Map<Long, TimedLine>,
+    ): LongRange {
+      val clampedPos = positionMs.coerceAtLeast(0L)
+      val base = (clampedPos / 20_000L) * 20_000L
+      val maxEnd = if (durationMs > 0L) durationMs else base + 40_000L
+      var spanStart = base
+      if (clampedPos - base < 5_000L && base >= 20_000L) {
+        val prevStart = base - 20_000L
+        val prevCached = cachedWindows.any { prevStart in it.first until it.last }
+        if (prevCached && !hasTimingInWindow(prevStart, base, realTimings)) {
+          spanStart = prevStart
+        }
+      }
+      var spanEnd = minOf(base + 40_000L, maxEnd).coerceAtLeast(minOf(base + 20_000L, maxEnd))
+      val thirdStart = base + 40_000L
+      if (thirdStart < maxEnd) {
+        val thirdEnd = minOf(thirdStart + 20_000L, maxEnd)
+        val thirdCached = cachedWindows.any { thirdStart in it.first until it.last }
+        if (thirdCached && !hasTimingInWindow(thirdStart, thirdEnd, realTimings)) {
+          spanEnd = thirdEnd
+        }
+      }
+      return spanStart..spanEnd
+    }
+
+    internal fun shouldAutoHealEmptyWindow(
+      baseMs: Long,
+      positionMs: Long,
+      offsetMs: Long,
+      cachedWindows: List<LongRange>,
+      realTimings: Map<Long, TimedLine>,
+      activeLine: TimedLine?,
+      alreadyRetried: Set<Long>,
+    ): Boolean {
+      if (baseMs < 0L || baseMs in alreadyRetried) return false
+      val windowEnd = baseMs + 20_000L
+      val isCached = cachedWindows.any { baseMs in it.first until it.last }
+      if (!isCached) return false
+      if (hasTimingInWindow(baseMs, windowEnd, realTimings)) return false
+      val targetMs = positionMs - offsetMs
+      return activeLine == null || !activeLine.isTimed || targetMs > activeLine.endTimeMs + 3_500L
+    }
 
     /**
      * Stitches the interior tail of window N with the interior of window N+1 at the exact

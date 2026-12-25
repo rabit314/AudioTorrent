@@ -37,8 +37,10 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
     val preferred = hintSentence?.takeIf { it in sentences.indices }?.let { sentenceFirstToken[it] }?.takeIf { it >= 0 }
 
     // Fast path: when anchored by an active/previous sentence, align locally first without scanning whole book trigrams.
-    val localBest = preferred?.let { center ->
-      alignWindow(words, (center - 140).coerceAtLeast(0), (center + words.size + 260).coerceAtMost(tokens.size), preferred)
+    val localFrom = preferred?.let { (it - 140).coerceAtLeast(0) } ?: 0
+    val localTo = preferred?.let { (it + words.size + 260).coerceAtMost(tokens.size) } ?: 0
+    val localBest = preferred?.let {
+      alignWindow(words, localFrom, localTo, preferred)
     }
     val best = if (localBest != null && localBest.size >= maxOf(8, words.size / 3)) {
       localBest
@@ -52,13 +54,23 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
           votes[bucket] = (votes[bucket] ?: 0) + 1
         }
       }
-      val candidates = votes.entries.sortedByDescending { it.value }.take(6).map { it.key * 20 }.toMutableList()
-      preferred?.let { candidates.add(0, it) }
-      if (candidates.isEmpty()) return emptyList()
-      candidates.map { center ->
-        if (center == preferred && localBest != null) localBest
-        else alignWindow(words, (center - 100).coerceAtLeast(0), (center + words.size + 160).coerceAtMost(tokens.size), preferred)
-      }.maxByOrNull { matches ->
+      val candidates = votes.entries.sortedByDescending { it.value }.take(6).map { it.key * 20 }
+      val candidateAlignments = ArrayList<List<Pair<Int, Int>>>(candidates.size + 2)
+      if (preferred != null) {
+        localBest?.takeIf { it.isNotEmpty() }?.let { candidateAlignments += it }
+        // Widen the local forward band so multi-window drift or proper-noun misrecognitions still align
+        // even when exact 3-word trigrams fail.
+        val wideFrom = (preferred - 200).coerceAtLeast(0)
+        val wideTo = (preferred + words.size + 650).coerceAtMost(tokens.size)
+        if (wideFrom < localFrom || wideTo > localTo) {
+          candidateAlignments += alignWindow(words, wideFrom, wideTo, preferred)
+        }
+      }
+      for (center in candidates) {
+        candidateAlignments += alignWindow(words, (center - 100).coerceAtLeast(0), (center + words.size + 160).coerceAtMost(tokens.size), preferred)
+      }
+      if (candidateAlignments.isEmpty()) return emptyList()
+      candidateAlignments.maxByOrNull { matches ->
         matches.size * 10_000 - (hintSentence?.let { hint -> matches.firstOrNull()?.let { abs(tokens[it.second].sentence - hint) } } ?: 0)
       } ?: return emptyList()
     }
@@ -134,6 +146,51 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
       }
       if (isPlausibleTiming(count, startMs, endMs)) {
         interiorRecovered[sentenceIndex] = startMs to endMs
+      }
+    }
+
+    // Acoustic single-boundary-word recovery: when a long sentence (>= 5 words, >= 75% matched)
+    // misses at most 1 word at the start or end (e.g. a misheard proper noun at a window edge),
+    // recover using an actual unassigned adjacent SpeechWord rather than dropping the whole sentence.
+    val assignedWordIndices = HashSet<Int>(best.size).apply {
+      best.forEach { add(it.first) }
+    }
+    for (sentenceIndex in matchedSentenceOrder) {
+      if (sentenceIndex in strictConfident || sentenceIndex in interiorRecovered) continue
+      val pairs = groups.getValue(sentenceIndex)
+      val count = sentenceTokenCounts[sentenceIndex]
+      if (count < 5) continue
+      val covered = pairs.map { tokens[it.second].within }.toSet()
+      if (covered.size < 4 || covered.size.toDouble() / count < 0.75) continue
+
+      val missedStart = tokens[pairs.first().second].within
+      val missedEnd = (count - 1 - tokens[pairs.last().second].within).coerceAtLeast(0)
+      if (missedStart > 1 || missedEnd > 1) continue
+
+      val startMs = if (missedStart == 0) {
+        words[pairs.first().first].startMs
+      } else {
+        val prevWordIdx = pairs.first().first - 1
+        if (prevWordIdx < 0 || prevWordIdx in assignedWordIndices) continue
+        val gap = words[pairs.first().first].startMs - words[prevWordIdx].endMs
+        if (gap !in -300L..1_500L) continue
+        words[prevWordIdx].startMs
+      }
+
+      val endMs = if (missedEnd == 0) {
+        words[pairs.last().first].endMs
+      } else {
+        val nextWordIdx = pairs.last().first + 1
+        if (nextWordIdx >= words.size || nextWordIdx in assignedWordIndices) continue
+        val gap = words[nextWordIdx].startMs - words[pairs.last().first].endMs
+        if (gap !in -300L..1_500L) continue
+        words[nextWordIdx].endMs
+      }
+
+      if (isPlausibleTiming(count, startMs, endMs)) {
+        interiorRecovered[sentenceIndex] = startMs to endMs
+        if (missedStart == 1) assignedWordIndices.add(pairs.first().first - 1)
+        if (missedEnd == 1) assignedWordIndices.add(pairs.last().first + 1)
       }
     }
 
@@ -289,7 +346,24 @@ class NarrationMatcher(private val sentences: List<BookSentence>) {
       "she's" to listOf("she", "is"),
       "what's" to listOf("what", "is"),
       "who's" to listOf("who", "is"),
+      "here's" to listOf("here", "is"),
+      "where's" to listOf("where", "is"),
+      "when's" to listOf("when", "is"),
+      "why's" to listOf("why", "is"),
+      "how's" to listOf("how", "is"),
       "let's" to listOf("let", "us"),
+      "could've" to listOf("could", "have"),
+      "would've" to listOf("would", "have"),
+      "should've" to listOf("should", "have"),
+      "might've" to listOf("might", "have"),
+      "must've" to listOf("must", "have"),
+      "that'll" to listOf("that", "will"),
+      "there'll" to listOf("there", "will"),
+      "who'll" to listOf("who", "will"),
+      "there'd" to listOf("there", "would"),
+      "that'd" to listOf("that", "would"),
+      "needn't" to listOf("need", "not"),
+      "shan't" to listOf("shall", "not"),
     )
 
     private val NUMBER_WORDS = mapOf(

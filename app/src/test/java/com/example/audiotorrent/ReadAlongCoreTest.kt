@@ -525,6 +525,66 @@ class ReadAlongCoreTest {
     assertEquals(81_490L, result.cleanTimings.getValue(2L).startTimeMs)
   }
 
+  @Test fun retryPassageSpanCoversCurrentAndNextWindowPlusContiguousEmptyHoles() {
+    val cached = listOf(0L..20_000L, 20_000L..40_000L, 40_000L..60_000L, 60_000L..80_000L)
+    val timings = mapOf(
+      1L to TimedLine(1L, 2_000L, 6_000L, ""),
+      2L to TimedLine(2L, 62_000L, 68_000L, ""),
+    )
+    // At 28s (inside 20..40s): always covers current + next (20..60s); 60..80s has a timing so stop at 60s.
+    assertEquals(20_000L..60_000L, ReadAlongRepository.computeRetryPassageSpan(28_000L, 120_000L, cached, timings))
+
+    // If 60..80s is ALSO cached with zero timings, extend one extra bucket to 80s (max 60s forward).
+    val emptyTimings = mapOf(1L to TimedLine(1L, 2_000L, 6_000L, ""))
+    assertEquals(20_000L..80_000L, ReadAlongRepository.computeRetryPassageSpan(28_000L, 120_000L, cached, emptyTimings))
+
+    // Within first 5s of 40..60s while preceding 20..40s is cached with zero timings -> also include 20..40s.
+    assertEquals(20_000L..80_000L, ReadAlongRepository.computeRetryPassageSpan(42_000L, 120_000L, cached, emptyTimings))
+  }
+
+  @Test fun autoHealEmptyWindowTriggersOnceOnlyForCachedZeroMatchHolesWithStaleHighlight() {
+    val cached = listOf(0L..20_000L, 20_000L..40_000L)
+    val earlyTiming = mapOf(1L to TimedLine(1L, 2_000L, 8_000L, "Earlier line."))
+    val retried = HashSet<Long>()
+
+    // 20..40s is cached with zero timings and highlight ended > 3.5s ago -> should heal!
+    assertTrue(
+      ReadAlongRepository.shouldAutoHealEmptyWindow(
+        baseMs = 20_000L, positionMs = 25_000L, offsetMs = 0L,
+        cachedWindows = cached, realTimings = earlyTiming,
+        activeLine = earlyTiming.getValue(1L), alreadyRetried = retried,
+      ),
+    )
+
+    // Once marked retried, never fires a second time (prevents infinite loops on silence/credits).
+    retried += 20_000L
+    assertFalse(
+      ReadAlongRepository.shouldAutoHealEmptyWindow(
+        baseMs = 20_000L, positionMs = 28_000L, offsetMs = 0L,
+        cachedWindows = cached, realTimings = earlyTiming,
+        activeLine = earlyTiming.getValue(1L), alreadyRetried = retried,
+      ),
+    )
+
+    // Window with existing real timings never auto-heals.
+    assertFalse(
+      ReadAlongRepository.shouldAutoHealEmptyWindow(
+        baseMs = 0L, positionMs = 15_000L, offsetMs = 0L,
+        cachedWindows = cached, realTimings = earlyTiming,
+        activeLine = earlyTiming.getValue(1L), alreadyRetried = emptySet(),
+      ),
+    )
+
+    // Uncached window is already pending normal sync, so auto-heal returns false.
+    assertFalse(
+      ReadAlongRepository.shouldAutoHealEmptyWindow(
+        baseMs = 40_000L, positionMs = 45_000L, offsetMs = 0L,
+        cachedWindows = cached, realTimings = earlyTiming,
+        activeLine = earlyTiming.getValue(1L), alreadyRetried = emptySet(),
+      ),
+    )
+  }
+
   private fun timedWords(text: String) = ReadAlongText.tokens(text).mapIndexed { i, word -> SpeechWord(word, i * 500L, (i + 1) * 500L) }
   private fun audio(index: Int, path: String) = AudioFile(index, path, path.substringAfterLast('/'), 100, 100, true)
 }

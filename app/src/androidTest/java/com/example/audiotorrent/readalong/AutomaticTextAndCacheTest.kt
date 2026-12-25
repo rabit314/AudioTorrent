@@ -190,8 +190,9 @@ class AutomaticTextAndCacheTest {
       store.saveWindow(track, "public-book", 1_600_000, 1_620_000, listOf(TimedLine(sentence.id, 1_601_000, 1_605_000, text)))
       store.setOffset(track, 1500)
       main { r.retryCurrentPassage() }
-      eventually { starts.size == 7 && store.windowReady(track, "public-book", 1_600_000) }
-      assertEquals(1_598_500L, starts.last())
+      eventually { starts.size >= 8 && store.windowReady(track, "public-book", 1_600_000) && store.windowReady(track, "public-book", 1_620_000) }
+      assertTrue(1_598_500L in starts.drop(6))
+      assertTrue(1_618_500L in starts.drop(6))
       assertEquals(1_601_000L, store.timings(track, "public-book").single().startTimeMs)
       assertEquals(1500L, store.offset(track))
     } finally { prefs.setSyncMode(previousMode); finish.complete(Unit); main { r.close() }; db.close(); context.deleteDatabase(name); files.deleteRecursively() }

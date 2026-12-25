@@ -106,4 +106,46 @@ class AudioPreparationTest {
     assertEquals(120, next.size)
     assertEquals(first.samples[199] + 10f / 32768f, next.samples[0], 1e-6f)
   }
+
+  @Test fun overlapAnchoredBatchMergeRecoversShiftedSeamWordsAndDeduplicatesMultiWordOverlap() {
+    val batches = SpeechBatches.planBalanced(23 * 16_000)
+    assertEquals(2, batches.size)
+    // "drifted" straddles the 11.5s midpoint with slight timestamp disagreement between halves:
+    // Batch 0 places midpoint at 11_550 (> 11_500) and Batch 1 places midpoint at 11_425 (< 11_500).
+    // Hard midpoint cuts drop "drifted"; overlap-anchored splicing preserves it cleanly.
+    val shiftedSeam = SpeechBatches.merge(mapOf(
+      batches[0] to listOf(
+        SpeechWord("the", 10_800, 11_100),
+        SpeechWord("ship", 11_150, 11_400),
+        SpeechWord("drifted", 11_400, 11_700),
+      ),
+      batches[1] to listOf(
+        SpeechWord("drifted", 11_250, 11_600),
+        SpeechWord("silently", 11_650, 12_000),
+      ),
+    ))
+    assertEquals(listOf("the", "ship", "drifted", "silently"), shiftedSeam.map { it.text })
+
+    // Two-word seam repeat across the overlap must deduplicate completely.
+    val bigramOverlap = SpeechBatches.merge(mapOf(
+      batches[0] to listOf(
+        SpeechWord("in", 11_000, 11_200),
+        SpeechWord("the", 11_220, 11_400),
+        SpeechWord("dark", 11_410, 11_490),
+      ),
+      batches[1] to listOf(
+        SpeechWord("the", 11_520, 11_650),
+        SpeechWord("dark", 11_680, 11_850),
+        SpeechWord("room", 11_900, 12_200),
+      ),
+    ))
+    assertEquals(listOf("in", "the", "dark", "room"), bigramOverlap.map { it.text })
+
+    // When no token matches inside the overlap, midpoint fallback still works cleanly.
+    val noAnchor = SpeechBatches.merge(mapOf(
+      batches[0] to listOf(SpeechWord("alpha", 11_000, 11_300)),
+      batches[1] to listOf(SpeechWord("omega", 11_700, 12_000)),
+    ))
+    assertEquals(listOf("alpha", "omega"), noAnchor.map { it.text })
+  }
 }

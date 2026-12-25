@@ -107,4 +107,39 @@ class NarrationCoverageTest {
     assertFalse(NarrationMatcher.isPlausibleTiming(1, 139_320L, 139_380L))
     assertTrue(NarrationMatcher.isPlausibleTiming(3, 332_530L, 333_000L))
   }
+
+  @Test fun acousticBoundaryRecoveryRescuesMisheardProperNounWithoutInventingCutoffBoundaries() {
+    val lines = listOf(
+      sentence(1, "Vorx watched the rusted plague ship drift past the orbital defense platforms."),
+      sentence(2, "He could've sworn the cold iron hull belonged to Astartes."),
+    )
+    // Misheard first proper noun ("Vorx" -> "Vorks") and misheard last proper noun ("Astartes" -> "astardis")
+    // plus spoken contraction ("could have") — real spoken boundary words exist right at the edges.
+    val spoken = words(
+      "Vorks watched the rusted plague ship drift past the orbital defense platforms " +
+        "He could have sworn the cold iron hull belonged to astardis"
+    )
+    val matched = NarrationMatcher(lines).align(spoken)
+    assertEquals(listOf(1L, 2L), matched.map { it.id })
+    assertEquals(0L, matched[0].startTimeMs)
+    assertEquals(spoken.last().endMs, matched[1].endTimeMs)
+
+    // Cut-off audio missing its first word (no spoken word precedes "watched") must STILL be rejected.
+    val cutoff = words("watched the rusted plague ship drift past the orbital defense platforms")
+    assertTrue(NarrationMatcher(listOf(lines[0])).align(cutoff).isEmpty())
+  }
+
+  @Test fun expandedLocalDriftRecoveryFindsPassageAheadWhenProperNounsBreakTrigrams() {
+    val filler = (1..45).map { i ->
+      sentence(i.toLong(), "Ordinary hallway passage number $i continued onward without revealing any notable secret.")
+    }
+    val targetText = "Khorne blessed Vorx beneath Nurgle while Mortarion watched Typhus march across Barbarus."
+    val target = sentence(100L, targetText)
+    val matcher = NarrationMatcher(filler + target)
+    // Every 3rd token is a fantasy proper noun slightly mangled so exact 3-word trigrams fail,
+    // and the target sits > 350 tokens ahead of hintSentence = 0.
+    val recognized = words("Corn blessed Vorx beneath Nurgul while Mortarion watched Tyfus march across Barbarys")
+    val matched = matcher.align(recognized, hintSentence = 0)
+    assertEquals(listOf(100L), matched.map { it.id })
+  }
 }
