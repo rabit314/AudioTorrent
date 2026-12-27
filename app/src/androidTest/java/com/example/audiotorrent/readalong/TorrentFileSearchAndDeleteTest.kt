@@ -378,4 +378,54 @@ class TorrentFileSearchAndDeleteTest {
     compose.onNodeWithTag("torrent-other-file-row-0").performClick()
     assertEquals(0, openedIndex)
   }
+
+  @Test
+  fun audioRowTapOpensPausedWhilePlayStartsPlaybackAndStartedChipLabelIsAccurate() {
+    val startedFile = AudioFile(
+      index = 0,
+      path = "Celestine The Living Saint - Andy Clark.m4b",
+      name = "Celestine The Living Saint - Andy Clark.m4b",
+      size = 429_947_430L,
+      downloadedBytes = 15_300_000L,
+      isAudio = true,
+      savedPositionMs = 143_000L,
+      savedDurationMs = 27_083_640L,
+      isPlayed = false,
+    )
+    val torrent = sampleTorrent().copy(files = listOf(startedFile))
+    var openedIndex = -1
+    var playedIndex = -1
+
+    compose.setContent {
+      MaterialTheme {
+        TorrentDetailContent(
+          infoHash = torrent.infoHash,
+          torrent = torrent,
+          activePlaybackHash = null,
+          activePlaybackFileIndex = -1,
+          preparingFileIndex = null,
+          deletingFileIndices = emptySet(),
+          errorMessage = null,
+          onDismissError = {},
+          onBack = {},
+          onToggleBookDownload = {},
+          onToggleFileDownload = { _, _ -> },
+          onPlayFile = { file, _ -> playedIndex = file.index },
+          onOpenFile = { file, _ -> openedIndex = file.index },
+          onDeleteLocalFiles = {},
+          onRemoveBook = {},
+        )
+      }
+    }
+
+    compose.onNodeWithText("Started (1)").assertIsDisplayed()
+    compose.onNodeWithText("Played (1)").assertDoesNotExist()
+
+    compose.onNodeWithTag("torrent-file-row-0").performClick()
+    assertEquals(0, openedIndex)
+    assertEquals(-1, playedIndex)
+
+    compose.onNodeWithContentDescription("Play Celestine The Living Saint - Andy Clark.m4b").performClick()
+    assertEquals(0, playedIndex)
+  }
 }

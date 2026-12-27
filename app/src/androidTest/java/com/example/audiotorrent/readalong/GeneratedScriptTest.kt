@@ -325,4 +325,54 @@ class GeneratedScriptTest {
       BookCatalogMetadata(context).remove(hash)
     }
   }
+
+  @Test fun scriptErrorHidesListeningSpinnerAndShowsPausedErrorMessage() {
+    val dbName = "script-err-${UUID.randomUUID()}.db"
+    val db = TorrentDatabase(context, dbName)
+    val files = File(context.cacheDir, "script-err-model-${UUID.randomUUID()}")
+    val models = SpeechModelManager(object : ContextWrapper(context) { override fun getNoBackupFilesDir() = files })
+    models.file.parentFile!!.mkdirs(); models.file.writeBytes(byteArrayOf(1))
+    val failingDecoder = ReadAlongAudioDecoder { _, _, _ -> error("This file has no decodable audio track.") }
+    val repo = ReadAlongRepository(
+      context,
+      ReadAlongStore(db),
+      failingDecoder,
+      SpeechRecognizer { _, _ -> emptyList() },
+      models,
+    )
+    val hash = "script-err-${UUID.randomUUID()}"
+    try {
+      val track = ReadAlongTrack(hash, 0)
+      compose.runOnUiThread {
+        repo.activate(track)
+        repo.playback(1_000, 40_000, track, prepared = true, isPlaying = false)
+        repo.setVisible(true)
+        repo.generateScriptFromAudio("Error Book", "Track 1", track)
+      }
+      compose.waitUntil(5_000) {
+        repo.state.value.isScriptSource && repo.state.value.phase == ReadAlongPhase.ERROR
+      }
+      compose.setContent {
+        MaterialTheme {
+          LyricsView(
+            repository = repo,
+            audioFiles = emptyList(),
+            cleanBookTitle = "Error Book",
+            onSeekToLine = {},
+            trackTitle = "Track 1",
+          )
+        }
+      }
+      compose.onNodeWithTag("script-listening-placeholder").assertDoesNotExist()
+      compose.onNodeWithTag("script-error-placeholder").assertIsDisplayed()
+      compose.onNodeWithText("Script generation paused").assertIsDisplayed()
+      compose.onNodeWithText("This file has no decodable audio track.").assertIsDisplayed()
+    } finally {
+      compose.runOnUiThread { repo.close() }
+      db.close()
+      context.deleteDatabase(dbName)
+      files.deleteRecursively()
+      BookCatalogMetadata(context).remove(hash)
+    }
+  }
 }

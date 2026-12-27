@@ -71,10 +71,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -266,24 +270,36 @@ fun TorrentScreen(
       val currentTorrent = torrent ?: return@TorrentDetailContent
       scope.launch {
         preparing = file.index
-        val queueTracks = fullSortedQueue.map {
-          val titleText = it.chapterTitle ?: if (it.directory.isNotBlank()) "${it.directory} - ${it.name}" else it.name
-          QueueTrack(
-            infoHash = infoHash,
-            fileIndex = it.index,
-            title = titleText,
-            subtitle = currentTorrent.name,
-            coverUrl = currentTorrent.coverUrl,
-          )
-        }
+        val queueTracks = buildQueueTracks(infoHash, currentTorrent, fullSortedQueue)
         container.playback.requestPlayback(
           infoHash = infoHash,
           fileIndex = file.index,
           queueOverride = queueTracks,
+          autoplay = true,
         )
           .onSuccess { onPlay() }
           .onFailure { error = it.message ?: "Couldn't start playback." }
         preparing = null
+      }
+    },
+    onOpenFile = { file, fullSortedQueue ->
+      val currentTorrent = torrent ?: return@TorrentDetailContent
+      if (container.playback.isLoadedInPlayer(infoHash, file.index)) {
+        onPlay()
+      } else {
+        scope.launch {
+          preparing = file.index
+          val queueTracks = buildQueueTracks(infoHash, currentTorrent, fullSortedQueue)
+          container.playback.requestPlayback(
+            infoHash = infoHash,
+            fileIndex = file.index,
+            queueOverride = queueTracks,
+            autoplay = false,
+          )
+            .onSuccess { onPlay() }
+            .onFailure { error = it.message ?: "Couldn't open player." }
+          preparing = null
+        }
       }
     },
     onOpenOtherFile = { file ->
@@ -469,6 +485,7 @@ internal fun TorrentDetailContent(
   onPlayFile: (AudioFile, List<AudioFile>) -> Unit,
   onDeleteLocalFiles: (Set<Int>) -> Unit,
   onRemoveBook: (Boolean) -> Unit,
+  onOpenFile: (AudioFile, List<AudioFile>) -> Unit = { file, queue -> onPlayFile(file, queue) },
   onToggleFilePlayed: (AudioFile, Boolean) -> Unit = { _, _ -> },
   onToggleFilesDownload: (Set<Int>, Boolean) -> Unit = { indices, wanted ->
     indices.forEach { onToggleFileDownload(it, wanted) }
@@ -934,7 +951,7 @@ internal fun TorrentDetailContent(
               FilterChip(
                 selected = playedFilter == FilePlayedFilter.PLAYED,
                 onClick = { playedFilter = FilePlayedFilter.PLAYED },
-                label = { Text("Played ($touchedCount)") },
+                label = { Text(filePlayedFilterLabel(playedCount, touchedCount)) },
               )
             }
           }
@@ -1028,6 +1045,7 @@ internal fun TorrentDetailContent(
               actionsEnabled = !isDeletingAny && !isCheckingFiles,
               onToggleDownload = { wanted -> onToggleFileDownload(file.index, wanted) },
               onDeleteLocal = { pendingDeleteFile = file },
+              onOpen = { onOpenFile(file, sortedAudioFiles) },
               onPlay = { onPlayFile(file, sortedAudioFiles) },
               onLongClick = { pendingPlayedActionFile = file },
             )
@@ -1238,6 +1256,27 @@ internal fun pickResumeFile(sortedFiles: List<AudioFile>): AudioFile? =
     ?: sortedFiles.firstOrNull { !it.isPlayed }
     ?: sortedFiles.firstOrNull()
 
+internal fun filePlayedFilterLabel(playedCount: Int, touchedCount: Int): String = when {
+  playedCount >= touchedCount -> "Played ($playedCount)"
+  playedCount == 0 -> "Started ($touchedCount)"
+  else -> "Active ($touchedCount)"
+}
+
+private fun buildQueueTracks(
+  infoHash: String,
+  currentTorrent: TorrentUi,
+  fullSortedQueue: List<AudioFile>,
+): List<QueueTrack> = fullSortedQueue.map {
+  val titleText = it.chapterTitle ?: if (it.directory.isNotBlank()) "${it.directory} - ${it.name}" else it.name
+  QueueTrack(
+    infoHash = infoHash,
+    fileIndex = it.index,
+    title = titleText,
+    subtitle = currentTorrent.name,
+    coverUrl = currentTorrent.coverUrl,
+  )
+}
+
 private val FileRowShape = RoundedCornerShape(12.dp)
 private val DirBadgeShape = RoundedCornerShape(4.dp)
 private val ActionChipShape = RoundedCornerShape(8.dp)
@@ -1252,6 +1291,7 @@ private fun FileRow(
   actionsEnabled: Boolean,
   onToggleDownload: (Boolean) -> Unit,
   onDeleteLocal: () -> Unit,
+  onOpen: () -> Unit,
   onPlay: () -> Unit,
   onLongClick: () -> Unit = {},
 ) {
@@ -1316,46 +1356,50 @@ private fun FileRow(
           val fillWidth = (size.width * playbackProgress).coerceIn(0f, size.width)
           val strokePx = 1.5.dp.toPx()
           val halfStroke = strokePx * 0.5f
-          val leftRadius = CornerRadius(12.dp.toPx(), 12.dp.toPx())
-          val rightRadiusPx = if (playbackProgress >= 0.98f) 12.dp.toPx() else 2.dp.toPx()
-          val rightRadius = CornerRadius(rightRadiusPx, rightRadiusPx)
+          val radiusPx = 12.dp.toPx()
+          val cardRadius = CornerRadius(radiusPx, radiusPx)
+          val insetRadius = CornerRadius((radiusPx - halfStroke).coerceAtLeast(0f))
 
           progressPath.rewind()
           progressPath.addRoundRect(
             RoundRect(
-              rect = Rect(0f, 0f, fillWidth, size.height),
-              topLeft = leftRadius,
-              bottomLeft = leftRadius,
-              topRight = rightRadius,
-              bottomRight = rightRadius,
+              rect = Rect(0f, 0f, size.width, size.height),
+              cornerRadius = cardRadius,
             )
           )
-          drawPath(path = progressPath, color = playedFillColor)
-
-          if (fillWidth > strokePx && size.height > strokePx) {
-            val insetLeftRadius = CornerRadius((12.dp.toPx() - halfStroke).coerceAtLeast(0f))
-            val insetRightRadius = CornerRadius((rightRadiusPx - halfStroke).coerceAtLeast(0f))
-            borderPath.rewind()
-            borderPath.addRoundRect(
-              RoundRect(
-                rect = Rect(halfStroke, halfStroke, fillWidth - halfStroke, size.height - halfStroke),
-                topLeft = insetLeftRadius,
-                bottomLeft = insetLeftRadius,
-                topRight = insetRightRadius,
-                bottomRight = insetRightRadius,
+          clipPath(progressPath) {
+            clipRect(right = fillWidth) {
+              drawRect(color = playedFillColor, size = Size(fillWidth, size.height))
+              if (size.width > strokePx && size.height > strokePx) {
+                borderPath.rewind()
+                borderPath.addRoundRect(
+                  RoundRect(
+                    rect = Rect(halfStroke, halfStroke, size.width - halfStroke, size.height - halfStroke),
+                    cornerRadius = insetRadius,
+                  )
+                )
+                drawPath(
+                  path = borderPath,
+                  color = playedBorderColor,
+                  style = Stroke(width = strokePx),
+                )
+              }
+            }
+            if (playbackProgress in 0.05f..<0.98f) {
+              val edgeX = (fillWidth - halfStroke).coerceIn(halfStroke, size.width - halfStroke)
+              drawLine(
+                color = playedBorderColor,
+                start = Offset(edgeX, 0f),
+                end = Offset(edgeX, size.height),
+                strokeWidth = strokePx,
               )
-            )
-            drawPath(
-              path = borderPath,
-              color = playedBorderColor,
-              style = Stroke(width = strokePx),
-            )
+            }
           }
         }
       }
       .combinedClickable(
         enabled = actionsEnabled,
-        onClick = {},
+        onClick = onOpen,
         onLongClick = onLongClick,
       )
       .padding(12.dp)

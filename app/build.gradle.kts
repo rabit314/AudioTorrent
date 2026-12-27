@@ -21,8 +21,8 @@ android {
         applicationId = "com.example.audiotorrent"
         minSdk = 26
         targetSdk = 36
-        versionCode = 18
-        versionName = "0.8.0"
+        versionCode = 19
+        versionName = "0.8.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_shared") } }
@@ -121,6 +121,7 @@ dependencies {
 
   // Playback
   implementation(libs.androidx.media3.exoplayer)
+  implementation(libs.androidx.media3.extractor)
   implementation(libs.androidx.media3.session)
 
   // Image loading

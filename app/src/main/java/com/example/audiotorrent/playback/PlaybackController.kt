@@ -602,6 +602,8 @@ class PlaybackController(
     }
     if (autoplay) {
       player.play()
+    } else {
+      player.pause()
     }
     publish()
     syncReadAlongSnapshot()

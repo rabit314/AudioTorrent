@@ -503,7 +503,7 @@ fun LyricsView(
     if (!following && !state.correction.isEditing) {
       FilledTonalButton(onClick = { following = true }, modifier = Modifier.fillMaxWidth()) { Text("Follow narration") }
     }
-    if (state.isScriptSource && state.lines.isEmpty() && state.phase != ReadAlongPhase.NEEDS_MODEL && state.modelProgress == null) {
+    if (state.isScriptSource && state.lines.isEmpty() && state.phase != ReadAlongPhase.NEEDS_MODEL && state.phase != ReadAlongPhase.ERROR && state.modelProgress == null) {
       Box(
         modifier = Modifier.fillMaxWidth().weight(1f).testTag("script-listening-placeholder"),
         contentAlignment = Alignment.Center,
@@ -525,6 +525,24 @@ fun LyricsView(
               Text("Transcribe entire track")
             }
           }
+        }
+      }
+    } else if (state.isScriptSource && state.lines.isEmpty() && state.phase == ReadAlongPhase.ERROR) {
+      Box(
+        modifier = Modifier.fillMaxWidth().weight(1f).testTag("script-error-placeholder"),
+        contentAlignment = Alignment.Center,
+      ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(24.dp)) {
+          Text(
+            "Script generation paused",
+            style = MaterialTheme.typography.titleSmall,
+            color = palette.bodyText,
+          )
+          Text(
+            "Tap Retry matching above once audio is ready to try again.",
+            style = MaterialTheme.typography.bodySmall,
+            color = palette.mutedText,
+          )
         }
       }
     } else {

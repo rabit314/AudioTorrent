@@ -68,8 +68,18 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.8.1 (Build 19)",
+    subtitle = "Current · M4B Read-Along/Script Decoding & File Row UX Fixes",
+    highlights = listOf(
+      "Added an automatic Media3 audio-extractor fallback and malformed 2-byte AAC AudioSpecificConfig repair (e.g. 0x12 0x12 → 0x12 0x10) in AudioWindowDecoder so .m4b audiobooks that play in ExoPlayer also decode cleanly for Read-Along and Audio Script instead of failing with 'This file has no decodable audio track.'",
+      "Stopped the Audio Script placeholder spinner from displaying 'Listening to audio and writing script…' when an error occurs, replacing it with a paused-error state until you tap Retry matching.",
+      "Made tapping an audio file row open the Player paused (preserving play/pause state if that track is already loaded), while keeping the Play button starting playback immediately.",
+      "Fixed the pinched left-edge rounded sliver on narrow 1% playback progress fills in TorrentScreen and labelled started/in-progress filter chips accurately as 'Started' or 'Active' instead of 'Played'.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.8.0 (Build 18)",
-    subtitle = "Current · Randombook Source & Z-Library Search/Download Fixes",
+    subtitle = "Randombook Source & Z-Library Search/Download Fixes",
     highlights = listOf(
       "Added Randombook (randombook.org, libgen.pw, libgen.xyz) as a fast, zero-CAPTCHA book-text source using its native JSON search API and direct binary downloads.",
       "Fixed All Sources leaving an empty list with no Z-Library prompt when direct sources fail or return nothing: sources now run concurrently without LibGen stalling Z-Library, bare nginx 403 mirrors rotate cleanly, and clear 'Open Z-Library' / 'Open WeLib' prompts are surfaced automatically.",
