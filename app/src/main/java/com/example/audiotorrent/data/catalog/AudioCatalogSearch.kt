@@ -40,8 +40,9 @@ class AudioCatalogSearch(
         val result = loader(source, query, page)
         ensureActive()
         if (version != generation) return@launch
+        val resolved = result.resolvedPage ?: page
         mutable.update { it.copy(books = AudiobookCatalog.rank(it.books + result.books, query), loading = it.loading - source,
-          pages = it.pages + (source to page), more = if (result.hasMore) it.more + source else it.more - source) }
+          pages = it.pages + (source to resolved), more = if (result.hasMore) it.more + source else it.more - source) }
       } catch (error: CancellationException) { throw error }
       catch (error: Exception) {
         if (version == generation) mutable.update { it.copy(loading = it.loading - source,

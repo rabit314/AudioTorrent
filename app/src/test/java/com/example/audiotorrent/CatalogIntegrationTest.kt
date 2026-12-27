@@ -225,16 +225,79 @@ class CatalogIntegrationTest {
     try {
       val client = LibriVoxClient(PublicCatalogHttp(setOf("librivox.org"), transport))
       client.page("Jane Austen Pride", 1)
-      // Primary attempts: title="jane austen pride", author="pride"
-      // Fallback attempts: both title & author for top 2 longest words ("austen", "pride")
+      // Primary attempts: title="^jane austen pride", author="pride"
+      // Fallback attempts: both ^title & author for top 2 longest words ("austen", "pride")
       assertTrue("Expected fallback author=austen query, got $queriedParams", ("author" to "austen") in queriedParams)
-      assertTrue("Expected fallback title=pride query, got $queriedParams", ("title" to "pride") in queriedParams)
+      assertTrue("Expected fallback title=^pride query, got $queriedParams", ("title" to "^pride") in queriedParams)
       val prideBook = audio(AudioBookSource.LIBRIVOX, title = "Pride and Prejudice").copy(author = "Jane Austen")
       assertTrue(LibriVoxClient.matches(prideBook, "Jane Austen Pride"))
     } finally {
       transport.dispatcher.executorService.shutdownNow()
       transport.connectionPool.evictAll()
     }
+  }
+
+  @Test fun librivoxPrefixAndLeadingArticleQueriesRecoverSubtitledAndArticleTitles() = runBlocking {
+    val queriedTitles = java.util.Collections.synchronizedList(mutableListOf<String>())
+    val transport = OkHttpClient.Builder().addInterceptor { chain ->
+      val titleParam = chain.request().url.queryParameter("title")
+      if (titleParam != null) queriedTitles += titleParam.lowercase()
+      Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(404).message("Not Found").body("{}".toResponseBody()).build()
+    }.build()
+    try {
+      val client = LibriVoxClient(PublicCatalogHttp(setOf("librivox.org"), transport))
+      client.page("\"The Adventures of Sherlock Holmes\"", 1)
+      assertTrue("Expected ^the adventures... query, got $queriedTitles", "^the adventures of sherlock holmes" in queriedTitles)
+      assertTrue("Expected stripped article ^adventures... query, got $queriedTitles", "^adventures of sherlock holmes" in queriedTitles)
+      assertEquals("Adventures of Sherlock Holmes", LibriVoxClient.stripLeadingArticle("The Adventures of Sherlock Holmes"))
+      assertNull(LibriVoxClient.stripLeadingArticle("Frankenstein"))
+      val sherlock = audio(AudioBookSource.LIBRIVOX, title = "Adventures of Sherlock Holmes").copy(author = "Arthur Conan Doyle")
+      assertTrue(LibriVoxClient.matches(sherlock, "Adventures of Sherlock Holmes"))
+    } finally {
+      transport.dispatcher.executorService.shutdownNow()
+      transport.connectionPool.evictAll()
+    }
+  }
+
+  @Test fun catalogSearchAdvancesFromResolvedPageAndRankingPrioritizesPhraseAndAllWords() = runTest {
+    val requestedPages = mutableListOf<Int>()
+    val search = AudioCatalogSearch(this) { source, _, page ->
+      if (source == AudioBookSource.AUDIOBOOKBAY) {
+        requestedPages += page
+        when (page) {
+          1 -> AudioCatalogPage(listOf(audio(source, "p1", "Ciaphas Cain - Vainglorious")), hasMore = true, resolvedPage = 1)
+          2 -> AudioCatalogPage(listOf(audio(source, "p3", "Ciaphas Cain: The Anthology")), hasMore = true, resolvedPage = 3)
+          else -> AudioCatalogPage(listOf(audio(source, "p$page", "Other Book")), hasMore = false, resolvedPage = page)
+        }
+      } else {
+        AudioCatalogPage(emptyList(), false)
+      }
+    }
+    search.search("Ciaphas Cain anthology", AudioBookSource.AUDIOBOOKBAY); runCurrent()
+    search.more(); runCurrent()
+    search.more(); runCurrent()
+
+    assertEquals(listOf(1, 2, 4), requestedPages)
+    assertEquals("p3", search.state.value.books.first().providerId)
+
+    val keywordMatch = AudioBookItem(
+      title = "The Greater Good",
+      author = "Sandy Mitchell",
+      detailUrl = "https://audiobookbay.lu/abss/greater-good/",
+      source = AudioBookSource.AUDIOBOOKBAY,
+      providerId = "/abss/greater-good",
+      searchText = "Ciaphas Cain Warhammer 40k",
+    )
+    val phraseMatch = AudioBookItem(
+      title = "Ciaphas Cain: The Anthology - Sandy Mitchell",
+      author = "Sandy Mitchell",
+      detailUrl = "https://audiobookbay.lu/abss/anthology/",
+      source = AudioBookSource.AUDIOBOOKBAY,
+      providerId = "/abss/anthology",
+      searchText = "Warhammer 40k",
+    )
+    val ranked = AudiobookCatalog.rank(listOf(keywordMatch, phraseMatch), "Ciaphas Cain anthology")
+    assertEquals(phraseMatch.providerId, ranked.first().providerId)
   }
 
   @Test fun gutenberg503ReportsMaintenanceAndChallengePagesRequestSiteAccess() {

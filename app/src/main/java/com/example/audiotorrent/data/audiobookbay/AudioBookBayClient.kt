@@ -1,19 +1,29 @@
 package com.example.audiotorrent.data.audiobookbay
 
 import android.util.Log
+import com.example.audiotorrent.data.catalog.AudioCatalogPage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.FormBody
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
+import java.net.URI
 import java.net.URLEncoder
+import java.util.LinkedHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
-import java.util.regex.Pattern
 
 class AudioBookBayClient(
   private val baseUrl: String = AudioBookBayConfig.BASE_URL,
@@ -22,17 +32,17 @@ class AudioBookBayClient(
 
   private val cookieJar = object : CookieJar {
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-      val list = cookieStore.getOrPut(url.host) { mutableListOf() }
+      val list = cookieStore.getOrPut(url.host.lowercase()) { mutableListOf() }
       synchronized(list) {
         for (cookie in cookies) {
-          list.removeAll { it.name == cookie.name }
+          list.removeAll { it.name.equals(cookie.name, ignoreCase = true) }
           list.add(cookie)
         }
       }
     }
 
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
-      val list = cookieStore[url.host] ?: return emptyList()
+      val list = cookieStore[url.host.lowercase()] ?: return emptyList()
       synchronized(list) {
         val now = System.currentTimeMillis()
         list.removeAll { it.expiresAt < now }
@@ -41,7 +51,7 @@ class AudioBookBayClient(
     }
   }
 
-  private val client =
+  private var client: OkHttpClient =
     OkHttpClient.Builder()
       .cookieJar(cookieJar)
       .connectTimeout(15, TimeUnit.SECONDS)
@@ -49,6 +59,30 @@ class AudioBookBayClient(
       .followRedirects(true)
       .followSslRedirects(true)
       .build()
+
+  private var politeDelayMs: Long = DEFAULT_POLITE_DELAY_MS
+  private var sessionTtlMs: Long = DEFAULT_SESSION_TTL_MS
+  private var clockMs: () -> Long = { System.currentTimeMillis() }
+
+  internal constructor(
+    baseUrl: String,
+    httpClient: OkHttpClient,
+    politeDelayMs: Long = 0L,
+    sessionTtlMs: Long = DEFAULT_SESSION_TTL_MS,
+    clockMs: () -> Long = { System.currentTimeMillis() },
+  ) : this(baseUrl) {
+    this.client = httpClient.newBuilder().cookieJar(cookieJar).build()
+    this.politeDelayMs = politeDelayMs
+    this.sessionTtlMs = sessionTtlMs
+    this.clockMs = clockMs
+  }
+
+  private val sessionMutex = Mutex()
+  @Volatile private var sessionAcquiredAtMs: Long = 0L
+  private val maxPageByQuery = object : LinkedHashMap<String, Int>(MAX_CACHED_QUERY_PAGES + 1, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?): Boolean =
+      size > MAX_CACHED_QUERY_PAGES
+  }
 
   private val userAgent =
     "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
@@ -113,22 +147,25 @@ class AudioBookBayClient(
   suspend fun getLatest(page: Int = 1): Result<List<AudioBookItem>> =
     getLatestPage(page).map { it.books }
 
-  suspend fun getLatestPage(page: Int = 1): Result<com.example.audiotorrent.data.catalog.AudioCatalogPage> = withContext(Dispatchers.IO) {
+  suspend fun getLatestPage(page: Int = 1): Result<AudioCatalogPage> = withContext(Dispatchers.IO) {
     runCatching {
-      val url = if (page <= 1) "$baseUrl/" else "$baseUrl/page/$page/"
-      fetchAndParsePageWithMeta(url)
+      val cleanBase = baseUrl.trimEnd('/')
+      val url = if (page <= 1) "$cleanBase/" else "$cleanBase/page/$page/"
+      val parsed = fetchAndParsePageInternal(url, retryOnSessionRotation = false)
+      AudioCatalogPage(parsed.items, parsed.hasMore, resolvedPage = page.coerceAtLeast(1))
     }
   }
 
   suspend fun getByCategory(category: String, page: Int = 1): Result<List<AudioBookItem>> = withContext(Dispatchers.IO) {
     runCatching {
+      val cleanBase = baseUrl.trimEnd('/')
       val slug = categoryToSlug(category)
       val url = if (slug.isBlank() || slug == "latest" || slug == "all") {
-        if (page <= 1) "$baseUrl/" else "$baseUrl/page/$page/"
+        if (page <= 1) "$cleanBase/" else "$cleanBase/page/$page/"
       } else {
-        if (page <= 1) "$baseUrl/audio-books/type/$slug/" else "$baseUrl/audio-books/type/$slug/page/$page/"
+        if (page <= 1) "$cleanBase/audio-books/type/$slug/" else "$cleanBase/audio-books/type/$slug/page/$page/"
       }
-      fetchAndParsePage(url)
+      fetchAndParsePageInternal(url, retryOnSessionRotation = false).items
     }
   }
 
@@ -139,48 +176,278 @@ class AudioBookBayClient(
     query: String,
     category: String? = null,
     page: Int = 1,
-  ): Result<com.example.audiotorrent.data.catalog.AudioCatalogPage> = withContext(Dispatchers.IO) {
-    runCatching {
-      val cleanQuery = query.lowercase().trim()
-      val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
-      val url = if (page <= 1) "$baseUrl/?s=$encoded" else "$baseUrl/page/$page/?s=$encoded"
-      val parsed = fetchAndParsePageWithMeta(url)
+  ): Result<AudioCatalogPage> = withContext(Dispatchers.IO) {
+    try {
+      val sanitized = sanitizeSearchQuery(query)
+      if (sanitized.isBlank()) {
+        return@withContext getLatestPage(page)
+      }
+      val safePage = page.coerceAtLeast(1)
+      ensureSession()
+      currentCoroutineContext().ensureActive()
 
-      val items = if (!category.isNullOrBlank() && category != "All" && category != "Latest") {
-        val filtered = parsed.books.filter { item ->
-          item.category.contains(category, ignoreCase = true) ||
-            category.contains(item.category, ignoreCase = true)
+      if (safePage >= 2) {
+        val knownMax = synchronized(maxPageByQuery) { maxPageByQuery[sanitized] ?: 1 }
+        var actualPage = safePage
+        var parsed = fetchAndParsePageInternal(
+          buildSearchUrl(sanitized, actualPage, fullIndex = true),
+          retryOnSessionRotation = true,
+        )
+        recordMaxPage(sanitized, parsed.maxPage)
+        var effectiveMax = maxOf(knownMax, parsed.maxPage)
+
+        // Recover from AudiobookBay's server-side empty Page 2 ("Not Found") hole when later pages exist.
+        var skipped = 0
+        while (parsed.rawPostCount == 0 && actualPage < effectiveMax && skipped < MAX_SKIPPED_EMPTY_PAGES) {
+          skipped++
+          actualPage++
+          if (politeDelayMs > 0L) delay(politeDelayMs)
+          currentCoroutineContext().ensureActive()
+          parsed = fetchAndParsePageInternal(
+            buildSearchUrl(sanitized, actualPage, fullIndex = true),
+            retryOnSessionRotation = true,
+          )
+          recordMaxPage(sanitized, parsed.maxPage)
+          effectiveMax = maxOf(effectiveMax, parsed.maxPage)
         }
-        if (filtered.isNotEmpty()) filtered else parsed.books
-      } else {
-        parsed.books
+
+        val items = applyCategoryFilter(parsed.items, category)
+        val hasMore = parsed.hasMore || actualPage < effectiveMax
+        return@withContext Result.success(AudioCatalogPage(items, hasMore, resolvedPage = actualPage))
       }
-      com.example.audiotorrent.data.catalog.AudioCatalogPage(items, parsed.hasMore)
+
+      // Page 1: Full browser-matching query (`PHPSESSID` + `&cat=undefined%2Cundefined`).
+      val primary = fetchAndParsePageInternal(
+        buildSearchUrl(sanitized, page = 1, fullIndex = true),
+        retryOnSessionRotation = true,
+      )
+      recordMaxPage(sanitized, primary.maxPage)
+
+      val merged = LinkedHashMap<String, AudioBookItem>(primary.items.size + 8)
+      for (item in primary.items) {
+        merged.putIfAbsent(item.providerId, item)
+      }
+
+      val queryTokens = meaningfulQueryTokens(sanitized)
+
+      // Complementary plain-index rescue (non-fatal): recovers items trapped in ABB's Page 2 hole
+      // while filtering out unrelated fallback noise when primary already returned hits.
+      if (politeDelayMs > 0L) delay(politeDelayMs)
+      currentCoroutineContext().ensureActive()
+      val plainPage = runNonFatal {
+        fetchAndParsePageInternal(
+          buildSearchUrl(sanitized, page = 1, fullIndex = false),
+          retryOnSessionRotation = false,
+        )
+      }
+      if (plainPage != null) {
+        val primaryWasEmpty = merged.isEmpty()
+        for (item in plainPage.items) {
+          if (merged.containsKey(item.providerId)) continue
+          if (primaryWasEmpty || matchesQueryTokens(item, queryTokens, minMatches = 1)) {
+            merged[item.providerId] = item
+          }
+        }
+      }
+
+      // Sparse multi-word query recovery (non-fatal): ABB often returns 0 on 3+ word queries
+      // like "ciaphas cain anthology" even though "ciaphas cain" returns 3 copies of The Anthology.
+      if (merged.size < SPARSE_PAGE_THRESHOLD && queryTokens.size >= 3) {
+        val subQueries = buildBroadenedSubQueries(queryTokens)
+        for (subQuery in subQueries) {
+          if (merged.size >= FULL_PAGE_TARGET) break
+          if (politeDelayMs > 0L) delay(politeDelayMs)
+          currentCoroutineContext().ensureActive()
+          val subPage = runNonFatal {
+            fetchAndParsePageInternal(
+              buildSearchUrl(subQuery, page = 1, fullIndex = true),
+              retryOnSessionRotation = false,
+            )
+          } ?: continue
+          val strongMatches = subPage.items.filter { matchesQueryTokens(it, queryTokens, minMatches = 2) }
+          val candidates = when {
+            strongMatches.isNotEmpty() -> strongMatches
+            merged.isEmpty() -> subPage.items.filter { matchesQueryTokens(it, queryTokens, minMatches = 1) }
+            else -> emptyList()
+          }
+          for (item in candidates) {
+            merged.putIfAbsent(item.providerId, item)
+          }
+        }
+      }
+
+      val items = applyCategoryFilter(merged.values.toList(), category)
+      Result.success(AudioCatalogPage(items, primary.hasMore, resolvedPage = 1))
+    } catch (cancelled: CancellationException) {
+      throw cancelled
+    } catch (t: Throwable) {
+      Result.failure(t)
     }
   }
 
-  private fun fetchAndParsePage(url: String): List<AudioBookItem> =
-    fetchAndParsePageWithMeta(url).books
+  private fun applyCategoryFilter(items: List<AudioBookItem>, category: String?): List<AudioBookItem> {
+    if (category.isNullOrBlank() || category == "All" || category == "Latest") return items
+    val filtered = items.filter { item ->
+      item.category.contains(category, ignoreCase = true) ||
+        category.contains(item.category, ignoreCase = true)
+    }
+    return if (filtered.isNotEmpty()) filtered else items
+  }
 
-  private fun fetchAndParsePageWithMeta(url: String): com.example.audiotorrent.data.catalog.AudioCatalogPage {
-    val request = Request.Builder()
-      .url(url)
-      .header("User-Agent", userAgent)
-      .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-      .build()
-
-    client.newCall(request).execute().use { response ->
-      if (!response.isSuccessful) {
-        throw IllegalStateException("AudiobookBay returned HTTP ${response.code}")
+  private fun recordMaxPage(sanitizedQuery: String, pageCount: Int) {
+    if (pageCount <= 1) return
+    synchronized(maxPageByQuery) {
+      val prev = maxPageByQuery[sanitizedQuery] ?: 1
+      if (pageCount > prev) {
+        maxPageByQuery[sanitizedQuery] = pageCount
       }
-      val html = response.body?.string().orEmpty()
-      return parseListPage(html)
     }
   }
+
+  private fun baseHost(): String? = baseUrl.toHttpUrlOrNull()?.host?.lowercase()
+
+  private fun currentSessionId(): String? {
+    val host = baseHost() ?: return null
+    val list = cookieStore[host] ?: return null
+    val now = clockMs()
+    synchronized(list) {
+      return list.firstOrNull {
+        it.name.equals("PHPSESSID", ignoreCase = true) && it.expiresAt >= now && it.value.isNotBlank()
+      }?.value
+    }
+  }
+
+  private suspend fun ensureSession() {
+    val now = clockMs()
+    if (currentSessionId() != null && (now - sessionAcquiredAtMs) < sessionTtlMs) return
+    sessionMutex.withLock {
+      val lockedNow = clockMs()
+      if (currentSessionId() != null && (lockedNow - sessionAcquiredAtMs) < sessionTtlMs) return
+      val cleanBase = "${baseUrl.trimEnd('/')}/"
+      runNonFatal {
+        val headReq = Request.Builder()
+          .url(cleanBase)
+          .head()
+          .header("User-Agent", userAgent)
+          .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+          .build()
+        executeCancellable(headReq) { response ->
+          if (response.isSuccessful && currentSessionId() != null) {
+            sessionAcquiredAtMs = clockMs()
+          }
+        }
+      }
+      if (currentSessionId() == null || (clockMs() - sessionAcquiredAtMs) >= sessionTtlMs) {
+        runNonFatal {
+          val getReq = Request.Builder()
+            .url(cleanBase)
+            .header("User-Agent", userAgent)
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .build()
+          executeCancellable(getReq) { response ->
+            response.body?.close()
+            if (response.isSuccessful && currentSessionId() != null) {
+              sessionAcquiredAtMs = clockMs()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private suspend inline fun <T> runNonFatal(block: () -> T): T? = try {
+    block()
+  } catch (cancelled: CancellationException) {
+    throw cancelled
+  } catch (_: Exception) {
+    null
+  }
+
+  private suspend fun <T> executeCancellable(request: Request, block: (okhttp3.Response) -> T): T {
+    val call = client.newCall(request)
+    val handle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+      if (cause != null) call.cancel()
+    }
+    return try {
+      call.execute().use(block)
+    } finally {
+      handle?.dispose()
+    }
+  }
+
+  private suspend fun fetchHtmlWithRetry(url: String, retryOnSessionRotation: Boolean): String {
+    suspend fun fetchOnce(): Pair<String, String?> {
+      val sentSession = currentSessionId()
+      val request = Request.Builder()
+        .url(url)
+        .header("User-Agent", userAgent)
+        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .build()
+
+      var attempt = 0
+      while (true) {
+        currentCoroutineContext().ensureActive()
+        val (code, body) = executeCancellable(request) { response ->
+          response.code to response.body?.string().orEmpty()
+        }
+        if (code in 200..299) {
+          return body to sentSession
+        }
+        if ((code == 500 || code == 502 || code == 503) && attempt == 0) {
+          attempt++
+          val retryWait = if (politeDelayMs > 0L) TRANSIENT_RETRY_DELAY_MS else 0L
+          if (retryWait > 0L) delay(retryWait)
+          continue
+        }
+        throw IllegalStateException("AudiobookBay returned HTTP $code")
+      }
+    }
+
+    val (html, sentSession) = fetchOnce()
+    val afterSession = currentSessionId()
+    if (retryOnSessionRotation && afterSession != null && afterSession != sentSession) {
+      sessionAcquiredAtMs = clockMs()
+      if (politeDelayMs > 0L) delay(politeDelayMs)
+      return fetchOnce().first
+    }
+    return html
+  }
+
+  private suspend fun fetchAndParsePageInternal(
+    url: String,
+    retryOnSessionRotation: Boolean,
+  ): ParsedAbbPage {
+    val html = fetchHtmlWithRetry(url, retryOnSessionRotation)
+    return parseListPageInternal(html)
+  }
+
+  fun buildSearchUrl(sanitizedQuery: String, page: Int = 1, fullIndex: Boolean = true): String {
+    val encoded = URLEncoder.encode(sanitizedQuery, "UTF-8")
+    val cleanBase = baseUrl.trimEnd('/')
+    val safePage = page.coerceAtLeast(1)
+    val catParam = if (fullIndex) "&cat=undefined%2Cundefined" else ""
+    return if (safePage <= 1) {
+      "$cleanBase/?s=$encoded$catParam"
+    } else {
+      "$cleanBase/page/$safePage/?s=$encoded$catParam"
+    }
+  }
+
+  private data class ParsedAbbPage(
+    val items: List<AudioBookItem>,
+    val rawPostCount: Int,
+    val hasMore: Boolean,
+    val maxPage: Int,
+  )
 
   fun parseListHtml(html: String): List<AudioBookItem> = parseListPage(html).books
 
-  fun parseListPage(html: String): com.example.audiotorrent.data.catalog.AudioCatalogPage {
+  fun parseListPage(html: String): AudioCatalogPage {
+    val parsed = parseListPageInternal(html)
+    return AudioCatalogPage(parsed.items, parsed.hasMore)
+  }
+
+  private fun parseListPageInternal(html: String): ParsedAbbPage {
     val doc = Jsoup.parse(html, baseUrl)
     val posts = doc.select("div.post")
     val items = ArrayList<AudioBookItem>()
@@ -217,6 +484,7 @@ class AudioBookBayClient(
 
       val category = postInfoText.substringAfter("Category:", "").substringBefore("Language:").trim()
       val language = postInfoText.substringAfter("Language:", "").substringBefore("Keywords:").trim()
+      val keywords = postInfoText.substringAfter("Keywords:", "").trim()
 
       if (!isLikelyAudioBook(title = rawTitle, format = format, category = category)) {
         filteredCount++
@@ -234,6 +502,8 @@ class AudioBookBayClient(
           format = format,
           fileSize = fileSize,
           postedDate = postedDate,
+          providerId = canonicalProviderId(detailUrl),
+          searchText = keywords,
         )
       )
     }
@@ -248,8 +518,20 @@ class AudioBookBayClient(
         "div.navigation a:matchesOwn(»|>>|Next), div.wp-pagenavi a.nextpostslink, " +
         "div.wp-pagenavi span.current + a[href*=/page/], div.navigation span.current + a[href*=/page/]"
     ) != null
-    val hasMore = hasNextLink
-    return com.example.audiotorrent.data.catalog.AudioCatalogPage(items, hasMore)
+
+    val navEl = doc.selectFirst("div.wp-pagenavi, div.navigation")
+    val linkedPages = navEl?.select("a[href]")
+      ?.mapNotNull { PAGE_NUM_REGEX.find(it.attr("href"))?.groupValues?.getOrNull(1)?.toIntOrNull() }
+      .orEmpty()
+    val currentNavPage = navEl?.selectFirst("span.current")?.text()?.trim()?.toIntOrNull() ?: 1
+    val maxPage = maxOf(currentNavPage, linkedPages.maxOrNull() ?: 1)
+
+    return ParsedAbbPage(
+      items = items,
+      rawPostCount = posts.size,
+      hasMore = hasNextLink,
+      maxPage = maxPage,
+    )
   }
 
   suspend fun getDetailAndMagnet(item: AudioBookItem): Result<AudioBookDetail> = withContext(Dispatchers.IO) {
@@ -411,12 +693,75 @@ class AudioBookBayClient(
 
   companion object {
     private const val TAG = "AudioBookBayClient"
+    private const val DEFAULT_SESSION_TTL_MS = 15L * 60L * 1000L
+    private const val DEFAULT_POLITE_DELAY_MS = 150L
+    private const val TRANSIENT_RETRY_DELAY_MS = 350L
+    private const val MAX_SKIPPED_EMPTY_PAGES = 2
+    private const val MAX_CACHED_QUERY_PAGES = 32
+    private const val SPARSE_PAGE_THRESHOLD = 4
+    private const val FULL_PAGE_TARGET = 9
+
     private val FORMAT_REGEX = Regex("(?i)Format:\\s*([^/\\n]+)")
     private val SIZE_REGEX = Regex("(?i)File Size:\\s*([0-9.]+\\s*[KMGTP]?Bs?)")
     private val DATE_REGEX = Regex("(?i)Posted:\\s*([^/\\n]+?)(?:Format:|$)")
     private val HASH_REGEX = Regex("(?i)\\b[a-f0-9]{40}\\b")
     private val MAGNET_BTIH_REGEX = Regex("(?i)xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})(?:&|$)")
     private val TRACKER_REGEX = Regex("(?i)(udp|https?):\\/\\/[a-z0-9.\\-_]+(:[0-9]+)?\\/[a-z0-9._\\-/?=&%]+")
+    private val PAGE_NUM_REGEX = Regex("/page/(\\d+)/?")
+    private val QUOTE_REGEX = Regex("[\"\u201C\u201D]")
+    private val SEPARATOR_REGEX = Regex("[+\\-&:]")
+    private val MULTI_SPACE_REGEX = Regex("\\s+")
+    private val TOKEN_SPLIT_REGEX = Regex("[^\\p{L}\\p{N}]+")
+    private val QUERY_STOPWORDS = setOf(
+      "the", "and", "for", "with", "from", "into", "that", "this", "of", "in", "to", "by", "on", "at", "an", "a", "or"
+    )
+
+    fun sanitizeSearchQuery(raw: String): String {
+      var s = raw.lowercase().trim()
+      if (s.isEmpty()) return ""
+      s = QUOTE_REGEX.replace(s, "")
+      s = s.replace("%26", " ")
+      s = SEPARATOR_REGEX.replace(s, " ")
+      return MULTI_SPACE_REGEX.replace(s, " ").trim()
+    }
+
+    internal fun canonicalProviderId(detailUrl: String): String {
+      val clean = detailUrl.substringBefore('?').substringBefore('#').trim()
+      val path = runCatching { URI(clean).path }.getOrNull()?.takeIf { it.isNotBlank() } ?: clean
+      val normalized = path.trimEnd('/').lowercase()
+      return normalized.ifBlank { clean.lowercase() }
+    }
+
+    internal fun meaningfulQueryTokens(sanitizedQuery: String): List<String> {
+      val all = sanitizedQuery.lowercase().split(TOKEN_SPLIT_REGEX).filter { it.isNotBlank() }
+      val filtered = all.filter { it.length >= 2 && it !in QUERY_STOPWORDS }
+      return if (filtered.isNotEmpty()) filtered.distinct() else all.distinct()
+    }
+
+    internal fun buildBroadenedSubQueries(meaningfulTokens: List<String>): List<String> {
+      if (meaningfulTokens.size < 3) return emptyList()
+      val candidates = LinkedHashSet<String>()
+      candidates.add("${meaningfulTokens[0]} ${meaningfulTokens[1]}")
+      candidates.add("${meaningfulTokens[meaningfulTokens.lastIndex - 1]} ${meaningfulTokens.last()}")
+      return candidates.take(2)
+    }
+
+    internal fun matchesQueryTokens(item: AudioBookItem, queryTokens: List<String>, minMatches: Int): Boolean {
+      if (queryTokens.isEmpty()) return true
+      val haystack = "${item.title} ${item.author} ${item.searchText}".lowercase()
+        .split(TOKEN_SPLIT_REGEX)
+        .filter { it.isNotBlank() }
+        .toSet()
+      val required = minMatches.coerceAtMost(queryTokens.size)
+      var hits = 0
+      for (token in queryTokens) {
+        if (token in haystack) {
+          hits++
+          if (hits >= required) return true
+        }
+      }
+      return false
+    }
 
     internal fun extractMagnetInfoHash(magnetUri: String): String? {
       val raw = MAGNET_BTIH_REGEX.find(magnetUri)?.groupValues?.get(1) ?: return null

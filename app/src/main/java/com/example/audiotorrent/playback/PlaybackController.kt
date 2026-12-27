@@ -327,6 +327,14 @@ class PlaybackController(
     updateTickState()
   }
 
+  /** Re-orders the active queue in-place when the user changes file sort order on the currently loaded book. */
+  fun updateQueueOrder(infoHash: String, orderedQueue: List<QueueTrack>) {
+    if (currentInfoHash != infoHash || orderedQueue.isEmpty()) return
+    val idx = orderedQueue.indexOfFirst { it.infoHash == infoHash && it.fileIndex == currentFileIndex }
+    if (idx < 0) return
+    setQueue(orderedQueue, idx)
+  }
+
   private var activePlaybackJob: Job? = null
 
   fun jumpToQueueIndex(index: Int) {

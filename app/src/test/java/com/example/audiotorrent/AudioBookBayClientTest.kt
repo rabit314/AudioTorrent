@@ -2,6 +2,10 @@ package com.example.audiotorrent
 
 import com.example.audiotorrent.data.audiobookbay.AudioBookBayClient
 import com.example.audiotorrent.data.audiobookbay.AudioBookItem
+import com.sun.net.httpserver.HttpServer
+import java.net.InetSocketAddress
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -58,6 +62,8 @@ class AudioBookBayClientTest {
     assertEquals("M4B", item.format)
     assertEquals("193.29 MBs", item.fileSize)
     assertEquals("English", item.language)
+    assertEquals("/abss/victoria-station-season-1-steve-chambers", item.providerId)
+    assertEquals("Fun", item.searchText)
   }
 
   @Test
@@ -203,5 +209,169 @@ class AudioBookBayClientTest {
     val page = client.parseListPage(filteredPageWithNext)
     assertTrue(page.books.isEmpty())
     assertTrue("Pagination must stay true when a next link exists", page.hasMore)
+  }
+
+  private fun abbPostHtml(slug: String, title: String, keywords: String = ""): String =
+    """
+    <div class="post">
+      <div class="postTitle"><h2><a href="/abss/$slug/">$title</a></h2></div>
+      <div class="postInfo">Category: Sci-Fi<br />Language: English Keywords: $keywords<br /></div>
+      <div class="postContent"><p>Posted: 7 Sep 2026<br />Format: M4B<br />File Size: 200 MBs</p></div>
+    </div>
+    """.trimIndent()
+
+  @Test
+  fun testSanitizeSearchQueryAndBuildSearchUrl() {
+    val client = AudioBookBayClient("https://audiobookbay.lu")
+    assertEquals("ciaphas cain", AudioBookBayClient.sanitizeSearchQuery("  \"Ciaphas-Cain\"  "))
+    assertEquals("ciaphas cain the anthology", AudioBookBayClient.sanitizeSearchQuery("Ciaphas Cain: The Anthology"))
+    assertEquals("war peace", AudioBookBayClient.sanitizeSearchQuery("War & Peace + "))
+    assertEquals("cain's last stand", AudioBookBayClient.sanitizeSearchQuery("Cain's Last Stand"))
+
+    assertEquals(
+      "https://audiobookbay.lu/?s=ciaphas+cain&cat=undefined%2Cundefined",
+      client.buildSearchUrl("ciaphas cain", page = 1, fullIndex = true),
+    )
+    assertEquals(
+      "https://audiobookbay.lu/page/3/?s=ciaphas+cain&cat=undefined%2Cundefined",
+      client.buildSearchUrl("ciaphas cain", page = 3, fullIndex = true),
+    )
+    assertEquals(
+      "https://audiobookbay.lu/?s=ciaphas+cain",
+      client.buildSearchUrl("ciaphas cain", page = 1, fullIndex = false),
+    )
+  }
+
+  @Test
+  fun testSearchPage_WarmsSessionMergesRelevantPlainRescueAndSkipsEmptyPage2() = runBlocking {
+    val requests = java.util.Collections.synchronizedList(mutableListOf<String>())
+    val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+    server.createContext("/") { exchange ->
+      val pathAndQuery = exchange.requestURI.rawPath + (exchange.requestURI.rawQuery?.let { "?$it" } ?: "")
+      val cookie = exchange.requestHeaders.getFirst("Cookie").orEmpty()
+      val hasSession = cookie.contains("PHPSESSID=fresh123")
+      requests += "${exchange.requestMethod} $pathAndQuery cookie=$hasSession"
+
+      val body = when {
+        exchange.requestMethod == "HEAD" && pathAndQuery == "/" -> {
+          exchange.responseHeaders.add("Set-Cookie", "PHPSESSID=fresh123; path=/")
+          ""
+        }
+        pathAndQuery == "/?s=ciaphas+cain&cat=undefined%2Cundefined" && hasSession -> {
+          """
+          ${abbPostHtml("duty-calls", "Duty Calls: Ciaphas Cain - David Guymer", "Warhammer 40k")}
+          ${abbPostHtml("anthology-1", "Ciaphas Cain: The Anthology - Sandy Mitchell", "40k")}
+          <div class="wp-pagenavi">
+            <span class="current">1</span>
+            <a href="/page/2/?s=ciaphas+cain&cat=undefined%2Cundefined">2</a>
+            <a href="/page/3/?s=ciaphas+cain&cat=undefined%2Cundefined">3</a>
+            <a class="nextpostslink" href="/page/2/?s=ciaphas+cain&cat=undefined%2Cundefined">&raquo;</a>
+          </div>
+          """.trimIndent()
+        }
+        pathAndQuery == "/?s=ciaphas+cain" -> {
+          """
+          ${abbPostHtml("emperors-finest", "The Emperor's Finest (Ciaphas Cain Book 7) - Sandy Mitchell", "Ciaphas Cain")}
+          ${abbPostHtml("unrelated-noise", "Atmosphere - Taylor Jenkins Reid", "Space")}
+          """.trimIndent()
+        }
+        pathAndQuery == "/page/2/?s=ciaphas+cain&cat=undefined%2Cundefined" -> {
+          "<html><body><h3>Not Found</h3></body></html>"
+        }
+        pathAndQuery == "/page/3/?s=ciaphas+cain&cat=undefined%2Cundefined" -> {
+          abbPostHtml("greater-good", "The Greater Good - Sandy Mitchell", "Ciaphas Cain")
+        }
+        else -> "<html></html>"
+      }
+      val bytes = body.toByteArray(Charsets.UTF_8)
+      if (exchange.requestMethod == "HEAD") {
+        exchange.sendResponseHeaders(200, -1)
+      } else {
+        exchange.sendResponseHeaders(200, bytes.size.toLong())
+        exchange.responseBody.use { it.write(bytes) }
+      }
+      exchange.close()
+    }
+    server.start()
+    val transport = OkHttpClient.Builder().build()
+
+    try {
+      val baseUrl = "http://127.0.0.1:${server.address.port}"
+      val client = AudioBookBayClient(baseUrl, transport, politeDelayMs = 0L)
+      val p1 = client.searchPage("\"Ciaphas-Cain\"", page = 1).getOrThrow()
+      assertEquals(1, p1.resolvedPage)
+      assertTrue(p1.hasMore)
+      assertEquals(
+        listOf("/abss/duty-calls", "/abss/anthology-1", "/abss/emperors-finest"),
+        p1.books.map { it.providerId },
+      )
+      assertTrue("Expected HEAD warmup first, got $requests", requests.first().startsWith("HEAD /"))
+
+      // Page 2 returns Not Found -> auto-skips to Page 3 and reports resolvedPage = 3.
+      val p2 = client.searchPage("Ciaphas Cain", page = 2).getOrThrow()
+      assertEquals(3, p2.resolvedPage)
+      assertFalse(p2.hasMore)
+      assertEquals(listOf("/abss/greater-good"), p2.books.map { it.providerId })
+    } finally {
+      server.stop(0)
+      transport.dispatcher.executorService.shutdownNow()
+      transport.connectionPool.evictAll()
+    }
+  }
+
+  @Test
+  fun testSearchPage_RetriesOnceOnSessionRotationAndBroadensSparseMultiWordQueries() = runBlocking {
+    val rotationCount = java.util.concurrent.atomic.AtomicInteger(0)
+    val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+    server.createContext("/") { exchange ->
+      val pathAndQuery = exchange.requestURI.rawPath + (exchange.requestURI.rawQuery?.let { "?$it" } ?: "")
+      val cookie = exchange.requestHeaders.getFirst("Cookie").orEmpty()
+
+      val body = when {
+        exchange.requestMethod == "HEAD" -> {
+          exchange.responseHeaders.add("Set-Cookie", "PHPSESSID=old_sess; path=/")
+          ""
+        }
+        pathAndQuery == "/?s=ciaphas+cain+anthology&cat=undefined%2Cundefined" && cookie.contains("PHPSESSID=old_sess") -> {
+          rotationCount.incrementAndGet()
+          exchange.responseHeaders.add("Set-Cookie", "PHPSESSID=rotated_sess; path=/")
+          "<html><body><h3>Not Found</h3></body></html>"
+        }
+        pathAndQuery == "/?s=ciaphas+cain+anthology&cat=undefined%2Cundefined" && cookie.contains("PHPSESSID=rotated_sess") -> {
+          rotationCount.incrementAndGet()
+          "<html><body><h3>Not Found</h3></body></html>"
+        }
+        pathAndQuery == "/?s=ciaphas+cain&cat=undefined%2Cundefined" && cookie.contains("PHPSESSID=rotated_sess") -> {
+          """
+          ${abbPostHtml("anthology-1", "Ciaphas Cain: The Anthology - Sandy Mitchell", "Warhammer 40k")}
+          ${abbPostHtml("vainglorious", "Ciaphas Cain - Vainglorious - Sandy Mitchell", "Warhammer 40k")}
+          """.trimIndent()
+        }
+        else -> "<html></html>"
+      }
+      val bytes = body.toByteArray(Charsets.UTF_8)
+      if (exchange.requestMethod == "HEAD") {
+        exchange.sendResponseHeaders(200, -1)
+      } else {
+        exchange.sendResponseHeaders(200, bytes.size.toLong())
+        exchange.responseBody.use { it.write(bytes) }
+      }
+      exchange.close()
+    }
+    server.start()
+    val transport = OkHttpClient.Builder().build()
+
+    try {
+      val baseUrl = "http://127.0.0.1:${server.address.port}"
+      val client = AudioBookBayClient(baseUrl, transport, politeDelayMs = 0L)
+      val page = client.searchPage("Ciaphas Cain anthology", page = 1).getOrThrow()
+      assertEquals("Expected automatic retry after server rotated PHPSESSID", 2, rotationCount.get())
+      assertTrue(page.books.any { it.providerId == "/abss/anthology-1" })
+      assertTrue(page.books.any { it.providerId == "/abss/vainglorious" })
+    } finally {
+      server.stop(0)
+      transport.dispatcher.executorService.shutdownNow()
+      transport.connectionPool.evictAll()
+    }
   }
 }

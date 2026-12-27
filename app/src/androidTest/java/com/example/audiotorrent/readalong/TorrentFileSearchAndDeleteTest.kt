@@ -12,6 +12,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.example.audiotorrent.data.AudioFile
+import com.example.audiotorrent.data.FileSortOrder
 import com.example.audiotorrent.data.TorrentDatabase
 import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.audiobookbay.AudioBookDetail
@@ -232,7 +233,7 @@ class TorrentFileSearchAndDeleteTest {
   }
 
   @Test
-  fun mixedTorrentShowsTypeChipsDefaultsToAllAndKeepsAudioOnlyPlaybackQueue() {
+  fun mixedTorrentShowsTypeChipsDefaultsToAudioAndKeepsAudioOnlyPlaybackQueue() {
     val mixedFiles = listOf(
       AudioFile(0, "Book/01 - Opening.mp3", "01 - Opening.mp3", 100_000L, 100_000L, isAudio = true),
       AudioFile(1, "Book/02 - Finale.mp3", "02 - Finale.mp3", 100_000L, 0L, isAudio = true),
@@ -266,12 +267,17 @@ class TorrentFileSearchAndDeleteTest {
       }
     }
 
-    // Defaults to All showing both audio and non-audio files.
-    compose.onNodeWithText("Files (5)").assertIsDisplayed()
+    // Defaults to Audio showing only audio files until user switches to All or Other.
+    compose.onNodeWithText("Audio files (2)").assertIsDisplayed()
     compose.onNodeWithTag("file-type-filter-ALL").assertIsDisplayed()
     compose.onNodeWithTag("file-type-filter-AUDIO").assertIsDisplayed()
     compose.onNodeWithTag("file-type-filter-OTHER").assertIsDisplayed()
     compose.onNodeWithTag("torrent-file-row-0").assertIsDisplayed()
+    compose.onNodeWithTag("torrent-other-file-row-2").assertDoesNotExist()
+
+    // Switching to All reveals non-audio files alongside audio files.
+    compose.onNodeWithTag("file-type-filter-ALL").performClick()
+    compose.onNodeWithText("Files (5)").assertIsDisplayed()
     compose.onNodeWithTag("torrent-other-file-row-2").assertIsDisplayed()
 
     // Playing audio from All still passes strictly audio tracks to ExoPlayer.
@@ -290,6 +296,46 @@ class TorrentFileSearchAndDeleteTest {
     compose.onNodeWithTag("torrent-file-search").performTextInput("epub")
     compose.onNodeWithText("Files (1 of 5)").assertIsDisplayed()
     compose.onNodeWithTag("torrent-other-file-row-3").assertIsDisplayed()
+  }
+
+  @Test
+  fun torrentDetailRespectsInitialSortOrderAndReportsSortChanges() {
+    val files = listOf(
+      AudioFile(0, "Book/Book - 28.mp3", "Book - 28.mp3", 100_000L, 0L, isAudio = true),
+      AudioFile(1, "Book/Book - 01.mp3", "Book - 01.mp3", 100_000L, 0L, isAudio = true),
+    )
+    val torrent = sampleTorrent().copy(files = files)
+    var savedOrder: FileSortOrder? = null
+    var playedQueueIndices: List<Int> = emptyList()
+
+    compose.setContent {
+      MaterialTheme {
+        TorrentDetailContent(
+          infoHash = torrent.infoHash,
+          torrent = torrent,
+          activePlaybackHash = null,
+          activePlaybackFileIndex = -1,
+          preparingFileIndex = null,
+          deletingFileIndices = emptySet(),
+          errorMessage = null,
+          onDismissError = {},
+          onBack = {},
+          onToggleBookDownload = {},
+          onToggleFileDownload = { _, _ -> },
+          onPlayFile = { _, queue -> playedQueueIndices = queue.map { it.index } },
+          onDeleteLocalFiles = {},
+          onRemoveBook = {},
+          initialSortOrder = FileSortOrder.NATURAL_PATH,
+          onSortOrderChanged = { savedOrder = it },
+        )
+      }
+    }
+
+    compose.onNodeWithContentDescription("Play Book - 01.mp3").performClick()
+    assertEquals(listOf(1, 0), playedQueueIndices)
+
+    compose.onNodeWithTag("file-sort-TORRENT_ORDER").performClick()
+    assertEquals(FileSortOrder.TORRENT_ORDER, savedOrder)
   }
 
   @Test

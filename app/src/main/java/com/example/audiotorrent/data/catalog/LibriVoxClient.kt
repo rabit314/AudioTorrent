@@ -23,19 +23,23 @@ class LibriVoxClient(private val http: PublicCatalogHttp = PublicCatalogHttp(set
 
   suspend fun page(query: String, page: Int): AudioCatalogPage = withContext(Dispatchers.IO) {
     supervisorScope {
+      val cleanQuery = query.trim().trim('"', '\u201C', '\u201D').trim()
       suspend fun result(field: String, term: String): Result<AudioCatalogPage> = try { Result.success(feed(term, page, field)) }
         catch (error: CancellationException) { throw error }
         catch (error: Exception) { Result.failure(error) }
-      val title = async { result("title", query) }
-      val author: Deferred<Result<AudioCatalogPage>>? = if (query.isNotBlank()) async { result("author", authorQuery(query)) } else null
-      val results = listOfNotNull(title.await(), author?.await())
+      val title = async { result("title", cleanQuery) }
+      val author: Deferred<Result<AudioCatalogPage>>? = if (cleanQuery.isNotBlank()) async { result("author", authorQuery(cleanQuery)) } else null
+      val articleStripped = stripLeadingArticle(cleanQuery)
+      val altTitle: Deferred<Result<AudioCatalogPage>>? =
+        if (articleStripped != null) async { result("title", articleStripped) } else null
+      val results = listOfNotNull(title.await(), altTitle?.await(), author?.await())
       coroutineContext.ensureActive()
       val raw = results.flatMap { it.getOrNull()?.books.orEmpty() }
-      var books = raw.distinctBy { it.providerId }.filter { matches(it, query) }
+      var books = raw.distinctBy { it.providerId }.filter { matches(it, cleanQuery) }
       var more = results.any { it.getOrNull()?.hasMore == true }
       var fallbackResults: List<Result<AudioCatalogPage>> = emptyList()
-      if (books.isEmpty() && query.trim().contains(' ')) {
-        val fallbackTokens = words(query)
+      if (books.size < 3 && cleanQuery.contains(' ')) {
+        val fallbackTokens = words(cleanQuery)
           .filter { it.length >= 2 && it !in STOPWORDS }
           .sortedByDescending { it.length }
           .take(2)
@@ -47,8 +51,8 @@ class LibriVoxClient(private val http: PublicCatalogHttp = PublicCatalogHttp(set
             )
           }.map { it.await() }
           coroutineContext.ensureActive()
-          val broadBooks = fallbackResults.flatMap { it.getOrNull()?.books.orEmpty() }
-          books = broadBooks.distinctBy { it.providerId }.filter { matches(it, query) }
+          val broadBooks = (raw + fallbackResults.flatMap { it.getOrNull()?.books.orEmpty() })
+          books = broadBooks.distinctBy { it.providerId }.filter { matches(it, cleanQuery) }
           more = more || fallbackResults.any { it.getOrNull()?.hasMore == true }
         }
       }
@@ -58,10 +62,16 @@ class LibriVoxClient(private val http: PublicCatalogHttp = PublicCatalogHttp(set
   }
 
   private suspend fun feed(query: String, page: Int, field: String): AudioCatalogPage {
+    val trimmed = query.trim()
+    val paramValue = if (field == "title" && trimmed.isNotBlank() && !trimmed.startsWith("^")) {
+      "^$trimmed"
+    } else {
+      trimmed
+    }
     val url = "$BASE/audiobooks/".toHttpUrl().newBuilder().addQueryParameter("format", "json")
       .addQueryParameter("coverart", "1").addQueryParameter("limit", PAGE_SIZE.toString())
       .addQueryParameter("offset", ((page - 1).coerceAtLeast(0) * PAGE_SIZE).toString())
-      .addQueryParameter("sort_order", "asc").apply { if (query.isNotBlank()) addQueryParameter(field, query.trim()) }.build()
+      .addQueryParameter("sort_order", "asc").apply { if (paramValue.isNotBlank()) addQueryParameter(field, paramValue) }.build()
     return try { parsePage(http.textAsync(url.toString())) }
     catch (error: CatalogHttpException) { if (error.status == 404) AudioCatalogPage(emptyList(), false) else throw error }
   }
@@ -112,6 +122,12 @@ class LibriVoxClient(private val http: PublicCatalogHttp = PublicCatalogHttp(set
       }.map { "https://$it${directory.substringBeforeLast('/')}/" }
     }
     private val STOPWORDS = setOf("the", "and", "for", "with", "from", "into", "that", "this", "of", "in", "to", "by", "on", "at", "an", "or")
+    private val LEADING_ARTICLE_REGEX = Regex("^(?:the|a|an)\\s+", RegexOption.IGNORE_CASE)
+    internal fun stripLeadingArticle(query: String): String? {
+      val trimmed = query.trim()
+      val stripped = LEADING_ARTICLE_REGEX.replaceFirst(trimmed, "").trim()
+      return stripped.takeIf { it.length >= 3 && !it.equals(trimmed, ignoreCase = true) }
+    }
     private fun rawWords(value: String): List<String> =
       value.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter(String::isNotBlank)
     private fun words(value: String): Set<String> = rawWords(value).toSet()

@@ -843,6 +843,39 @@ class TorrentDatabase(context: Context, databaseName: String = DATABASE_NAME) :
 
   fun getLatestPlayedBook(): ListeningHistoryItem? = getListeningHistory(1).firstOrNull()
 
+  /**
+   * Returns per-book `lastPlayedAt` (from real playback commits where `updated_at > 0`, ignoring
+   * manual `preserveOrder` marks) and `addedAt` timestamps for sorting "My Audiobooks".
+   */
+  fun getBookSortTimestamps(): Map<String, BookSortTimestamps> {
+    val map = HashMap<String, BookSortTimestamps>()
+    try {
+      val query = """
+        SELECT t.info_hash,
+               COALESCE(p.max_updated, 0) AS last_played_at,
+               t.added_at
+        FROM torrents t
+        LEFT JOIN (
+          SELECT info_hash, MAX(updated_at) AS max_updated
+          FROM playback_state
+          WHERE updated_at > 0
+          GROUP BY info_hash
+        ) p ON p.info_hash = t.info_hash
+      """.trimIndent()
+      readableDatabase.rawQuery(query, null).use { cursor ->
+        while (cursor.moveToNext()) {
+          val hash = cursor.getString(0)
+          val lastPlayedAt = cursor.getLong(1)
+          val addedAt = cursor.getLong(2)
+          map[hash] = BookSortTimestamps(lastPlayedAt = lastPlayedAt, addedAt = addedAt)
+        }
+      }
+    } catch (t: Throwable) {
+      Log.e(TAG, "Error loading book sort timestamps", t)
+    }
+    return map
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Full Chapter-Level Listening History & Date Grouping
   // ---------------------------------------------------------------------------------------------

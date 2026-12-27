@@ -115,10 +115,11 @@ class HdAudiobooksClient(
     fun buildPageUrl(baseUrl: String, query: String, page: Int): String {
       val cleanBase = baseUrl.trimEnd('/')
       val safePage = page.coerceAtLeast(1)
-      return if (query.isBlank()) {
+      val cleanQuery = query.trim().trim('"', '\u201C', '\u201D').trim()
+      return if (cleanQuery.isBlank()) {
         if (safePage <= 1) "$cleanBase/" else "$cleanBase/page/$safePage/"
       } else {
-        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        val encoded = URLEncoder.encode(cleanQuery, "UTF-8")
         if (safePage <= 1) "$cleanBase/?s=$encoded" else "$cleanBase/page/$safePage/?s=$encoded"
       }
     }

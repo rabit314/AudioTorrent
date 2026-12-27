@@ -19,6 +19,13 @@ class BookCatalogMetadata(context: Context) {
   fun setScriptModeEnabled(hash: String, enabled: Boolean) {
     preferences.edit().putBoolean("$hash:scriptMode", enabled).apply()
   }
+  fun fileSortOrder(hash: String): FileSortOrder =
+    preferences.getString("$hash:sortOrder", null)
+      ?.let { runCatching { FileSortOrder.valueOf(it) }.getOrNull() }
+      ?: FileSortOrder.TORRENT_ORDER
+  fun saveFileSortOrder(hash: String, order: FileSortOrder) {
+    preferences.edit().putString("$hash:sortOrder", order.name).apply()
+  }
   fun book(hash: String): CatalogBook? = preferences.getString("$hash:book", null)?.let { json ->
     books[hash]?.takeIf { it.first == json }?.let { return it.second }
     runCatching {
@@ -43,6 +50,6 @@ class BookCatalogMetadata(context: Context) {
   }
   fun remove(hash: String) {
     books.remove(hash)
-    preferences.edit().remove(hash).remove("$hash:book").remove("$hash:speed").remove("$hash:scriptMode").apply()
+    preferences.edit().remove(hash).remove("$hash:book").remove("$hash:speed").remove("$hash:scriptMode").remove("$hash:sortOrder").apply()
   }
 }

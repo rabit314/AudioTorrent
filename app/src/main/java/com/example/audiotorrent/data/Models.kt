@@ -568,3 +568,41 @@ fun filterPreviewFiles(files: List<PreviewFile>, rawQuery: String): List<Preview
     }
   }
 }
+
+/** Per-book sort order for files inside a torrent detail view and playback queue. */
+enum class FileSortOrder {
+  TORRENT_ORDER,
+  NATURAL_PATH,
+  SIZE_DESC,
+}
+
+/** Sorts a list of torrent files according to [order]. */
+fun List<AudioFile>.sortedByOrder(order: FileSortOrder): List<AudioFile> = when (order) {
+  FileSortOrder.TORRENT_ORDER -> this
+  FileSortOrder.NATURAL_PATH -> sortedWith(NATURAL_PATH_COMPARATOR)
+  FileSortOrder.SIZE_DESC -> sortedByDescending { it.size }
+}
+
+/** Persisted recency timestamps used to sort the "My Audiobooks" library list. */
+data class BookSortTimestamps(
+  val lastPlayedAt: Long = 0L,
+  val addedAt: Long = 0L,
+)
+
+/**
+ * Sorts library books with the currently active / most recently played book on top:
+ * 1. Currently loaded book in the player ([activeInfoHash]), if present.
+ * 2. Played books (`lastPlayedAt > 0`), newest played first (`lastPlayedAt DESC`).
+ * 3. Unplayed books, most recently added first (`addedAt DESC`), then case-insensitive title.
+ */
+fun sortLibraryBooks(
+  books: List<TorrentUi>,
+  timestamps: Map<String, BookSortTimestamps>,
+  activeInfoHash: String? = null,
+): List<TorrentUi> = books.sortedWith(
+  compareByDescending<TorrentUi> { it.infoHash == activeInfoHash }
+    .thenByDescending { (timestamps[it.infoHash]?.lastPlayedAt ?: 0L) > 0L }
+    .thenByDescending { timestamps[it.infoHash]?.lastPlayedAt ?: 0L }
+    .thenByDescending { timestamps[it.infoHash]?.addedAt ?: 0L }
+    .thenBy { it.name.lowercase() }
+)

@@ -89,11 +89,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.audiotorrent.AppContainer
 import com.example.audiotorrent.data.AudioFile
+import com.example.audiotorrent.data.FileSortOrder
 import com.example.audiotorrent.data.NATURAL_PATH_COMPARATOR
 import com.example.audiotorrent.data.ReadAlongAttachScope
 import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.filterTorrentFiles
 import com.example.audiotorrent.data.resolveReadAlongAttachScope
+import com.example.audiotorrent.data.sortedByOrder
 import com.example.audiotorrent.playback.QueueTrack
 import com.example.audiotorrent.ui.formatBytes
 import com.example.audiotorrent.ui.formatDuration
@@ -226,6 +228,10 @@ fun TorrentScreen(
     }
   }
 
+  val initialSortOrder = remember(container, infoHash) {
+    container.catalogMetadata.fileSortOrder(infoHash)
+  }
+
   TorrentDetailContent(
     infoHash = infoHash,
     torrent = torrent,
@@ -236,6 +242,13 @@ fun TorrentScreen(
     errorMessage = error,
     onDismissError = { error = null },
     onBack = onBack,
+    initialSortOrder = initialSortOrder,
+    onSortOrderChanged = { newOrder ->
+      container.catalogMetadata.saveFileSortOrder(infoHash, newOrder)
+      torrent?.let { current ->
+        container.playback.updateQueueOrder(infoHash, container.buildAudioQueue(current, newOrder))
+      }
+    },
     onToggleBookDownload = { wanted -> container.setBookDownloadWanted(infoHash, wanted) },
     onToggleFileDownload = { fileIndex, wanted ->
       if (!wanted && pendingOpenFileIndex == fileIndex) {
@@ -467,6 +480,8 @@ internal fun TorrentDetailContent(
   statusMessage: String? = null,
   onDismissStatus: () -> Unit = {},
   attachingReadAlong: Boolean = false,
+  initialSortOrder: FileSortOrder = FileSortOrder.TORRENT_ORDER,
+  onSortOrderChanged: (FileSortOrder) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val focusManager = LocalFocusManager.current
@@ -475,27 +490,17 @@ internal fun TorrentDetailContent(
   var pendingDeleteFile by remember(infoHash) { mutableStateOf<AudioFile?>(null) }
   var pendingPlayedActionFile by remember(infoHash) { mutableStateOf<AudioFile?>(null) }
   var showClearAllOfflineDialog by remember(infoHash) { mutableStateOf(false) }
-  var sortOrder by remember(infoHash) { mutableStateOf(FileSortOrder.TORRENT_ORDER) }
-  var typeFilter by rememberSaveable(infoHash) { mutableStateOf(FileTypeFilter.ALL) }
+  var sortOrder by remember(infoHash, initialSortOrder) { mutableStateOf(initialSortOrder) }
+  var typeFilter by rememberSaveable(infoHash) { mutableStateOf(FileTypeFilter.AUDIO) }
   var playedFilter by rememberSaveable(infoHash) { mutableStateOf(FilePlayedFilter.ALL) }
   var fileQuery by rememberSaveable(infoHash) { mutableStateOf("") }
 
   val sortedAudioFiles = remember(torrent?.audioFiles, sortOrder) {
-    val list = torrent?.audioFiles ?: emptyList()
-    when (sortOrder) {
-      FileSortOrder.TORRENT_ORDER -> list
-      FileSortOrder.NATURAL_PATH -> list.sortedWith(NATURAL_PATH_COMPARATOR)
-      FileSortOrder.SIZE_DESC -> list.sortedByDescending { it.size }
-    }
+    (torrent?.audioFiles ?: emptyList()).sortedByOrder(sortOrder)
   }
 
   val sortedOtherFiles = remember(torrent?.nonAudioFiles, sortOrder) {
-    val list = torrent?.nonAudioFiles ?: emptyList()
-    when (sortOrder) {
-      FileSortOrder.TORRENT_ORDER -> list
-      FileSortOrder.NATURAL_PATH -> list.sortedWith(NATURAL_PATH_COMPARATOR)
-      FileSortOrder.SIZE_DESC -> list.sortedByDescending { it.size }
-    }
+    (torrent?.nonAudioFiles ?: emptyList()).sortedByOrder(sortOrder)
   }
 
   val allSortedFiles = remember(torrent?.files, torrent?.catalogBook, sortedAudioFiles, sortedOtherFiles, sortOrder) {
@@ -856,13 +861,25 @@ internal fun TorrentDetailContent(
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
               FilterChip(
                 selected = sortOrder == FileSortOrder.TORRENT_ORDER,
-                onClick = { sortOrder = FileSortOrder.TORRENT_ORDER },
+                onClick = {
+                  if (sortOrder != FileSortOrder.TORRENT_ORDER) {
+                    sortOrder = FileSortOrder.TORRENT_ORDER
+                    onSortOrderChanged(FileSortOrder.TORRENT_ORDER)
+                  }
+                },
                 label = { Text(if (torrent.catalogBook != null) "Chapter Order" else "Torrent Order") },
+                modifier = Modifier.testTag("file-sort-TORRENT_ORDER"),
               )
               FilterChip(
                 selected = sortOrder == FileSortOrder.NATURAL_PATH,
-                onClick = { sortOrder = FileSortOrder.NATURAL_PATH },
+                onClick = {
+                  if (sortOrder != FileSortOrder.NATURAL_PATH) {
+                    sortOrder = FileSortOrder.NATURAL_PATH
+                    onSortOrderChanged(FileSortOrder.NATURAL_PATH)
+                  }
+                },
                 label = { Text("Path / Name") },
+                modifier = Modifier.testTag("file-sort-NATURAL_PATH"),
               )
             }
           }
@@ -1625,12 +1642,6 @@ enum class FileTypeFilter {
   ALL,
   AUDIO,
   OTHER,
-}
-
-enum class FileSortOrder {
-  TORRENT_ORDER,
-  NATURAL_PATH,
-  SIZE_DESC,
 }
 
 enum class FilePlayedFilter {

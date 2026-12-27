@@ -1,7 +1,12 @@
 package com.example.audiotorrent
 
 import com.example.audiotorrent.data.AudioFile
+import com.example.audiotorrent.data.BookSortTimestamps
+import com.example.audiotorrent.data.FileSortOrder
+import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.isAudioFile
+import com.example.audiotorrent.data.sortLibraryBooks
+import com.example.audiotorrent.data.sortedByOrder
 import com.example.audiotorrent.playback.QueueTrack
 import com.example.audiotorrent.ui.formatBytes
 import com.example.audiotorrent.ui.formatDuration
@@ -101,5 +106,67 @@ class AudioModelAndFormatTest {
     currentIndex++
     assertFalse(hasNext())
     assertTrue(hasPrevious())
+  }
+
+  private fun libraryBook(hash: String, name: String) = TorrentUi(
+    infoHash = hash,
+    name = name,
+    state = "Finished",
+    progress = 1f,
+    downloadRate = 0L,
+    uploadRate = 0L,
+    peers = 0,
+    seeds = 0,
+    totalBytes = 100L,
+    doneBytes = 100L,
+    hasMetadata = true,
+    files = emptyList(),
+  )
+
+  @Test
+  fun sortLibraryBooks_placesActiveAndLastPlayedOnTopThenAddedDescThenAlphabetical() {
+    val books = listOf(
+      libraryBook("ramses", "Christian Jacq - Ramses Series"),
+      libraryBook("helsreach", "Helsreach.m4b"),
+      libraryBook("horus", "Horus Heresy"),
+      libraryBook("money", "Psychology of Money"),
+      libraryBook("infinite", "The Infinite and the Divine"),
+      libraryBook("alpha", "A New Unplayed Book"),
+    )
+    val timestamps = mapOf(
+      "ramses" to BookSortTimestamps(lastPlayedAt = 0L, addedAt = 1_000L), // manual mark-played (0L) must not hijack
+      "helsreach" to BookSortTimestamps(lastPlayedAt = 5_000L, addedAt = 2_000L),
+      "horus" to BookSortTimestamps(lastPlayedAt = 9_000L, addedAt = 500L),
+      "money" to BookSortTimestamps(lastPlayedAt = 0L, addedAt = 8_000L), // newer unplayed
+      "infinite" to BookSortTimestamps(lastPlayedAt = 0L, addedAt = 3_000L), // active before first DB save
+      "alpha" to BookSortTimestamps(lastPlayedAt = 0L, addedAt = 1_000L), // same addedAt as ramses -> A-Z tie-breaker
+    )
+
+    val sorted = sortLibraryBooks(books, timestamps, activeInfoHash = "infinite")
+    assertEquals(
+      listOf("infinite", "horus", "helsreach", "money", "alpha", "ramses"),
+      sorted.map { it.infoHash },
+    )
+
+    // Without an active override, played books still order strictly by lastPlayedAt DESC.
+    val idleSorted = sortLibraryBooks(books, timestamps, activeInfoHash = null)
+    assertEquals(
+      listOf("horus", "helsreach", "money", "infinite", "alpha", "ramses"),
+      idleSorted.map { it.infoHash },
+    )
+  }
+
+  @Test
+  fun audioFilesSortedByOrder_alignsOutOfOrderTorrentIndicesIntoNaturalPathOrder() {
+    val files = listOf(
+      AudioFile(0, "The Infinite and the Divine/The Infinite and the Divine - 28.mp3", "The Infinite and the Divine - 28.mp3", 10L, 0L, true),
+      AudioFile(1, "The Infinite and the Divine/The Infinite and the Divine - 13.mp3", "The Infinite and the Divine - 13.mp3", 10L, 0L, true),
+      AudioFile(2, "The Infinite and the Divine/The Infinite and the Divine - 01.mp3", "The Infinite and the Divine - 01.mp3", 10L, 0L, true),
+      AudioFile(13, "The Infinite and the Divine/The Infinite and the Divine - 02.mp3", "The Infinite and the Divine - 02.mp3", 10L, 0L, true),
+      AudioFile(28, "The Infinite and the Divine/The Infinite and the Divine - 03.mp3", "The Infinite and the Divine - 03.mp3", 10L, 0L, true),
+    )
+
+    assertEquals(listOf(0, 1, 2, 13, 28), files.sortedByOrder(FileSortOrder.TORRENT_ORDER).map { it.index })
+    assertEquals(listOf(2, 13, 28, 1, 0), files.sortedByOrder(FileSortOrder.NATURAL_PATH).map { it.index })
   }
 }

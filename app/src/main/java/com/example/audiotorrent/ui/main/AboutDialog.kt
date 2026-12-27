@@ -68,8 +68,19 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.7.2 (Build 16)",
+    subtitle = "Current · Maximum Search Recall, Last-Played Library & Persistent Sort",
+    highlights = listOf(
+      "Fixed AudiobookBay search silently dropping newer 2023–2026 uploads by warming and refreshing PHPSESSID sessions, sending the browser-matching search parameter, sanitizing quotes/punctuation, auto-skipping empty server pagination holes, merging complementary fallback matches, and broadening sparse 3+ word queries.",
+      "Upgraded LibriVox title search to prefix matching (^title) with leading-article and low-recall fallbacks so multi-edition and subtitled classics like Frankenstein, Dracula, and Pride and Prejudice return all recordings.",
+      "Sorted My Audiobooks with the currently playing / most recently played book always on top (followed by played books by recency, then newest added).",
+      "Persisted each torrent's Torrent Order vs Path / Name sort choice across Player navigation, app restarts, and the player's Next/Previous/autoplay queue.",
+      "Defaulted mixed torrents with both audio and other files to the Audio filter tab (while non-audio-only torrents still display their files automatically).",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.7.1 (Build 15)",
-    subtitle = "Current · Read-Along Sync Reliability & Full-Passage Re-Sync",
+    subtitle = "Dec 25, 2026 · Read-Along Sync Reliability & Full-Passage Re-Sync",
     highlights = listOf(
       "Switched Read-Along background lookahead to the same balanced ~12.5s pure-acoustic Whisper chunking used by playhead sync (keeping audio_ctx=768 and zero prompt-echo risk), eliminating long 23s greedy lookahead dropouts.",
       "Upgraded chunk seam merging to overlap-anchored word splicing so words spoken near the 11.5s half-window seam are never silently dropped or duplicated.",
