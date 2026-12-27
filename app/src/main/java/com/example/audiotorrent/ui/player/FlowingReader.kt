@@ -58,6 +58,25 @@ import kotlinx.coroutines.flow.first
 import java.io.File
 import kotlin.math.roundToInt
 
+internal fun readerLayoutMetricsKey(
+  viewportWidth: Int,
+  textSize: Int,
+  fontScale: Float,
+  density: Float,
+  fontFamily: FontFamily,
+  lineSpacingExtraSp: Int,
+): String = "$viewportWidth:$textSize:$fontScale:$density:${fontFamily == FontFamily.Serif}:$lineSpacingExtraSp"
+
+internal fun computeIntraLineFraction(scrollOffsetPx: Float, lineTop: Float, lineBottom: Float): Float {
+  val lineHeight = (lineBottom - lineTop).coerceAtLeast(1f)
+  return ((scrollOffsetPx - lineTop) / lineHeight).coerceIn(0f, 0.999f)
+}
+
+internal fun computeRestoredLineScrollOffset(lineTop: Float, lineBottom: Float, intraLineFraction: Float): Int {
+  val lineHeight = (lineBottom - lineTop).coerceAtLeast(1f)
+  return (lineTop + intraLineFraction.coerceIn(0f, 0.999f) * lineHeight).roundToInt().coerceAtLeast(0)
+}
+
 @Composable
 internal fun FlowingReader(
   paragraphs: List<ReaderParagraph>, list: LazyListState, textSize: Int,
@@ -80,48 +99,129 @@ internal fun FlowingReader(
   var viewportWidth by remember { mutableIntStateOf(0) }
   var anchorKey by rememberSaveable { mutableStateOf<String?>(null) }
   var anchorCharacter by rememberSaveable { mutableIntStateOf(0) }
+  var anchorIntraLineFraction by rememberSaveable { mutableFloatStateOf(0f) }
+  var anchorIsImage by rememberSaveable { mutableStateOf(false) }
+  var anchorImageFraction by rememberSaveable { mutableFloatStateOf(0f) }
+  var anchorMetrics by rememberSaveable { mutableStateOf<String?>(null) }
   var restoringAnchor by remember { mutableStateOf(false) }
   var expandedImage by remember { mutableStateOf<ReaderImage?>(null) }
   val fontScale = LocalDensity.current.fontScale
   val density = LocalDensity.current.density
-  LaunchedEffect(list, paragraphs, following, visible) {
-    if (following) { anchorKey = null; return@LaunchedEffect }
-    if (!visible) return@LaunchedEffect
-    snapshotFlow {
-      if (restoringAnchor || !list.isScrollInProgress) null else {
-        val paragraph = paragraphs.getOrNull(list.firstVisibleItemIndex)
-        val layout = paragraph?.let { layouts[it.key] }
-        if (layout == null) null else paragraph.key to layout.getLineStart(layout.getLineForVerticalPosition(list.firstVisibleItemScrollOffset.toFloat()))
-      }
-    }.filterNotNull().collect { (key, character) -> anchorKey = key; anchorCharacter = character }
+  val currentMetrics = if (viewportWidth > 0) {
+    readerLayoutMetricsKey(viewportWidth, textSize, fontScale, density, fontFamily, lineSpacingExtraSp)
+  } else null
+
+  fun TextLayoutResult.matchesCurrentMetrics(): Boolean =
+    size.width == viewportWidth &&
+      layoutInput.style.fontSize == textSize.sp &&
+      layoutInput.style.lineHeight == (textSize + lineSpacingExtraSp).sp &&
+      layoutInput.style.fontFamily == fontFamily &&
+      layoutInput.density.fontScale == fontScale &&
+      layoutInput.density.density == density
+
+  fun captureCurrentAnchor(metrics: String) {
+    val index = list.firstVisibleItemIndex
+    val paragraph = paragraphs.getOrNull(index) ?: return
+    val scrollOffset = list.firstVisibleItemScrollOffset
+    if (paragraph.isImage) {
+      val itemHeight = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }?.size ?: 0
+      anchorKey = paragraph.key
+      anchorIsImage = true
+      anchorCharacter = 0
+      anchorIntraLineFraction = 0f
+      anchorImageFraction = if (itemHeight > 0) (scrollOffset.toFloat() / itemHeight.toFloat()).coerceIn(0f, 0.999f) else 0f
+      anchorMetrics = metrics
+    } else {
+      val layout = layouts[paragraph.key]?.takeIf { it.matchesCurrentMetrics() } ?: return
+      val offsetPx = scrollOffset.toFloat()
+      val line = layout.getLineForVerticalPosition(offsetPx)
+      anchorKey = paragraph.key
+      anchorIsImage = false
+      anchorCharacter = layout.getLineStart(line)
+      anchorIntraLineFraction = computeIntraLineFraction(offsetPx, layout.getLineTop(line), layout.getLineBottom(line))
+      anchorImageFraction = 0f
+      anchorMetrics = metrics
+    }
   }
-  LaunchedEffect(paragraphs, viewportWidth, textSize, fontScale, density, visible, following, fontFamily, lineSpacingExtraSp) {
-    if (!visible || following || viewportWidth == 0) return@LaunchedEffect
+
+  LaunchedEffect(list, paragraphs, following, visible, currentMetrics) {
+    if (following) {
+      anchorKey = null
+      anchorMetrics = null
+      return@LaunchedEffect
+    }
+    val metrics = currentMetrics ?: return@LaunchedEffect
+    if (!visible) return@LaunchedEffect
+    var wasScrolling = false
+    snapshotFlow {
+      val index = list.firstVisibleItemIndex
+      val offset = list.firstVisibleItemScrollOffset
+      val paragraph = paragraphs.getOrNull(index)
+      val layoutReady = paragraph != null && (paragraph.isImage || layouts[paragraph.key]?.matchesCurrentMetrics() == true)
+      list.isScrollInProgress to Triple(index, offset, layoutReady)
+    }.collect { (scrolling, _) ->
+      if (restoringAnchor) {
+        wasScrolling = false
+        return@collect
+      }
+      // Never overwrite a saved pre-reflow anchor before reflow restoration completes.
+      val savedMetrics = anchorMetrics
+      if (savedMetrics != null && savedMetrics != metrics) {
+        wasScrolling = false
+        return@collect
+      }
+      if (scrolling || wasScrolling || anchorKey == null) {
+        captureCurrentAnchor(metrics)
+      }
+      wasScrolling = scrolling
+    }
+  }
+  LaunchedEffect(paragraphs, currentMetrics, visible, following) {
+    val metrics = currentMetrics ?: return@LaunchedEffect
+    if (!visible || following) return@LaunchedEffect
     val key = anchorKey ?: return@LaunchedEffect
-    val character = anchorCharacter
+    val savedMetrics = anchorMetrics ?: return@LaunchedEffect
+    // Only restore when layout/typography geometry actually changed (rotation, density, font, spacing).
+    if (savedMetrics == metrics) return@LaunchedEffect
     val index = paragraphs.indexOfFirst { it.key == key }
-    if (index < 0 || paragraphs[index].text.isEmpty()) return@LaunchedEffect
+    if (index < 0) {
+      anchorMetrics = metrics
+      return@LaunchedEffect
+    }
+    val block = paragraphs[index]
     restoringAnchor = true
     try {
-      if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
-      val layout = snapshotFlow { layouts[key]?.takeIf {
-        it.size.width == viewportWidth && it.layoutInput.style.fontSize == textSize.sp &&
-          it.layoutInput.style.lineHeight == (textSize + lineSpacingExtraSp).sp &&
-          it.layoutInput.style.fontFamily == fontFamily &&
-          it.layoutInput.density.fontScale == fontScale && it.layoutInput.density.density == density
-      } }.filterNotNull().first()
-      list.scrollToItem(index, layout.getBoundingBox(character.coerceIn(0, paragraphs[index].text.lastIndex)).top.roundToInt())
-    } finally { restoringAnchor = false }
+      if (block.isImage || anchorIsImage || block.text.isEmpty()) {
+        if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) {
+          list.scrollToItem(index)
+        }
+        val itemHeight = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }?.size ?: 0
+        val targetOffset = if (itemHeight > 0) (anchorImageFraction * itemHeight).roundToInt().coerceAtLeast(0) else 0
+        list.scrollToItem(index, targetOffset)
+      } else {
+        val character = anchorCharacter
+        val intraFraction = anchorIntraLineFraction
+        if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
+        val layout = snapshotFlow { layouts[key]?.takeIf { it.matchesCurrentMetrics() } }.filterNotNull().first()
+        val line = layout.getLineForOffset(character.coerceIn(0, block.text.lastIndex))
+        val targetOffset = computeRestoredLineScrollOffset(
+          lineTop = layout.getLineTop(line),
+          lineBottom = layout.getLineBottom(line),
+          intraLineFraction = intraFraction,
+        )
+        list.scrollToItem(index, targetOffset)
+      }
+      anchorMetrics = metrics
+    } finally {
+      restoringAnchor = false
+    }
   }
   LaunchedEffect(paragraphs, activeId, following, editing, visible, textSize, fontScale, density, viewportWidth, fontFamily, lineSpacingExtraSp) {
     if (!visible || !following || editing || activeId == null) return@LaunchedEffect
     val index = sentenceToParagraphIndex[activeId] ?: return@LaunchedEffect
     val block = paragraphs[index]
     if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
-    val layout = snapshotFlow { layouts[block.key]?.takeIf { it.size.width == viewportWidth && it.layoutInput.style.fontSize == textSize.sp &&
-      it.layoutInput.style.lineHeight == (textSize + lineSpacingExtraSp).sp &&
-      it.layoutInput.style.fontFamily == fontFamily &&
-      it.layoutInput.density.fontScale == fontScale && it.layoutInput.density.density == density } }
+    val layout = snapshotFlow { layouts[block.key]?.takeIf { it.matchesCurrentMetrics() } }
       .filterNotNull().first()
     val range = block.ranges.first { it.sentenceId == activeId }
     val sentenceTop = layout.getBoundingBox(range.start).top
@@ -134,11 +234,25 @@ internal fun FlowingReader(
     if (scrollTargetNonce <= 0L) return@LaunchedEffect
     val index = sentenceToParagraphIndex[targetId] ?: return@LaunchedEffect
     val block = paragraphs[index]
-    if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
-    val layout = snapshotFlow { layouts[block.key] }.filterNotNull().first()
-    val range = block.ranges.firstOrNull { it.sentenceId == targetId }
-    val offset = range?.let { (layout.getBoundingBox(it.start).top - 24f).roundToInt().coerceAtLeast(0) } ?: 0
-    list.scrollToItem(index, offset)
+    restoringAnchor = true
+    try {
+      if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
+      val layout = snapshotFlow { layouts[block.key] }.filterNotNull().first()
+      val range = block.ranges.firstOrNull { it.sentenceId == targetId }
+      val offset = range?.let { (layout.getBoundingBox(it.start).top - 24f).roundToInt().coerceAtLeast(0) } ?: 0
+      list.scrollToItem(index, offset)
+      currentMetrics?.let { metrics ->
+        anchorKey = block.key
+        anchorIsImage = false
+        val line = layout.getLineForVerticalPosition(offset.toFloat())
+        anchorCharacter = layout.getLineStart(line)
+        anchorIntraLineFraction = computeIntraLineFraction(offset.toFloat(), layout.getLineTop(line), layout.getLineBottom(line))
+        anchorImageFraction = 0f
+        anchorMetrics = metrics
+      }
+    } finally {
+      restoringAnchor = false
+    }
   }
   LazyColumn(state = list, modifier = modifier.onSizeChanged { viewportWidth = it.width }.testTag("readalong-lines"),
     contentPadding = PaddingValues(top = 4.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -175,7 +289,8 @@ private fun ReaderInlineImage(
   onClick: () -> Unit,
 ) {
   val file = remember(image.filePath) { File(image.filePath) }
-  if (!file.isFile) return
+  val exists = remember(image.filePath) { file.isFile }
+  if (!exists) return
   val ratio = remember(image.width, image.height) {
     if (image.width > 0 && image.height > 0) {
       (image.width.toFloat() / image.height.toFloat()).coerceIn(0.6f, 2.8f)
@@ -188,10 +303,17 @@ private fun ReaderInlineImage(
       .testTag("reader-image-${image.id}"),
     horizontalAlignment = Alignment.CenterHorizontally,
   ) {
-    val imageModifier = Modifier
-      .fillMaxWidth()
-      .let { mod -> if (ratio != null) mod.aspectRatio(ratio) else mod.heightIn(min = 100.dp, max = 340.dp) }
-      .heightIn(min = 80.dp, max = 360.dp)
+    val imageModifier = (
+      if (ratio != null) {
+        Modifier
+          .heightIn(min = 80.dp, max = 360.dp)
+          .aspectRatio(ratio, matchHeightConstraintsFirst = false)
+      } else {
+        Modifier
+          .fillMaxWidth()
+          .height(220.dp)
+      }
+      )
       .clip(RoundedCornerShape(12.dp))
       .background(palette.chipContainer.copy(alpha = 0.35f))
       .border(0.75.dp, palette.mutedText.copy(alpha = 0.22f), RoundedCornerShape(12.dp))

@@ -1,11 +1,16 @@
 package com.example.audiotorrent
 
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.unit.Velocity
 import com.example.audiotorrent.data.AudioFile
 import com.example.audiotorrent.data.NATURAL_PATH_COMPARATOR
 import com.example.audiotorrent.data.PreviewFile
 import com.example.audiotorrent.data.TorrentPreview
 import com.example.audiotorrent.data.filterPreviewFiles
 import com.example.audiotorrent.data.filterTorrentFiles
+import com.example.audiotorrent.ui.common.createBottomSheetListScrollGuard
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -177,5 +182,48 @@ class TorrentPreviewAndProgressTest {
     val p2 = TorrentPreview("T", "h", "Torrent file", null, 10L, emptyList(), torrentBytes = bytesB)
     assertEquals(p1, p2)
     assertEquals(p1.hashCode(), p2.hashCode())
+  }
+
+  @Test
+  fun bottomSheetListScrollGuardBlocksBottomFlingSpilloverWhilePreservingDragStretchAndDismiss() = runTest {
+    val guard = createBottomSheetListScrollGuard()
+
+    // UserInput drags pass through untouched so native bottom stretch ("jelly") and top drag-to-dismiss work
+    assertEquals(
+      Offset.Zero,
+      guard.onPostScroll(consumed = Offset.Zero, available = Offset(0f, -120f), source = NestedScrollSource.UserInput),
+    )
+    assertEquals(
+      Offset.Zero,
+      guard.onPostScroll(consumed = Offset.Zero, available = Offset(0f, 120f), source = NestedScrollSource.UserInput),
+    )
+
+    // Leftover fling (SideEffect) boundary ticks are consumed so they don't jolt the sheet
+    assertEquals(
+      Offset(0f, -80f),
+      guard.onPostScroll(consumed = Offset(0f, -10f), available = Offset(0f, -80f), source = NestedScrollSource.SideEffect),
+    )
+
+    // Upward (negative y) leftover fling velocity at rock bottom is always consumed
+    assertEquals(
+      Velocity(0f, -6500f),
+      guard.onPostFling(consumed = Velocity(0f, -1200f), available = Velocity(0f, -6500f)),
+    )
+    assertEquals(
+      Velocity(0f, -4000f),
+      guard.onPostFling(consumed = Velocity.Zero, available = Velocity(0f, -4000f)),
+    )
+
+    // Downward leftover fling velocity after the list itself scrolled (hitting top item) is consumed
+    assertEquals(
+      Velocity(0f, 3200f),
+      guard.onPostFling(consumed = Velocity(0f, 900f), available = Velocity(0f, 3200f)),
+    )
+
+    // Pure top-of-list downward drag-to-dismiss fling (consumed.y == 0) passes through untouched
+    assertEquals(
+      Velocity.Zero,
+      guard.onPostFling(consumed = Velocity.Zero, available = Velocity(0f, 2800f)),
+    )
   }
 }

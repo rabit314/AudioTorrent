@@ -71,7 +71,9 @@ fun PlayerLayout(
 ) {
   val pager = rememberPagerState { PlayerContentMode.entries.size }
   val readerState = rememberSaveableStateHolder()
-  val readerVisible = pager.settledPage == PlayerContentMode.TEXT.ordinal && !pager.isScrollInProgress
+  val readerVisible by remember(pager) {
+    derivedStateOf { pager.settledPage == PlayerContentMode.TEXT.ordinal }
+  }
   val appBarHeight = 48.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
   Scaffold(modifier = modifier.safeDrawingPadding(), topBar = {
     TopAppBar(title = {

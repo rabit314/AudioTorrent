@@ -68,8 +68,18 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.7.3 (Build 17)",
+    subtitle = "Current · Smooth Reader & Bottom-Sheet Scroll Stability",
+    highlights = listOf(
+      "Fixed Read-Along EPUB reader scroll snap-back on both plain text (subtle line-top self-adjustment on finger lift) and embedded images (trapping/teleporting back to earlier text when scrolling across covers, banners, and title pages).",
+      "Stopped HorizontalPager nested post-fling pulses from flickering reader visibility, Keep Screen On, and anchor restoration during normal vertical scrolling, while preserving reading position across rotation, font, and spacing changes (including for embedded images).",
+      "Stabilized inline EPUB/PDF/FB2 image sizing so portrait covers and unknown-dimension illustrations render without oversized framing or async decode height jumps.",
+      "Fixed Inspect Files and Chapters/Bookmarks bottom sheets oscillating into the status bar when flinging into the bottom of long file lists, while keeping natural bottom overscroll and top swipe-to-dismiss.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.7.2 (Build 16)",
-    subtitle = "Current · Maximum Search Recall, Last-Played Library & Persistent Sort",
+    subtitle = "Maximum Search Recall, Last-Played Library & Persistent Sort",
     highlights = listOf(
       "Fixed AudiobookBay search silently dropping newer 2023–2026 uploads by warming and refreshing PHPSESSID sessions, sending the browser-matching search parameter, sanitizing quotes/punctuation, auto-skipping empty server pagination holes, merging complementary fallback matches, and broadening sparse 3+ word queries.",
       "Upgraded LibriVox title search to prefix matching (^title) with leading-article and low-recall fallbacks so multi-edition and subtitled classics like Frankenstein, Dracula, and Pride and Prejudice return all recordings.",

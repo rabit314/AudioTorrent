@@ -1,6 +1,10 @@
 package com.example.audiotorrent
 
+import androidx.compose.ui.text.font.FontFamily
 import com.example.audiotorrent.data.lyrics.*
+import com.example.audiotorrent.ui.player.computeIntraLineFraction
+import com.example.audiotorrent.ui.player.computeRestoredLineScrollOffset
+import com.example.audiotorrent.ui.player.readerLayoutMetricsKey
 import com.example.audiotorrent.ui.player.readerParagraphs
 import org.junit.Assert.*
 import org.junit.Test
@@ -59,5 +63,29 @@ class ReaderParagraphTest {
     val cached = TimedLine(sentence.id, 12_000, 15_000, sentence.text)
     assertEquals(cached.copy(isParagraphStart = true), sentence.withTiming(cached))
     assertEquals(-1L, sentence.withTiming(null).startTimeMs)
+  }
+
+  @Test fun readerLayoutMetricsKeyDetectsEveryGeometryOrTypographyChange() {
+    val base = readerLayoutMetricsKey(1080, 18, 1.0f, 3.0f, FontFamily.SansSerif, 8)
+    assertEquals(base, readerLayoutMetricsKey(1080, 18, 1.0f, 3.0f, FontFamily.SansSerif, 8))
+    assertNotEquals(base, readerLayoutMetricsKey(2160, 18, 1.0f, 3.0f, FontFamily.SansSerif, 8))
+    assertNotEquals(base, readerLayoutMetricsKey(1080, 20, 1.0f, 3.0f, FontFamily.SansSerif, 8))
+    assertNotEquals(base, readerLayoutMetricsKey(1080, 18, 1.2f, 3.0f, FontFamily.SansSerif, 8))
+    assertNotEquals(base, readerLayoutMetricsKey(1080, 18, 1.0f, 2.0f, FontFamily.SansSerif, 8))
+    assertNotEquals(base, readerLayoutMetricsKey(1080, 18, 1.0f, 3.0f, FontFamily.Serif, 8))
+    assertNotEquals(base, readerLayoutMetricsKey(1080, 18, 1.0f, 3.0f, FontFamily.SansSerif, 12))
+  }
+
+  @Test fun intraLineFractionPreservesSubLineOffsetAndClampsSafely() {
+    val frac = computeIntraLineFraction(scrollOffsetPx = 114f, lineTop = 100f, lineBottom = 140f)
+    assertEquals(0.35f, frac, 0.001f)
+    assertEquals(114, computeRestoredLineScrollOffset(lineTop = 100f, lineBottom = 140f, intraLineFraction = frac))
+
+    // Out-of-bounds inputs clamp strictly inside the line without jumping to the next line
+    assertEquals(0f, computeIntraLineFraction(scrollOffsetPx = 80f, lineTop = 100f, lineBottom = 140f), 0.0001f)
+    val clampedMax = computeIntraLineFraction(scrollOffsetPx = 180f, lineTop = 100f, lineBottom = 140f)
+    assertTrue(clampedMax in 0.99f..0.9999f)
+    assertTrue(computeRestoredLineScrollOffset(lineTop = 100f, lineBottom = 140f, intraLineFraction = clampedMax) <= 140)
+    assertEquals(0, computeRestoredLineScrollOffset(lineTop = 0f, lineBottom = 0f, intraLineFraction = -2f))
   }
 }

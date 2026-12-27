@@ -12,11 +12,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audiotorrent.AppContainer
+import com.example.audiotorrent.ui.common.createBottomSheetListScrollGuard
 import com.example.audiotorrent.ui.formatDuration
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -109,9 +111,11 @@ fun PlayerScreen(container: AppContainer, onBack: () -> Unit, modifier: Modifier
   // Chapters & Bookmarks Bottom Sheet
   if (showChaptersSheet) {
     val chaptersSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    val sheetListScrollGuard = remember { createBottomSheetListScrollGuard() }
     ModalBottomSheet(
       onDismissRequest = { showChaptersSheet = false },
       sheetState = chaptersSheetState,
+      contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom) },
     ) {
       Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 32.dp)
@@ -138,7 +142,7 @@ fun PlayerScreen(container: AppContainer, onBack: () -> Unit, modifier: Modifier
             }
           } else {
             LazyColumn(
-              modifier = Modifier.fillMaxWidth().height(360.dp),
+              modifier = Modifier.fillMaxWidth().height(360.dp).nestedScroll(sheetListScrollGuard),
               verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
               itemsIndexed(queueTracks, key = { idx, t -> "${t.infoHash}_${t.fileIndex}_$idx" }) { idx, track ->
@@ -204,7 +208,7 @@ fun PlayerScreen(container: AppContainer, onBack: () -> Unit, modifier: Modifier
             }
           } else {
             LazyColumn(
-              modifier = Modifier.fillMaxWidth().height(340.dp),
+              modifier = Modifier.fillMaxWidth().height(340.dp).nestedScroll(sheetListScrollGuard),
               verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
               items(bookmarks, key = { it.id }) { bm ->
