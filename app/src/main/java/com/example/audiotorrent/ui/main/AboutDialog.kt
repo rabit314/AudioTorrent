@@ -68,8 +68,18 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.8.0 (Build 18)",
+    subtitle = "Current · Randombook Source & Z-Library Search/Download Fixes",
+    highlights = listOf(
+      "Added Randombook (randombook.org, libgen.pw, libgen.xyz) as a fast, zero-CAPTCHA book-text source using its native JSON search API and direct binary downloads.",
+      "Fixed All Sources leaving an empty list with no Z-Library prompt when direct sources fail or return nothing: sources now run concurrently without LibGen stalling Z-Library, bare nginx 403 mirrors rotate cleanly, and clear 'Open Z-Library' / 'Open WeLib' prompts are surfaced automatically.",
+      "Fixed Z-Library's in-app browser opening and immediately closing itself on book detail pages, keeping it interactive until you sign in or tap Download.",
+      "Eliminated premature Z-Library download timeouts (60s read timeout and no 35s streaming cutoff), added automatic fresh /dl/ link retry when cached links expire, remembered verified mirror hosts, preserved all WebView cookies, and made explicit Search taps always run a fresh lookup without needing to close/reopen the tab.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.7.3 (Build 17)",
-    subtitle = "Current · Smooth Reader & Bottom-Sheet Scroll Stability",
+    subtitle = "Smooth Reader & Bottom-Sheet Scroll Stability",
     highlights = listOf(
       "Fixed Read-Along EPUB reader scroll snap-back on both plain text (subtle line-top self-adjustment on finger lift) and embedded images (trapping/teleporting back to earlier text when scrolling across covers, banners, and title pages).",
       "Stopped HorizontalPager nested post-fling pulses from flickering reader visibility, Keep Screen On, and anchor restoration during normal vertical scrolling, while preserving reading position across rotation, font, and spacing changes (including for embedded images).",

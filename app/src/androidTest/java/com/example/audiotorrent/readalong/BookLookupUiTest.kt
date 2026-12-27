@@ -130,4 +130,51 @@ class BookLookupUiTest {
       context.deleteDatabase(name)
     }
   }
+
+  @Test fun allSourcesEmptySurfacesOpenZLibraryPromptAndExplicitSearchRefreshes() {
+    val context = compose.activity
+    val name = "zlib-prompt-ui-${UUID.randomUUID()}.db"; val db = TorrentDatabase(context, name)
+    val lookupCount = java.util.concurrent.atomic.AtomicInteger(0)
+    val catalog = object : BookCatalog {
+      override fun search(query: String) = emptyList<BookEdition>()
+      override fun lookup(request: BookLookupRequest): BookLookupResult {
+        lookupCount.incrementAndGet()
+        return BookLookupResult(
+          editions = emptyList(),
+          message = "No results loaded from direct sources. Open Z-Library in the in-app browser to search.",
+          accessUrl = "https://z-lib.gd/s/Test%20Book",
+          complete = false,
+          accessPrompts = listOf(
+            SiteAccessPrompt(TextProvider.ZLIBRARY, "https://z-lib.gd/s/Test%20Book"),
+            SiteAccessPrompt(TextProvider.WELIB, "https://welib.gl/search?q=Test+Book"),
+          ),
+        )
+      }
+      override fun download(edition: BookEdition, renderedHtml: String?) = error("Unused")
+    }
+    val repo = ReadAlongRepository(context, ReadAlongStore(db), AudioWindowDecoder { error("No audio") }, library = catalog)
+    try {
+      compose.runOnUiThread { repo.activate(ReadAlongTrack("prompt-test", 0)) }
+      compose.waitUntil(5000) { repo.state.value.phase == ReadAlongPhase.EMPTY }
+      compose.setContent {
+        MaterialTheme {
+          LyricsView(repo, emptyList(), "Test Book", {}, isVisible = true)
+        }
+      }
+      compose.onNodeWithText("Find book text").performClick()
+      compose.waitUntil(5000) { lookupCount.get() == 1 && !repo.state.value.searching }
+      compose.waitForIdle()
+      compose.onNodeWithText("Randombook").assertExists()
+      compose.onNodeWithText("Open Z-Library").assertIsDisplayed()
+      compose.onNodeWithText("Open WeLib").assertIsDisplayed()
+
+      // Tapping Search explicitly must force a fresh lookup instead of replaying cache.
+      compose.onNodeWithText("Search", useUnmergedTree = true).performClick()
+      compose.waitUntil(5000) { lookupCount.get() == 2 && !repo.state.value.searching }
+    } finally {
+      compose.runOnUiThread { repo.close() }
+      db.close()
+      context.deleteDatabase(name)
+    }
+  }
 }

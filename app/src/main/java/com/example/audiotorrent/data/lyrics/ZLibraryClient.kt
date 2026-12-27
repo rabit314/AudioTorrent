@@ -10,7 +10,7 @@ import java.util.Locale
 class ZLibraryClient(
   private val cookies: (String) -> String? = CatalogHttpHelpers.androidCookieReader(),
   private val saveCookies: (String, List<String>) -> Unit = CatalogHttpHelpers.androidCookieWriter(),
-) : BookCatalog {
+) : BookCatalog, VerifiedHostAware {
   @Volatile private var preferredBase: String = BASE
 
   private val client by lazy {
@@ -22,13 +22,19 @@ class ZLibraryClient(
     )
   }
 
+  override fun noteVerifiedUrl(url: String) {
+    val parsed = runCatching { url.toHttpUrl() }.getOrNull() ?: return
+    if (isAllowedHost(parsed.host)) {
+      preferredBase = "${parsed.scheme}://${parsed.host}"
+    }
+  }
+
   override fun search(query: String): List<BookEdition> {
     require(query.isNotBlank()) { "Enter a book title." }
-    val encoded = URLEncoder.encode(query.trim(), "UTF-8").replace("+", "%20")
     val candidates = (listOf(preferredBase) + MIRRORS).distinct()
     var lastError: Exception? = null
     for (base in candidates) {
-      val searchUrl = "$base/s/$encoded"
+      val searchUrl = buildSearchUrl(query, base)
       try {
         val (html, resolvedUrl) = page(searchUrl, referer = "$base/")
         val resolvedHttp = resolvedUrl.toHttpUrl()
@@ -42,65 +48,91 @@ class ZLibraryClient(
         lastError = error
       }
     }
-    throw lastError ?: IOException("Z-Library is unavailable. Retry or try LibGen / WeLib.")
+    throw lastError ?: IOException("Z-Library is unavailable. Retry or try Randombook / LibGen / WeLib.")
   }
 
   override fun download(edition: BookEdition, renderedHtml: String?): Triple<ByteArray, String, String> {
+    fun downloadFromUrl(
+      targetUrl: String,
+      referer: String = edition.url,
+      userAgent: String = USER_AGENT,
+    ): Triple<ByteArray, String, String> = CatalogHttpHelpers.downloadBinaryFile(
+      client = client,
+      url = targetUrl,
+      edition = edition,
+      referer = referer,
+      userAgent = userAgent,
+      siteName = "Z-Library",
+      isAccessRequired = ::needsAccess,
+      accessFallbackUrl = edition.url,
+      accessMessageProvider = { _, html -> accessMessageForHtml(html) },
+    )
+
+    fun refreshFromBookPage(failedUrl: String?): Triple<ByteArray, String, String> {
+      val (pageHtml, resolvedPageUrl) = page(edition.url)
+      val freshUrl = extractDownloadUrl(pageHtml, resolvedPageUrl) ?: run {
+        accessMessageForHtml(pageHtml)?.let { throw SiteAccessRequired(resolvedPageUrl, it) }
+        if (needsAccess(200, pageHtml)) throw SiteAccessRequired(resolvedPageUrl)
+        throw SiteAccessRequired(resolvedPageUrl, "Open Z-Library in the in-app browser to verify or sign in, then tap Download.")
+      }
+      if (freshUrl == failedUrl && !pageHtml.contains("/dl/", ignoreCase = true)) {
+        throw SiteAccessRequired(resolvedPageUrl, "Open Z-Library in the in-app browser to verify or sign in, then tap Download.")
+      }
+      return downloadFromUrl(freshUrl, referer = resolvedPageUrl)
+    }
+
     CatalogDownloadBridge.parse(renderedHtml)?.let { capture ->
-      return CatalogHttpHelpers.downloadBinaryFile(
-        client = client,
-        url = capture.url,
-        edition = edition,
-        referer = capture.referer ?: edition.url,
-        userAgent = capture.userAgent ?: USER_AGENT,
-        siteName = "Z-Library",
-        isAccessRequired = ::needsAccess,
-        accessFallbackUrl = edition.url,
-      )
+      return try {
+        downloadFromUrl(
+          targetUrl = capture.url,
+          referer = capture.referer ?: edition.url,
+          userAgent = capture.userAgent ?: USER_AGENT,
+        )
+      } catch (error: Exception) {
+        if (error is java.util.concurrent.CancellationException) throw error
+        val retryable = error is SiteAccessRequired ||
+          (error is DownloadHttpStatusException && error.statusCode in setOf(401, 403, 404, 410))
+        if (retryable && capture.url != edition.url) {
+          // If WebView consumed a one-time CDN redirect while probing Content-Disposition,
+          // use the freshly flushed WebView cookies to request a new /dl/ URL once.
+          runCatching { refreshFromBookPage(capture.url) }.getOrElse { fallbackErr ->
+            if (fallbackErr is java.util.concurrent.CancellationException) throw fallbackErr
+            throw error
+          }
+        } else {
+          throw error
+        }
+      }
     }
 
     val html = if (renderedHtml != null) {
+      accessMessageForHtml(renderedHtml)?.let { throw SiteAccessRequired(edition.url, it) }
       if (needsAccess(200, renderedHtml)) throw SiteAccessRequired(edition.url)
       renderedHtml
     } else null
 
-    fun extractDownloadUrl(pageHtml: String): String? {
-      val doc = Jsoup.parse(pageHtml, edition.url)
-      val link = doc.select("a[href]").firstOrNull { element ->
-        val href = element.attr("href")
-        (href.contains("/dl/", true) || href.contains("/download/", true) || element.hasClass("dlButton") ||
-          element.attr("download").let { dl ->
-            dl.endsWith(".epub", true) || dl.endsWith(".pdf", true) || dl.endsWith(".txt", true) || dl.endsWith(".fb2", true)
-          }) &&
-          !element.text().contains("send to", true)
+    if (html != null) {
+      val url = extractDownloadUrl(html, edition.url) ?: edition.downloadUrl ?: run {
+        throw SiteAccessRequired(edition.url, "Open Z-Library in the in-app browser to verify or sign in, then tap Download.")
       }
-      return link?.absUrl("href")?.takeIf { it.isNotBlank() }
+      return downloadFromUrl(url)
     }
 
-    val url = if (html != null) {
-      extractDownloadUrl(html) ?: edition.downloadUrl ?: run {
-        if (needsAccess(200, html)) throw SiteAccessRequired(edition.url)
-        throw SiteAccessRequired(edition.url, "Open Z-Library in the in-app browser to verify or sign in to download.")
-      }
-    } else {
-      edition.downloadUrl ?: run {
-        val pageHtml = page(edition.url).first
-        extractDownloadUrl(pageHtml) ?: run {
-          if (needsAccess(200, pageHtml)) throw SiteAccessRequired(edition.url)
-          throw SiteAccessRequired(edition.url, "Open Z-Library in the in-app browser to verify or sign in to download.")
-        }
+    val cachedDownloadUrl = edition.downloadUrl
+    if (cachedDownloadUrl != null) {
+      try {
+        return downloadFromUrl(cachedDownloadUrl)
+      } catch (error: Exception) {
+        if (error is java.util.concurrent.CancellationException) throw error
+        val retryable = error is SiteAccessRequired ||
+          (error is DownloadHttpStatusException && error.statusCode in setOf(401, 403, 404, 410))
+        if (!retryable) throw error
+        // Cached /dl/ links from search cards expire quickly; refresh the book page once before escalating to WebView.
+        return refreshFromBookPage(cachedDownloadUrl)
       }
     }
-    return CatalogHttpHelpers.downloadBinaryFile(
-      client = client,
-      url = url,
-      edition = edition,
-      referer = edition.url,
-      userAgent = USER_AGENT,
-      siteName = "Z-Library",
-      isAccessRequired = ::needsAccess,
-      accessFallbackUrl = edition.url,
-    )
+
+    return refreshFromBookPage(null)
   }
 
   private fun page(url: String, referer: String? = null): Pair<String, String> {
@@ -139,13 +171,49 @@ class ZLibraryClient(
     )
     const val USER_AGENT = CatalogHttpHelpers.DEFAULT_USER_AGENT
 
+    fun buildSearchUrl(query: String, base: String = BASE): String {
+      val encoded = URLEncoder.encode(query.trim(), "UTF-8").replace("+", "%20")
+      return "${base.trimEnd('/')}/s/$encoded"
+    }
+
     fun isAllowedHost(host: String): Boolean = CatalogHttpHelpers.hostMatches(host, ALLOWED_HOSTS)
 
     fun validateUrl(url: String) {
       CatalogHttpHelpers.validateHttpsUrl(url)
     }
 
+    fun extractDownloadUrl(pageHtml: String, baseUrl: String): String? {
+      val doc = Jsoup.parse(pageHtml, baseUrl)
+      val link = doc.select("a[href]").firstOrNull { element ->
+        val href = element.attr("href")
+        (href.contains("/dl/", true) || href.contains("/download/", true) || element.hasClass("dlButton") ||
+          element.attr("download").let { dl ->
+            dl.endsWith(".epub", true) || dl.endsWith(".pdf", true) || dl.endsWith(".txt", true) || dl.endsWith(".fb2", true)
+          }) &&
+          !element.text().contains("send to", true)
+      }
+      return link?.absUrl("href")?.takeIf { it.isNotBlank() }
+    }
+
+    fun isDownloadLimitHtml(html: String): Boolean {
+      val bodyText = Jsoup.parse(html).body().text().lowercase(Locale.ROOT)
+      return bodyText.contains("daily limit reached") ||
+        bodyText.contains("daily download limit") ||
+        bodyText.contains("you have reached your daily") ||
+        bodyText.contains("downloads limit") ||
+        bodyText.contains("sign in to download") ||
+        bodyText.contains("log in to download") ||
+        bodyText.contains("login to download")
+    }
+
+    fun accessMessageForHtml(html: String): String? = when {
+      isDownloadLimitHtml(html) ->
+        "Z-Library daily download limit or sign-in required. Open Z-Library in the in-app browser to sign in and tap Download."
+      else -> null
+    }
+
     fun needsAccess(code: Int, html: String): Boolean {
+      if (isDownloadLimitHtml(html)) return true
       val doc = Jsoup.parse(html)
       val hasContentCards = doc.selectFirst("z-bookcard, .resItemBox, .bookRow, a[href*=/dl/], a[href*=/download/]") != null
       if (code == 200 && hasContentCards) return false

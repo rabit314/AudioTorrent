@@ -19,6 +19,12 @@ data class DownloadCapture(
   val mimeType: String? = null,
 )
 
+class DownloadHttpStatusException(
+  val statusCode: Int,
+  val finalUrl: String,
+  message: String,
+) : IOException(message)
+
 object CatalogDownloadBridge {
   private const val META_NAME = "audiotorrent-download"
 
@@ -118,7 +124,30 @@ object CatalogHttpHelpers {
       title.contains("ddos")
   }
 
+  fun isBareServerRejection(code: Int, html: String): Boolean {
+    if (code !in setOf(401, 403)) return false
+    val doc = Jsoup.parse(html)
+    val hasChallengeMarkers = isChallengeTitle(doc.title()) ||
+      html.contains("c_token=", ignoreCase = true) ||
+      html.contains("diamwall", ignoreCase = true) ||
+      html.contains("/verify_captcha", ignoreCase = true) ||
+      html.contains("h-captcha", ignoreCase = true) ||
+      html.contains("cookies are required", ignoreCase = true) ||
+      html.contains("/cdn-cgi/challenge-platform", ignoreCase = true) ||
+      html.contains("/.well-known/ddos-guard", ignoreCase = true) ||
+      html.contains("check.ddos-guard.net", ignoreCase = true) ||
+      hasVisiblePasswordInput(doc) ||
+      doc.selectFirst("[class*=captcha], [id*=captcha], iframe[src*=turnstile], iframe[src*=hcaptcha], iframe[src*=recaptcha]") != null
+    if (hasChallengeMarkers) return false
+    val titleLower = doc.title().lowercase(Locale.ROOT)
+    val bodyLower = doc.body().text().lowercase(Locale.ROOT)
+    return titleLower.contains("403 forbidden") ||
+      titleLower.contains("access denied") ||
+      (bodyLower.contains("403 forbidden") && bodyLower.length < 600)
+  }
+
   fun isChallengeHtml(code: Int, html: String): Boolean {
+    if (isBareServerRejection(code, html)) return false
     val doc = Jsoup.parse(html)
     val challengePage = isChallengeTitle(doc.title()) ||
       html.contains("c_token=", ignoreCase = true) ||
@@ -176,8 +205,30 @@ object CatalogHttpHelpers {
       }
     })
     .addNetworkInterceptor { chain ->
-      validateHttpsUrl(chain.request().url.toString())
-      chain.proceed(chain.request())
+      val req = chain.request()
+      val urlStr = req.url.toString()
+      validateHttpsUrl(urlStr)
+      val rawCookies = cookies(urlStr)?.takeIf { it.isNotBlank() }
+      if (rawCookies != null) {
+        val existingHeader = req.header("Cookie").orEmpty()
+        val existingNames = existingHeader.split(';')
+          .mapNotNull { it.substringBefore('=', "").trim().takeIf(String::isNotEmpty) }
+          .toSet()
+        val missingPairs = rawCookies.split(';')
+          .map { it.trim() }
+          .filter { pair ->
+            val eq = pair.indexOf('=')
+            eq > 0 &&
+              pair.substring(0, eq).trim() !in existingNames &&
+              pair.none { ch -> ch == '\r' || ch == '\n' || ch.code < 0x20 }
+          }
+        if (missingPairs.isNotEmpty()) {
+          val merged = listOfNotNull(existingHeader.takeIf { it.isNotBlank() }, missingPairs.joinToString("; "))
+            .joinToString("; ")
+          return@addNetworkInterceptor chain.proceed(req.newBuilder().header("Cookie", merged).build())
+        }
+      }
+      chain.proceed(req)
     }
     .build()
 
@@ -236,30 +287,46 @@ object CatalogHttpHelpers {
     siteName: String,
     isAccessRequired: (Int, String) -> Boolean = ::isChallengeHtml,
     accessFallbackUrl: String = edition.url,
+    accessMessageProvider: ((Int, String) -> String?)? = null,
   ): Triple<ByteArray, String, String> {
     validateHttpsUrl(url)
-    client.newCall(browserRequest(url, referer = referer, userAgent = userAgent)).execute().use { response ->
+    val downloadClient = client.newBuilder()
+      .connectTimeout(15L, TimeUnit.SECONDS)
+      .readTimeout(60L, TimeUnit.SECONDS)
+      .writeTimeout(30L, TimeUnit.SECONDS)
+      .callTimeout(0L, TimeUnit.SECONDS)
+      .build()
+    downloadClient.newCall(browserRequest(url, referer = referer, userAgent = userAgent)).execute().use { response ->
       val contentType = response.header("Content-Type").orEmpty()
       val contentDisposition = response.header("Content-Disposition").orEmpty()
       val finalUrl = response.request.url.toString()
       val body = response.body ?: throw IOException("The ebook download was empty.")
-      if (response.code in setOf(401, 403, 513)) throw SiteAccessRequired(accessFallbackUrl)
       if (contentType.contains("html", true)) {
         val page = body.byteStream().use { readOrEmpty(it, 2 * 1024 * 1024) }.toString(Charsets.UTF_8)
-        if (isAccessRequired(response.code, page)) {
+        val customMsg = accessMessageProvider?.invoke(response.code, page)
+        if (customMsg != null) {
+          throw SiteAccessRequired(accessFallbackUrl, customMsg)
+        }
+        if (response.code in setOf(401, 403, 513) || isAccessRequired(response.code, page)) {
           throw SiteAccessRequired(accessFallbackUrl, "$siteName blocked direct app download. Try site access, or open in Browser and Import.")
         }
         if (!response.isSuccessful) {
-          throw IOException("Ebook download failed (${response.code}) from $siteName ($finalUrl).")
+          throw DownloadHttpStatusException(response.code, finalUrl, "Ebook download failed (${response.code}) from $siteName ($finalUrl).")
         }
         throw SiteAccessRequired(accessFallbackUrl, "$siteName returned a web page instead of an ebook. Tap Read or Download in site access.")
+      }
+      if (response.code in setOf(401, 403, 513)) {
+        throw SiteAccessRequired(accessFallbackUrl, "$siteName blocked direct app download (${response.code}). Open site access to download.")
       }
       if (!response.isSuccessful) {
         val errText = runCatching {
           body.byteStream().use { readOrEmpty(it, 256 * 1024) }.toString(Charsets.UTF_8)
         }.getOrDefault("")
-        if (errText.isNotBlank() && isAccessRequired(response.code, errText)) throw SiteAccessRequired(accessFallbackUrl)
-        throw IOException("Ebook download failed (${response.code}) from $siteName ($finalUrl).")
+        if (errText.isNotBlank() && isAccessRequired(response.code, errText)) {
+          val customMsg = accessMessageProvider?.invoke(response.code, errText)
+          throw SiteAccessRequired(accessFallbackUrl, customMsg ?: "This site needs a browser check or login.")
+        }
+        throw DownloadHttpStatusException(response.code, finalUrl, "Ebook download failed (${response.code}) from $siteName ($finalUrl).")
       }
       val bytes = body.byteStream().use { BookImport.read(it) }
       return detectDownloadedBook(bytes, edition.title, edition.format, contentType, contentDisposition, siteName, accessFallbackUrl)

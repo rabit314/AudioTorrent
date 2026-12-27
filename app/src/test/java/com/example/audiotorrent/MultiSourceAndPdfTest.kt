@@ -366,7 +366,7 @@ class MultiSourceAndPdfTest {
     assertEquals("wl", mixed.download(welibEd).first.toString(Charsets.UTF_8))
     assertEquals("zl", mixed.download(zlibEd).first.toString(Charsets.UTF_8))
 
-    // 3. When Gutenberg + LibGen return empty and WeLib/Z-Library are gated, ALL surfaces site access.
+    // 3. When Gutenberg + LibGen return empty and WeLib/Z-Library are gated, ALL surfaces Z-Library first and keeps both prompts.
     val emptyLibgen = object : BookCatalog {
       override fun search(query: String) = emptyList<BookEdition>()
       override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
@@ -378,7 +378,8 @@ class MultiSourceAndPdfTest {
     val allGated = GutenbergFirstCatalog(pg, emptyLibgen, welib = gatedWeLib, zlibrary = gatedZLib)
     val gatedOutcome = allGated.lookup(BookLookupRequest("Obscure Book", provider = TextProvider.ALL))
     assertTrue(gatedOutcome.editions.isEmpty())
-    assertEquals("https://welib.gl/search?q=Obscure Book", gatedOutcome.accessUrl)
+    assertEquals("https://z-lib.gd/s/Obscure Book", gatedOutcome.accessUrl)
+    assertEquals(listOf(TextProvider.ZLIBRARY, TextProvider.WELIB), gatedOutcome.accessPrompts.map { it.provider })
     assertFalse(gatedOutcome.complete)
   }
 
@@ -526,6 +527,222 @@ class MultiSourceAndPdfTest {
     assertEquals(
       listOf(libgenExact, libgenSecondary, zlibExact, welibExact, pgExact),
       ranked,
+    )
+  }
+
+  @Test fun randombookParsesJsonFiltersUnsupportedAndOversizeAndNormalizesLanguage() {
+    val json = """
+      {
+        "result": {
+          "books": [
+            {
+              "id": "114843567",
+              "title": "The Infinite and The Divine",
+              "description": "ISBN 9781789998290 Necron rivalry across millennia.",
+              "author": ["Robert Rath"],
+              "year": 2020,
+              "language": "eng",
+              "fileExtension": "epub",
+              "fileSize": 2414209
+            },
+            {
+              "id": "99921563",
+              "title": "Dune Anthology",
+              "description": "",
+              "author": ["Frank Herbert"],
+              "year": null,
+              "language": "eng",
+              "fileExtension": "mobi",
+              "fileSize": 13691101
+            },
+            {
+              "id": "202",
+              "title": "Huge Scan",
+              "description": "",
+              "author": ["Someone"],
+              "year": 2022,
+              "language": "fre",
+              "fileExtension": "pdf",
+              "fileSize": 90000000
+            },
+            {
+              "id": "303",
+              "title": "Le Messie de Dune",
+              "description": "",
+              "author": ["Herbert, Frank", "Translator"],
+              "year": 1969,
+              "language": "fre",
+              "fileExtension": "fb2.zip",
+              "fileSize": 1805412
+            }
+          ],
+          "total": 4
+        },
+        "isError": false
+      }
+    """.trimIndent()
+
+    val results = RandombookClient.parseSearchJson(json, "https://libgen.pw")
+    assertEquals(2, results.size)
+    val first = results[0]
+    assertEquals(TextProvider.RANDOMBOOK, first.provider)
+    assertEquals("114843567", first.providerId)
+    assertEquals("The Infinite and The Divine", first.title)
+    assertEquals("Robert Rath", first.author)
+    assertEquals("English", first.language)
+    assertEquals("EPUB", first.format)
+    assertEquals(2414209L, first.sizeBytes)
+    assertEquals("978-1-78999-829-0", first.isbn)
+    assertEquals("https://libgen.pw/book/114843567", first.url)
+    assertEquals("https://libgen.pw/api/file/114843567", first.downloadUrl)
+    assertNull(first.coverUrl)
+
+    val second = results[1]
+    assertEquals("French", second.language)
+    assertEquals("FB2", second.format)
+    assertEquals("Herbert, Frank, Translator", second.author)
+    assertEquals("114843567", RandombookClient.extractBookId("https://randombook.org/book/114843567"))
+    assertEquals("114843567", RandombookClient.extractBookId("https://libgen.xyz/api/file/114843567"))
+
+    val empty = RandombookClient.parseSearchJson("""{"result":{"books":[],"total":0},"isError":false}""")
+    assertTrue(empty.isEmpty())
+    assertThrows(java.io.IOException::class.java) {
+      RandombookClient.parseSearchJson("""{"result":["collection_type_is_unknown"],"isError":true}""")
+    }
+  }
+
+  @Test fun allSourcesWiresRandombookFirstAndGuaranteesZLibraryPromptWhenAllDirectSourcesFail() {
+    val failingPg = object : BookCatalog {
+      override fun search(query: String): List<BookEdition> = throw java.io.IOException("PG down")
+      override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
+    }
+    val failingLibgen = object : BookCatalog {
+      override fun search(query: String): List<BookEdition> = throw java.io.IOException("LibGen mirror 403")
+      override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
+    }
+    val failingWelib = object : BookCatalog {
+      override fun search(query: String): List<BookEdition> = throw java.io.IOException("WeLib down")
+      override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
+    }
+    val failingZLib = object : BookCatalog {
+      override fun search(query: String): List<BookEdition> = throw java.io.IOException("Z-Library timeout")
+      override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
+    }
+    val rbEdition = BookEdition(
+      "Dune",
+      "Frank Herbert",
+      "English",
+      "EPUB",
+      null,
+      "https://randombook.org/book/100",
+      downloadUrl = "https://randombook.org/api/file/100",
+      provider = TextProvider.RANDOMBOOK,
+      providerId = "100",
+      sizeBytes = 1_500_000L,
+    )
+    val workingRb = object : BookCatalog {
+      override fun search(query: String) = listOf(rbEdition)
+      override fun download(edition: BookEdition, renderedHtml: String?) = Triple("rb".toByteArray(), "dune.epub", "application/epub+zip")
+    }
+    val failingRb = object : BookCatalog {
+      override fun search(query: String): List<BookEdition> = emptyList()
+      override fun download(edition: BookEdition, renderedHtml: String?) = error("unused")
+    }
+
+    // 1. Randombook works directly and inside ALL even when all other providers fail.
+    val withRb = GutenbergFirstCatalog(failingPg, failingLibgen, welib = failingWelib, zlibrary = failingZLib, randombook = workingRb)
+    assertEquals(listOf(rbEdition), withRb.lookup(BookLookupRequest("Dune", provider = TextProvider.RANDOMBOOK)).editions)
+    assertEquals("rb", withRb.download(rbEdition).first.toString(Charsets.UTF_8))
+    val allWithRb = withRb.lookup(BookLookupRequest("Dune", provider = TextProvider.ALL))
+    assertEquals(listOf(rbEdition), allWithRb.editions)
+    assertTrue(allWithRb.complete)
+
+    // 2. When ALL direct sources return empty/fail and Z-Library timed out, ALL still guarantees a Z-Library prompt.
+    val allDown = GutenbergFirstCatalog(failingPg, failingLibgen, welib = failingWelib, zlibrary = failingZLib, randombook = failingRb)
+    val fallback = allDown.lookup(BookLookupRequest("Rare Book", provider = TextProvider.ALL))
+    assertTrue(fallback.editions.isEmpty())
+    assertEquals("https://z-lib.gd/s/Rare%20Book", fallback.accessUrl)
+    assertEquals(listOf(TextProvider.ZLIBRARY), fallback.accessPrompts.map { it.provider })
+    assertFalse(fallback.complete)
+  }
+
+  @Test fun bareNginx403IsNotBrowserChallengeAndZLibDetectsDailyLimitWithFooterCards() {
+    val bareNginx403 = "<html><head><title>403 Forbidden</title></head><body><center><h1>403 Forbidden</h1></center><hr><center>nginx</center></body></html>"
+    assertTrue(CatalogHttpHelpers.isBareServerRejection(403, bareNginx403))
+    assertFalse(CatalogHttpHelpers.isChallengeHtml(403, bareNginx403))
+
+    val cloudflare403 = "<html><head><title>Just a moment...</title></head><body><script src='/cdn-cgi/challenge-platform/h/b'></script></body></html>"
+    assertFalse(CatalogHttpHelpers.isBareServerRejection(403, cloudflare403))
+    assertTrue(CatalogHttpHelpers.isChallengeHtml(403, cloudflare403))
+
+    val zlibDailyLimitWithFooter = """
+      <html><body>
+        <div class="alert">Daily limit reached. Please sign in to download more books.</div>
+        <div class="recommendations">
+          <z-bookcard href="/book/99/abc/rec.html" title="Recommended Book" extension="epub"></z-bookcard>
+        </div>
+      </body></html>
+    """.trimIndent()
+    assertTrue(ZLibraryClient.isDownloadLimitHtml(zlibDailyLimitWithFooter))
+    assertTrue(ZLibraryClient.needsAccess(200, zlibDailyLimitWithFooter))
+    assertNotNull(ZLibraryClient.accessMessageForHtml(zlibDailyLimitWithFooter))
+  }
+
+  @Test fun siteAccessProbeStaysInteractiveOnZLibraryDetailPagesAndAutoFinishesSearchPages() {
+    // Z-Library book detail page with /dl/ link and footer cards must NEVER auto-close (prevents open-and-close loop).
+    assertEquals(
+      com.example.audiotorrent.ui.player.SiteAccessDecision.STAY_INTERACTIVE,
+      com.example.audiotorrent.ui.player.evaluateSiteAccessProbe(
+        currentUrl = "https://z-lib.gd/book/12345/abc/dune.html",
+        isDownloadAccess = true,
+        inChallenge = false,
+        hasPassword = false,
+        hasContent = true,
+        hasNoResults = false,
+        isDetailDownloadPage = false,
+        cardCount = 4,
+      ),
+    )
+    assertEquals(
+      com.example.audiotorrent.ui.player.SiteAccessDecision.STAY_INTERACTIVE,
+      com.example.audiotorrent.ui.player.evaluateSiteAccessProbe(
+        currentUrl = "https://z-lib.gd/book/12345/abc/dune.html",
+        isDownloadAccess = false,
+        inChallenge = false,
+        hasPassword = false,
+        hasContent = true,
+        hasNoResults = false,
+        isDetailDownloadPage = false,
+        cardCount = 4,
+      ),
+    )
+    // Z-Library search results page MUST still auto-finish once stable.
+    assertEquals(
+      com.example.audiotorrent.ui.player.SiteAccessDecision.AUTO_FINISH_WHEN_STABLE,
+      com.example.audiotorrent.ui.player.evaluateSiteAccessProbe(
+        currentUrl = "https://z-lib.gd/s/dune",
+        isDownloadAccess = false,
+        inChallenge = false,
+        hasPassword = false,
+        hasContent = true,
+        hasNoResults = false,
+        isDetailDownloadPage = false,
+        cardCount = 12,
+      ),
+    )
+    // LibGen ads.php still auto-finishes immediately once get.php is present.
+    assertEquals(
+      com.example.audiotorrent.ui.player.SiteAccessDecision.AUTO_FINISH_IMMEDIATE,
+      com.example.audiotorrent.ui.player.evaluateSiteAccessProbe(
+        currentUrl = "https://libgen.li/ads.php?md5=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        isDownloadAccess = true,
+        inChallenge = false,
+        hasPassword = false,
+        hasContent = true,
+        hasNoResults = false,
+        isDetailDownloadPage = false,
+        cardCount = 0,
+      ),
     )
   }
 }

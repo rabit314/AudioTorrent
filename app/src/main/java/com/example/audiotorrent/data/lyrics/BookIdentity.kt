@@ -83,11 +83,12 @@ object BookIdentityResolver {
 /** One deterministic order for both native HTTP and browser-rendered results. */
 object BookSearch {
   private fun providerOrder(provider: TextProvider): Int = when (provider) {
-    TextProvider.LIBGEN -> 0
-    TextProvider.ZLIBRARY -> 1
-    TextProvider.WELIB -> 2
-    TextProvider.GUTENBERG -> 3
-    TextProvider.ALL -> 4
+    TextProvider.RANDOMBOOK -> 0
+    TextProvider.LIBGEN -> 1
+    TextProvider.ZLIBRARY -> 2
+    TextProvider.WELIB -> 3
+    TextProvider.GUTENBERG -> 4
+    TextProvider.ALL -> 5
   }
 
   fun rank(editions: List<BookEdition>, query: String, title: String = query, author: String = ""): List<BookEdition> {

@@ -9,8 +9,15 @@ import java.util.Locale
 class WeLibClient(
   private val cookies: (String) -> String? = CatalogHttpHelpers.androidCookieReader(),
   private val saveCookies: (String, List<String>) -> Unit = CatalogHttpHelpers.androidCookieWriter(),
-) : BookCatalog {
+) : BookCatalog, VerifiedHostAware {
   @Volatile private var preferredBase: String = BASE
+
+  override fun noteVerifiedUrl(url: String) {
+    val parsed = runCatching { url.toHttpUrl() }.getOrNull() ?: return
+    if (isAllowedHost(parsed.host)) {
+      preferredBase = "${parsed.scheme}://${parsed.host}"
+    }
+  }
 
   private val client by lazy {
     CatalogHttpHelpers.sharedClient(

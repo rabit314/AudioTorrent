@@ -180,14 +180,26 @@ class ReadAlongCoreTest {
     assertTrue(ZLibraryClient.isAllowedHost("1lib.sk"))
     assertFalse(ZLibraryClient.isAllowedHost("evilz-lib.gd"))
     assertThrows(IllegalArgumentException::class.java) { ZLibraryClient.validateUrl("http://z-lib.gd/s/dune") }
+    assertTrue(RandombookClient.isAllowedHost("randombook.org"))
+    assertTrue(RandombookClient.isAllowedHost("libgen.pw"))
+    assertTrue(RandombookClient.isAllowedHost("libgen.xyz"))
+    assertFalse(RandombookClient.isAllowedHost("evilrandombook.org"))
   }
 
-  @Test fun textProviderLabelsExposeAllFiveSources() {
+  @Test fun textProviderLabelsExposeAllSixSources() {
     assertEquals(
-      listOf(TextProvider.ALL, TextProvider.LIBGEN, TextProvider.ZLIBRARY, TextProvider.WELIB, TextProvider.GUTENBERG),
+      listOf(
+        TextProvider.ALL,
+        TextProvider.RANDOMBOOK,
+        TextProvider.LIBGEN,
+        TextProvider.ZLIBRARY,
+        TextProvider.WELIB,
+        TextProvider.GUTENBERG,
+      ),
       TextProvider.entries,
     )
     assertEquals("All Sources", TextProvider.ALL.label)
+    assertEquals("Randombook", TextProvider.RANDOMBOOK.label)
     assertEquals("LibGen", TextProvider.LIBGEN.label)
     assertEquals("Z-Library", TextProvider.ZLIBRARY.label)
     assertEquals("WeLib", TextProvider.WELIB.label)

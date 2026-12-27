@@ -9,16 +9,23 @@ import java.util.Locale
 class LibGenClient(
   private val cookies: (String) -> String? = CatalogHttpHelpers.androidCookieReader(),
   private val saveCookies: (String, List<String>) -> Unit = CatalogHttpHelpers.androidCookieWriter(),
-) : BookCatalog {
+) : BookCatalog, VerifiedHostAware {
   @Volatile private var preferredBase: String = BASE
 
   private val client by lazy {
     CatalogHttpHelpers.sharedClient(
       cookies = cookies,
       saveCookies = saveCookies,
-      connectTimeoutSec = 10L,
-      readTimeoutSec = 20L,
+      connectTimeoutSec = 6L,
+      readTimeoutSec = 10L,
     )
+  }
+
+  override fun noteVerifiedUrl(url: String) {
+    val parsed = runCatching { url.toHttpUrl() }.getOrNull() ?: return
+    if (isAllowedHost(parsed.host)) {
+      preferredBase = "${parsed.scheme}://${parsed.host}"
+    }
   }
 
   override fun search(query: String): List<BookEdition> {
@@ -132,6 +139,9 @@ class LibGenClient(
       val finalUrl = response.request.url.toString()
       if (isDbBusy(response.code, html)) {
         throw IOException("LibGen download servers are temporarily busy (HTTP ${response.code}).")
+      }
+      if (CatalogHttpHelpers.isBareServerRejection(response.code, html)) {
+        throw IOException("LibGen mirror rejected request (HTTP ${response.code}).")
       }
       val hasResultRows = response.code == 200 &&
         html.contains("tablelibgen", ignoreCase = true) &&

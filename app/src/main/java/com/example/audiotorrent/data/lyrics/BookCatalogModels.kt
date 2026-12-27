@@ -4,10 +4,21 @@ import java.io.IOException
 
 enum class TextProvider(val label: String) {
   ALL("All Sources"),
+  RANDOMBOOK("Randombook"),
   LIBGEN("LibGen"),
   ZLIBRARY("Z-Library"),
   WELIB("WeLib"),
   GUTENBERG("Public Domain (Gutenberg)"),
+}
+
+data class SiteAccessPrompt(
+  val provider: TextProvider,
+  val url: String,
+  val message: String? = null,
+)
+
+interface VerifiedHostAware {
+  fun noteVerifiedUrl(url: String)
 }
 
 data class BookEdition(
@@ -40,6 +51,7 @@ data class BookLookupResult(
   val message: String? = null,
   val accessUrl: String? = null,
   val complete: Boolean = true,
+  val accessPrompts: List<SiteAccessPrompt> = emptyList(),
 )
 
 class SiteAccessRequired(val url: String, message: String = "This site needs a browser check or login.") : IOException(message)

@@ -523,7 +523,16 @@ class ReadAlongRepository(
     val request = ++lookupSequence
     lookupJob?.cancel()
     clearRecovery()
-    mutable.update { it.copy(searching = true, editions = emptyList(), accessUrl = null, lookupMessage = null) }
+    mutable.update {
+      it.copy(
+        searching = true,
+        editions = emptyList(),
+        accessUrl = null,
+        accessPrompts = emptyList(),
+        isDownloadAccess = false,
+        lookupMessage = null,
+      )
+    }
     val search = Lookup(track, version, request, query.trim(), title.trim(), author.trim(), provider = provider)
     lookup = search
     lookupJob = scope.launch { runLookup(search) }
@@ -551,7 +560,11 @@ class ReadAlongRepository(
         }
         val results = outcome.editions
         if (lookupCurrent(search)) {
-          if (outcome.accessUrl == null && shouldBroaden(search, results)) {
+          val canBroadenDespiteGatedExtras = search.provider == TextProvider.ALL &&
+            results.isEmpty() &&
+            outcome.accessPrompts.isNotEmpty() &&
+            outcome.accessPrompts.none { it.provider == TextProvider.LIBGEN }
+          if ((outcome.accessUrl == null || canBroadenDespiteGatedExtras) && shouldBroaden(search, results)) {
             search.titleOnly = true
             mutable.update { it.copy(lookupMessage = "Trying the book title without the author…") }
             runLookup(search)
@@ -563,11 +576,21 @@ class ReadAlongRepository(
         if (error is CancellationException) throw error
         if (lookupCurrent(search)) {
           val accessUrl = (error as? SiteAccessRequired)?.url
+          val prompts = if (accessUrl != null) {
+            val promptProvider = if (search.provider == TextProvider.ALL) {
+              providerForResponse(accessUrl, "", search.provider)
+            } else {
+              search.provider
+            }
+            listOf(SiteAccessPrompt(promptProvider, accessUrl, error.message))
+          } else emptyList()
           val autoPrompt = accessUrl != null && search.provider in setOf(TextProvider.WELIB, TextProvider.ZLIBRARY)
           mutable.update {
             it.copy(
               searching = false,
               accessUrl = accessUrl,
+              accessPrompts = prompts,
+              isDownloadAccess = false,
               interactiveAccessNonce = if (autoPrompt) it.interactiveAccessNonce + 1 else it.interactiveAccessNonce,
               lookupMessage = error.message,
             )
@@ -587,7 +610,16 @@ class ReadAlongRepository(
     searchResults = BookSearch.rank(results, search.query, search.title, search.author)
     val message = outcome.message ?: if (results.isEmpty()) "No editions found. Try a different title or import your ebook."
       else if (search.titleOnly) "Results for ${search.title} (title only)." else null
-    mutable.update { it.copy(searching = false, accessUrl = outcome.accessUrl, editions = searchResults, lookupMessage = message) }
+    mutable.update {
+      it.copy(
+        searching = false,
+        accessUrl = outcome.accessUrl,
+        accessPrompts = outcome.accessPrompts,
+        isDownloadAccess = false,
+        editions = searchResults,
+        lookupMessage = message,
+      )
+    }
     if (!outcome.complete && outcome.accessUrl == null) offerRecovery(search.track, search.version, "Retry search") {
       searchBooks(search.query, force = true, title = search.title, author = search.author, provider = search.provider)
     }
@@ -706,23 +738,48 @@ class ReadAlongRepository(
     lookupJob?.cancel()
     pendingDownload = Download(track, version, edition, selectedTracks)
     clearRecovery()
-    mutable.update { it.copy(searching = true, lookupMessage = "Downloading ${edition.title}…", accessUrl = null) }
+    mutable.update {
+      it.copy(
+        searching = true,
+        lookupMessage = "Downloading ${edition.title}…",
+        accessUrl = null,
+        accessPrompts = emptyList(),
+        isDownloadAccess = false,
+      )
+    }
     lookupJob = scope.launch {
       try {
         val (bytes, name, mime) = runInterruptible(Dispatchers.IO) { library.download(edition, renderedHtml) }
         if (current(track, version) && request == lookupSequence) {
-          mutable.update { it.copy(searching = false, editions = emptyList(), lookupMessage = null) }
+          pendingDownload = null
+          mutable.update {
+            it.copy(
+              searching = false,
+              editions = emptyList(),
+              accessUrl = null,
+              accessPrompts = emptyList(),
+              isDownloadAccess = false,
+              lookupMessage = null,
+            )
+          }
           importBytes(bytes, name, mime, selectedTracks)
         }
       } catch (error: Exception) {
         if (error is CancellationException) throw error
         if (current(track, version) && request == lookupSequence) {
+          // Force a fresh search if the user searches again after a failed/expired download link.
+          searchSucceeded = false
           val accessUrl = (error as? SiteAccessRequired)?.url
+          val prompts = if (accessUrl != null) {
+            listOf(SiteAccessPrompt(edition.provider, accessUrl, error.message))
+          } else emptyList()
           val autoPrompt = renderedHtml == null && accessUrl != null && edition.provider in setOf(TextProvider.WELIB, TextProvider.ZLIBRARY)
           mutable.update {
             it.copy(
               searching = false,
               accessUrl = accessUrl,
+              accessPrompts = prompts,
+              isDownloadAccess = accessUrl != null,
               interactiveAccessNonce = if (autoPrompt) it.interactiveAccessNonce + 1 else it.interactiveAccessNonce,
               lookupMessage = error.message,
             )
@@ -735,8 +792,14 @@ class ReadAlongRepository(
     }
   }
 
+  fun clearPendingDownloadForSearch() {
+    pendingDownload = null
+    mutable.update { it.copy(isDownloadAccess = false) }
+  }
+
   fun resumeSiteAccess(html: String, url: String, expectedTrack: ReadAlongTrack?) {
     if (expectedTrack != mutable.value.track) return
+    (library as? VerifiedHostAware)?.noteVerifiedUrl(url)
     val download = pendingDownload
     if (download != null && current(download.track, download.version)) {
       val editionPage = CatalogDownloadBridge.isDownloadCapture(html) ||
@@ -754,6 +817,12 @@ class ReadAlongRepository(
     } else {
       val search = lookup ?: return
       if (!lookupCurrent(search)) return
+      val resolvedProvider = providerForResponse(url, html, search.provider)
+      if (resolvedProvider == TextProvider.RANDOMBOOK) {
+        mutable.update { it.copy(accessUrl = null, accessPrompts = emptyList(), isDownloadAccess = false, searching = true) }
+        lookupJob = scope.launch { runLookup(search) }
+        return
+      }
       val hasCards = html.contains("tablelibgen", ignoreCase = true) ||
         html.contains("aarecord-list", ignoreCase = true) ||
         html.contains("book-card", ignoreCase = true) ||
@@ -764,9 +833,18 @@ class ReadAlongRepository(
       if (isSearchPage || hasCards) {
         acceptRenderedSearch(html, url, expectedTrack)
       } else if (needsBrowserChallenge(html, url, search.provider)) {
-        mutable.update { it.copy(accessUrl = url, searching = false, lookupMessage = "Complete the browser verification or sign in to continue.") }
+        val prompts = listOf(SiteAccessPrompt(resolvedProvider, url, "Complete the browser verification or sign in to continue."))
+        mutable.update {
+          it.copy(
+            accessUrl = url,
+            accessPrompts = prompts,
+            isDownloadAccess = false,
+            searching = false,
+            lookupMessage = "Complete the browser verification or sign in to continue.",
+          )
+        }
       } else {
-        mutable.update { it.copy(accessUrl = null, searching = true) }
+        mutable.update { it.copy(accessUrl = null, accessPrompts = emptyList(), isDownloadAccess = false, searching = true) }
         lookupJob = scope.launch { runLookup(search) }
       }
     }
@@ -775,6 +853,7 @@ class ReadAlongRepository(
   private fun providerForResponse(url: String, html: String, fallback: TextProvider): TextProvider {
     val host = runCatching { okhttp3.HttpUrl.Companion.run { url.toHttpUrl().host } }.getOrNull().orEmpty()
     return when {
+      RandombookClient.isAllowedHost(host) -> TextProvider.RANDOMBOOK
       WeLibClient.isAllowedHost(host) -> TextProvider.WELIB
       ZLibraryClient.isAllowedHost(host) -> TextProvider.ZLIBRARY
       LibGenClient.isAllowedHost(host) -> TextProvider.LIBGEN
@@ -940,10 +1019,13 @@ class ReadAlongRepository(
     val isLookupRecovery = state.recovery == ReadAlongRecovery.RETRY &&
       state.recoveryLabel in setOf("Retry search", "Retry ebook download")
     if (isLookupRecovery) recoveryAction = null
+    pendingDownload = null
     mutable.update {
       it.copy(
         lookupMessage = null,
         accessUrl = null,
+        accessPrompts = emptyList(),
+        isDownloadAccess = false,
         recoveryLabel = if (isLookupRecovery) null else it.recoveryLabel,
         recovery = if (isLookupRecovery) null else it.recovery,
       )

@@ -21,14 +21,77 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.audiotorrent.data.lyrics.CatalogDownloadBridge
 import com.example.audiotorrent.data.lyrics.CatalogHttpHelpers
 import com.example.audiotorrent.data.lyrics.LibGenClient
+import com.example.audiotorrent.data.lyrics.RandombookClient
 import com.example.audiotorrent.data.lyrics.WeLibClient
 import com.example.audiotorrent.data.lyrics.ZLibraryClient
 import kotlinx.coroutines.delay
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
+internal enum class SiteAccessDecision {
+  STAY_INTERACTIVE,
+  AUTO_FINISH_IMMEDIATE,
+  AUTO_FINISH_WHEN_STABLE,
+}
+
+internal fun evaluateSiteAccessProbe(
+  currentUrl: String,
+  isDownloadAccess: Boolean,
+  inChallenge: Boolean,
+  hasPassword: Boolean,
+  hasContent: Boolean,
+  hasNoResults: Boolean,
+  isDetailDownloadPage: Boolean,
+  cardCount: Int,
+): SiteAccessDecision {
+  if (inChallenge || (hasPassword && !hasContent)) return SiteAccessDecision.STAY_INTERACTIVE
+  val currentHost = runCatching { currentUrl.toHttpUrl().host }.getOrDefault("")
+  val isWeLib = WeLibClient.isAllowedHost(currentHost)
+  val isZLib = ZLibraryClient.isAllowedHost(currentHost)
+  val isLibGen = LibGenClient.isAllowedHost(currentHost)
+  val isRandombook = RandombookClient.isAllowedHost(currentHost)
+
+  // On WeLib detail/slow_download pages, stay interactive so the user can tap Read or Slow download.
+  if (isWeLib && (isDownloadAccess || isDetailDownloadPage ||
+      currentUrl.contains("/md5/", ignoreCase = true) || currentUrl.contains("_download/", ignoreCase = true))
+  ) {
+    return SiteAccessDecision.STAY_INTERACTIVE
+  }
+
+  // On Z-Library detail/download pages, NEVER auto-close on /dl/ links or footer z-bookcards;
+  // stay interactive so the user can sign in, see limits, or tap Download (captured by DownloadListener).
+  if (isZLib && (isDownloadAccess ||
+      currentUrl.contains("/book/", ignoreCase = true) ||
+      currentUrl.contains("/dl/", ignoreCase = true) ||
+      currentUrl.contains("/download/", ignoreCase = true))
+  ) {
+    return SiteAccessDecision.STAY_INTERACTIVE
+  }
+
+  // On Randombook detail/download pages, stay interactive so DownloadListener captures /api/file/{id}.
+  if (isRandombook && (isDownloadAccess ||
+      currentUrl.contains("/book/", ignoreCase = true) ||
+      currentUrl.contains("/download/", ignoreCase = true))
+  ) {
+    return SiteAccessDecision.STAY_INTERACTIVE
+  }
+
+  val isSearchUrl = currentUrl.contains("/s/", ignoreCase = true) ||
+    currentUrl.contains("/search", ignoreCase = true) ||
+    currentUrl.contains("index.php", ignoreCase = true)
+  val noResultsOnly = hasNoResults && cardCount == 0 && !hasContent
+  val ready = when {
+    isWeLib -> isSearchUrl && (hasContent || noResultsOnly)
+    isZLib -> !isDownloadAccess && isSearchUrl && (hasContent || noResultsOnly)
+    isLibGen -> hasContent || (isSearchUrl && noResultsOnly)
+    else -> !isDownloadAccess && (hasContent || (noResultsOnly && isSearchUrl))
+  }
+  if (!ready) return SiteAccessDecision.STAY_INTERACTIVE
+  return if (isSearchUrl) SiteAccessDecision.AUTO_FINISH_WHEN_STABLE else SiteAccessDecision.AUTO_FINISH_IMMEDIATE
+}
+
 /**
  * Visible user-interactive in-app browser for solving CAPTCHAs, browser checks,
- * or site logins across LibGen, WeLib, and Z-Library.
+ * or site logins across Randombook, LibGen, WeLib, and Z-Library.
  * Has no JS bridge and never handles or stores site account credentials.
  */
 @SuppressLint("SetJavaScriptEnabled")
@@ -38,6 +101,7 @@ fun SiteAccessDialog(
   onDismiss: () -> Unit,
   onReady: (String, String) -> Unit,
   onImportLocalFile: (() -> Unit)? = null,
+  isDownloadAccess: Boolean = false,
 ) {
   val context = LocalContext.current
   var webView by remember { mutableStateOf<WebView?>(null) }
@@ -71,8 +135,6 @@ fun SiteAccessDialog(
     probeInFlight = true
     val currentHost = runCatching { currentUrl.toHttpUrl().host }.getOrDefault("")
     val isWeLib = WeLibClient.isAllowedHost(currentHost)
-    val isZLib = ZLibraryClient.isAllowedHost(currentHost)
-    val isLibGen = LibGenClient.isAllowedHost(currentHost)
 
     val js = """
       JSON.stringify([
@@ -162,21 +224,23 @@ fun SiteAccessDialog(
         return@evaluateJavascript
       }
 
-      // On WeLib detail/slow_download pages, stay interactive so the user can tap Read or Slow download.
-      if (isWeLib && (probe.isDetailDownloadPage || currentUrl.contains("/md5/") || currentUrl.contains("_download/"))) {
-        return@evaluateJavascript
-      }
-
-      val isSearchUrl = currentUrl.contains("/s/") || currentUrl.contains("/search") || currentUrl.contains("index.php")
+      val decision = evaluateSiteAccessProbe(
+        currentUrl = currentUrl,
+        isDownloadAccess = isDownloadAccess,
+        inChallenge = inChallenge,
+        hasPassword = probe.hasPassword,
+        hasContent = probe.hasContent,
+        hasNoResults = probe.hasNoResults,
+        isDetailDownloadPage = probe.isDetailDownloadPage,
+        cardCount = probe.cardCount,
+      )
       val noResultsOnly = probe.hasNoResults && probe.cardCount == 0 && !probe.hasContent
-      val searchResultsReady = when {
-        isWeLib -> isSearchUrl && (probe.hasContent || noResultsOnly)
-        isZLib -> probe.hasContent || (isSearchUrl && noResultsOnly)
-        isLibGen -> probe.hasContent || (isSearchUrl && noResultsOnly)
-        else -> probe.hasContent || (noResultsOnly && isSearchUrl)
-      }
-      if (searchResultsReady) {
-        if (isSearchUrl) {
+      when (decision) {
+        SiteAccessDecision.STAY_INTERACTIVE -> {
+          lastProbeSignature = null
+          stableProbeHits = 0
+        }
+        SiteAccessDecision.AUTO_FINISH_WHEN_STABLE -> {
           // Wait for two consecutive identical card counts (~900ms) so lazy-loaded cards finish hydrating.
           val sig = "$currentUrl|${probe.cardCount}|$noResultsOnly"
           if (sig == lastProbeSignature) {
@@ -188,12 +252,10 @@ fun SiteAccessDialog(
           if (stableProbeHits >= 2) {
             finish(view)
           }
-        } else {
+        }
+        SiteAccessDecision.AUTO_FINISH_IMMEDIATE -> {
           finish(view)
         }
-      } else {
-        lastProbeSignature = null
-        stableProbeHits = 0
       }
     }
   }
@@ -215,7 +277,12 @@ fun SiteAccessDialog(
     }
   }
 
-  Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+  val dismissAndFlush = {
+    runCatching { CookieManager.getInstance().flush() }
+    onDismiss()
+  }
+
+  Dialog(onDismissRequest = dismissAndFlush, properties = DialogProperties(usePlatformDefaultWidth = false)) {
     Surface(Modifier.fillMaxSize()) {
       Column(Modifier.safeDrawingPadding()) {
         Row(
@@ -223,7 +290,7 @@ fun SiteAccessDialog(
           horizontalArrangement = Arrangement.SpaceBetween,
         ) {
           Row {
-            TextButton(onClick = onDismiss) { Text("Close") }
+            TextButton(onClick = dismissAndFlush) { Text("Close") }
             if (canGoBack) {
               TextButton(onClick = { webView?.goBack() }) { Text("Back") }
             }
@@ -238,13 +305,17 @@ fun SiteAccessDialog(
               }
             }) { Text("Browser") }
             if (onImportLocalFile != null) {
-              TextButton(onClick = { onDismiss(); onImportLocalFile() }) { Text("Import") }
+              TextButton(onClick = { dismissAndFlush(); onImportLocalFile() }) { Text("Import") }
             }
             TextButton(onClick = { webView?.let { finish(it) } }) { Text("Use page") }
           }
         }
         Text(
-          "Solve any CAPTCHA or browser check below, then wait for results or tap Download.",
+          if (isDownloadAccess) {
+            "Sign in or complete any check below, then tap Download on the book page."
+          } else {
+            "Solve any CAPTCHA or browser check below, then wait for results or tap Download."
+          },
           Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,

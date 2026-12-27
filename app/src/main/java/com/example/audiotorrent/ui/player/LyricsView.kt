@@ -137,6 +137,7 @@ fun LyricsView(
   var showSyncSheet by rememberSaveable { mutableStateOf(false) }
   var showBookNav by rememberSaveable { mutableStateOf(false) }
   var showAccess by remember(state.track) { mutableStateOf(false) }
+  var activeAccessUrl by remember(state.track) { mutableStateOf<String?>(null) }
   var handledAccessNonce by remember(state.track) { mutableLongStateOf(state.interactiveAccessNonce) }
   var showReplaceScriptConfirm by remember(state.track) { mutableStateOf(false) }
   var exportFullBookMode by remember { mutableStateOf(false) }
@@ -185,13 +186,19 @@ fun LyricsView(
     pickedFor = state.track; pickedTracks = selectedTracks
     picker.launch(arrayOf("application/epub+zip", "application/pdf", "text/*", "application/x-subrip", "application/octet-stream"))
   }
-  fun search() {
+  fun search(force: Boolean = false) {
     repository.searchBooks(
       query,
+      force = force,
       title = if (query == suggestedQuery) cleanBookTitle else query,
       author = if (query == suggestedQuery) searchAuthor else "",
       provider = textProvider,
     )
+  }
+  val openAccessPrompt: (SiteAccessPrompt) -> Unit = { prompt ->
+    if (!state.isDownloadAccess) repository.clearPendingDownloadForSearch()
+    activeAccessUrl = prompt.url
+    showAccess = true
   }
   val findText = {
     bookIdBeforeSearch = state.bookId
@@ -257,6 +264,7 @@ fun LyricsView(
   LaunchedEffect(state.interactiveAccessNonce, state.accessUrl, isVisible) {
     if (isVisible && state.accessUrl != null && state.interactiveAccessNonce > handledAccessNonce) {
       handledAccessNonce = state.interactiveAccessNonce
+      activeAccessUrl = state.accessUrl
       showAccess = true
     }
   }
@@ -431,6 +439,7 @@ fun LyricsView(
         state.copy(
           lookupMessage = null,
           accessUrl = null,
+          accessPrompts = emptyList(),
           recoveryLabel = if (isLookupRecovery) null else state.recoveryLabel,
           recovery = if (isLookupRecovery) null else state.recovery,
         )
@@ -442,7 +451,8 @@ fun LyricsView(
         onRetry = repository::retry,
         onImport = importFile,
         onDownloadModel = repository::downloadModel,
-        onOpenAccess = { showAccess = true },
+        onOpenAccess = { activeAccessUrl = state.accessUrl; showAccess = true },
+        onOpenPrompt = openAccessPrompt,
         onDismissLookup = repository::dismissLookupStatus,
         showAhead = false,
         compactLookup = state.bookId == null,
@@ -550,15 +560,26 @@ fun LyricsView(
     text = { Column(Modifier.fillMaxWidth().heightIn(max = 480.dp)) {
       OutlinedTextField(query, { query = it }, label = { Text("Book title or author") }, singleLine = true, modifier = Modifier.fillMaxWidth())
       Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        TextProvider.entries.forEach { provider -> FilterChip(textProvider == provider, { textProvider = provider; search() }, label = { Text(provider.label) }) }
+        TextProvider.entries.forEach { provider ->
+          FilterChip(
+            selected = textProvider == provider,
+            onClick = {
+              val refreshSame = textProvider == provider
+              textProvider = provider
+              search(force = refreshSame)
+            },
+            label = { Text(provider.label) },
+          )
+        }
       }
-      TextButton(onClick = { search() }) { Text("Search") }
+      TextButton(onClick = { search(force = true) }) { Text("Search") }
       ReadAlongStatus(
-        state,
-        repository::retry,
-        importFile,
-        repository::downloadModel,
-        { showAccess = true },
+        state = state,
+        onRetry = repository::retry,
+        onImport = importFile,
+        onDownloadModel = repository::downloadModel,
+        onOpenAccess = { activeAccessUrl = state.accessUrl; showAccess = true },
+        onOpenPrompt = openAccessPrompt,
         modelSizeMb = speechModelTier.approximateMb,
         onDownloadModelTier = repository::downloadModelTier,
       )
@@ -710,12 +731,17 @@ fun LyricsView(
       onDismiss = { showBookNav = false },
     )
   }
-  if (showAccess && isVisible) state.accessUrl?.let { url ->
+  if (showAccess && isVisible) (activeAccessUrl ?: state.accessUrl)?.let { url ->
     SiteAccessDialog(
       url = url,
-      onDismiss = { showAccess = false },
+      isDownloadAccess = state.isDownloadAccess,
+      onDismiss = {
+        showAccess = false
+        activeAccessUrl = null
+      },
       onReady = { html, loadedUrl ->
         showAccess = false
+        activeAccessUrl = null
         repository.resumeSiteAccess(html, loadedUrl, state.track)
       },
       onImportLocalFile = importFile,
@@ -1180,8 +1206,9 @@ fun ReadAlongStatus(
   modelSizeMb: Int = SpeechModelTier.FAST.approximateMb,
   onDownloadModelTier: ((SpeechModelTier) -> Unit)? = null,
   textColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+  onOpenPrompt: ((SiteAccessPrompt) -> Unit)? = null,
 ) {
-  val hasLookupNotice = state.lookupMessage != null || state.accessUrl != null ||
+  val hasLookupNotice = state.lookupMessage != null || state.accessUrl != null || state.accessPrompts.isNotEmpty() ||
     (state.recovery == ReadAlongRecovery.RETRY && state.recoveryLabel in setOf("Retry search", "Retry ebook download"))
   val showCompactCard = compactLookup && hasLookupNotice && state.progressLabel == null
   Column(Modifier.fillMaxWidth()) {
@@ -1203,7 +1230,17 @@ fun ReadAlongStatus(
             Text(msg, style = MaterialTheme.typography.labelSmall, color = textColor, maxLines = 2, overflow = TextOverflow.Ellipsis)
           }
           FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            if (state.accessUrl != null) {
+            if (state.accessPrompts.isNotEmpty() && onOpenPrompt != null) {
+              state.accessPrompts.forEach { prompt ->
+                TextButton(
+                  onClick = { onOpenPrompt(prompt) },
+                  contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                  modifier = Modifier.defaultMinSize(minHeight = 32.dp),
+                ) {
+                  Text("Open ${prompt.provider.label}", style = MaterialTheme.typography.labelMedium)
+                }
+              }
+            } else if (state.accessUrl != null) {
               TextButton(onClick = onOpenAccess, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp), modifier = Modifier.defaultMinSize(minHeight = 32.dp)) {
                 Text("Open site access", style = MaterialTheme.typography.labelMedium)
               }
@@ -1232,7 +1269,31 @@ fun ReadAlongStatus(
       state.recoveryLabel?.let { label ->
         TextButton(onClick = if (state.recovery == ReadAlongRecovery.PICK_FILE) onImport else onRetry) { Text(label) }
       }
-      if (state.accessUrl != null) TextButton(onClick = onOpenAccess) { Text("Open site access") }
+      if (state.accessPrompts.isNotEmpty() && onOpenPrompt != null) {
+        FlowRow(
+          modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          state.accessPrompts.forEachIndexed { idx, prompt ->
+            if (state.editions.isEmpty() && idx == 0) {
+              FilledTonalButton(onClick = { onOpenPrompt(prompt) }) {
+                Text("Open ${prompt.provider.label}")
+              }
+            } else if (state.editions.isEmpty()) {
+              OutlinedButton(onClick = { onOpenPrompt(prompt) }) {
+                Text("Open ${prompt.provider.label}")
+              }
+            } else {
+              TextButton(onClick = { onOpenPrompt(prompt) }) {
+                Text("Open ${prompt.provider.label}")
+              }
+            }
+          }
+        }
+      } else if (state.accessUrl != null) {
+        TextButton(onClick = onOpenAccess) { Text("Open site access") }
+      }
     }
     if (state.preparingAhead && showAhead) Text("Preparing the next passage…", style = MaterialTheme.typography.labelSmall, color = textColor)
     if (state.phase == ReadAlongPhase.NEEDS_MODEL && state.modelProgress == null && !state.correction.isEditing) {
