@@ -340,7 +340,7 @@ class DesktopCoreTest {
     assertEquals(1, rbResults.size)
     assertEquals(TextProvider.RANDOMBOOK, rbResults.single().provider)
     assertEquals("English", rbResults.single().language)
-    assertEquals("0.8.0", DesktopPaths.APP_VERSION)
-    assertEquals(18, DesktopPaths.APP_BUILD)
+    assertEquals("0.8.1", DesktopPaths.APP_VERSION)
+    assertEquals(19, DesktopPaths.APP_BUILD)
   }
 }

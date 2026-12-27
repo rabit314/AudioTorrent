@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "com.example.audiotorrent"
-version = "0.8.0"
+version = "0.8.1"
 
 val appJavaRoot = rootProject.file("app/src/main/java")
 val appResRoot = rootProject.file("app/src/main/res")
@@ -127,7 +127,7 @@ compose.desktop {
     nativeDistributions {
       targetFormats(TargetFormat.AppImage)
       packageName = "AudioTorrent"
-      packageVersion = "0.8.0"
+      packageVersion = "0.8.1"
       description = "AudioTorrent — Portable Audiobook Streaming & Read-Along Player"
       vendor = "AudioTorrent"
       modules(

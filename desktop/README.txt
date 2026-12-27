@@ -1,8 +1,8 @@
-AudioTorrent - Windows x64 Portable (v0.8.0)
+AudioTorrent - Windows x64 Portable (v0.8.1)
 =============================================
 
 UNZIP AND GO. No installer, no extra downloads, and nothing left behind when deleted.
-Matches Android v0.8.0 (Build 18) feature parity.
+Matches Android v0.8.1 (Build 19) feature parity.
 
 Everything needed is bundled inside this folder: private Java 21 runtime,
 libtorrent4j, libmpv, ffmpeg, whisper-server, and ALL 3 Whisper English models
@@ -46,7 +46,8 @@ KEY FEATURES
   UTF-8/UTF-16/CP437 text viewer, EPUB/FB2 chapter previewer).
 - One-tap "Read-Along" attach for companion ebooks/subtitles bundled inside torrents,
   plus Open with system app, Reveal in File Explorer, and Save copy.
-- Theme-matched proportional playback progress fill on chapter rows, Mark Played/Unplayed,
+- Theme-matched proportional playback progress fill on chapter rows (clicking a row
+  opens Player paused; Play button starts playback immediately), Mark Played/Unplayed,
   and All / Unplayed / Played filters.
 - Discover & search AudiobookBay, HDAudiobooks (direct HTTP streaming), and LibriVox.
 - Drag and drop .torrent or ebook files onto the window (or use Add Magnet / Open .torrent).

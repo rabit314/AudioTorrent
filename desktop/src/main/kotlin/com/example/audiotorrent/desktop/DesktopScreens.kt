@@ -571,6 +571,7 @@ fun DesktopBookDetailScreen(
   onBack: () -> Unit,
   onPlayFile: (String, Int, List<AudioFile>) -> Unit,
   onShowMessage: (String) -> Unit,
+  onOpenFile: (String, Int, List<AudioFile>) -> Unit = onPlayFile,
 ) {
   val scope = rememberCoroutineScope()
   val hasNonAudio = !book.isDirectHttp && book.nonAudioFiles.isNotEmpty()
@@ -863,7 +864,7 @@ fun DesktopBookDetailScreen(
             modifier = Modifier
               .fillMaxWidth()
               .clip(RoundedCornerShape(10.dp))
-              .clickable { onPlayFile(book.infoHash, file.index, sortedAudio) },
+              .clickable { onOpenFile(book.infoHash, file.index, sortedAudio) },
           ) {
             Row(
               modifier = Modifier
@@ -1767,8 +1768,9 @@ fun DesktopAboutDialog(onDismiss: () -> Unit) {
         Text(DesktopPaths.dataDir.absolutePath, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
         Text("Bundled Whisper speech models (zero download needed): tiny.en-q8_0, base.en-q8_0, small.en-q5_1.", style = MaterialTheme.typography.bodySmall)
         HorizontalDivider()
-        Text("What's New in v0.8.0 (Matches Android v0.8.0)", style = MaterialTheme.typography.labelLarge)
+        Text("What's New in v0.8.1 (Matches Android v0.8.1)", style = MaterialTheme.typography.labelLarge)
         listOf(
+          "v0.8.1: Clicking an audio chapter row now opens the Player paused (preserving play/pause state if that track is already loaded), while the Play button starts playback immediately. Bundled ffmpeg already decodes .m4b audiobooks with malformed 0x12 0x12 AAC AudioSpecificConfig headers.",
           "Added Randombook (randombook.org, libgen.pw, libgen.xyz) as a fast, zero-CAPTCHA book-text source using its native JSON API and direct EPUB/PDF/FB2/TXT downloads.",
           "Fixed All Sources missing Z-Library fallback prompt: all providers search concurrently without slow/dead LibGen mirrors starving Z-Library, bare 403 mirrors rotate cleanly, and clear 'Open Z-Library' / 'Open WeLib' buttons appear automatically when direct sources return nothing.",
           "Fixed Z-Library downloads & site access: raised streaming download timeouts (60s read, unbounded streaming call timeout), preserved all cookies, added fresh /dl/ link retry & daily-limit detection, and kept verification popups interactive for downloads.",

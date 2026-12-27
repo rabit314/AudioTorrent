@@ -360,7 +360,13 @@ fun main(args: Array<String>) {
                         book = book,
                         onBack = { route = DesktopRoute.Library },
                         onPlayFile = { hash, idx, queue ->
-                          container.playback.requestPlayback(hash, idx, queueOverride = queue)
+                          container.playback.requestPlayback(hash, idx, queueOverride = queue, startPaused = false)
+                          route = DesktopRoute.Player
+                        },
+                        onOpenFile = { hash, idx, queue ->
+                          if (!(playback.hasMedia && playback.infoHash == hash && playback.fileIndex == idx)) {
+                            container.playback.requestPlayback(hash, idx, queueOverride = queue, startPaused = true)
+                          }
                           route = DesktopRoute.Player
                         },
                         onShowMessage = ::showMsg,

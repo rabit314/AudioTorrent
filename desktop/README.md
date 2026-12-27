@@ -1,8 +1,8 @@
-# AudioTorrent — Windows x64 Portable (`v0.8.0`)
+# AudioTorrent — Windows x64 Portable (`v0.8.1`)
 
 **Unzip and run. No installer, no downloads, and nothing left behind when you delete the folder.**
 
-Everything AudioTorrent needs is already inside this folder — including the Java runtime, `libtorrent4j`, `libmpv`, `ffmpeg`, `whisper-server`, and **all 3 Whisper English speech models** (`tiny.en-q8_0`, `base.en-q8_0`, and `small.en-q5_1`). Matches Android **`v0.8.0` (Build 18)** feature parity.
+Everything AudioTorrent needs is already inside this folder — including the Java runtime, `libtorrent4j`, `libmpv`, `ffmpeg`, `whisper-server`, and **all 3 Whisper English speech models** (`tiny.en-q8_0`, `base.en-q8_0`, and `small.en-q5_1`). Matches Android **`v0.8.1` (Build 19)** feature parity.
 
 ---
 
@@ -54,7 +54,7 @@ AudioTorrent\
 - **Search:** Open **Search** in the left bar to search across one or all 3 audio sources, clear queries with `×`, manage recent searches, load more pages, or bookmark books to **Wishlist**.
 - **Add your own:** Click **Add Magnet** or **Open .torrent** — or **drag and drop** a `.torrent` file straight onto the AudioTorrent window (including non-audio-only torrents).
 - **Command-line launch (optional):** `AudioTorrent.exe "magnet:?..."` or `AudioTorrent.exe "C:\path\to\book.torrent"`.
-- **Playback Progress, Persistent Sort & Library Order:** **My Audiobooks** automatically keeps the currently playing / most recently played book on top. Chapter rows display a theme-matched proportional playback progress fill and accent bar. Toggle **Mark played / Mark unplayed** per track, filter by **All / Unplayed / Played**, persist **Torrent Order** vs **Path / Name** sorting per book (synced with the player queue), default mixed torrents to **Audio**, click **Resume** to jump straight to the next unfinished chapter, or delete individual local files without removing the book.
+- **Playback Progress, Persistent Sort & Library Order:** **My Audiobooks** automatically keeps the currently playing / most recently played book on top. Chapter rows display a theme-matched proportional playback progress fill and accent bar; clicking an audio row opens the Player paused (preserving play/pause if already loaded), while clicking **Play** starts playback immediately. Toggle **Mark played / Mark unplayed** per track, filter by **All / Unplayed / Played**, persist **Torrent Order** vs **Path / Name** sorting per book (synced with the player queue), default mixed torrents to **Audio**, click **Resume** to jump straight to the next unfinished chapter, or delete individual local files without removing the book.
 
 ### Non-Audio Torrent Files & Built-In Viewers (`v0.7.0`)
 - **All / Audio / Other filters:** Mixed torrents display images, PDFs, EPUB/FB2 ebooks, text/NFO/CUE/SRT/LRC notes, videos, and archives alongside audio chapters with unified search and per-file downloads.
