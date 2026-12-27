@@ -31,6 +31,7 @@ object DesktopSiteAccessDialog {
   fun open(
     url: String,
     title: String = "Site Verification — AudioTorrent",
+    isDownloadAccess: Boolean = false,
     onResultHtml: (html: String, finalUrl: String) -> Unit,
     onClosed: () -> Unit = {},
   ) {
@@ -53,7 +54,11 @@ object DesktopSiteAccessDialog {
           bar.layout = GridLayout(4, false)
 
           val statusLabel = Label(bar, SWT.NONE)
-          statusLabel.text = "Complete verification if prompted, then click Use This Page or Download."
+          statusLabel.text = if (isDownloadAccess) {
+            "Sign in or complete any check below, then click Download on the book page (or Use This Page)."
+          } else {
+            "Complete verification if prompted, then click Use This Page or Download."
+          }
           statusLabel.layoutData = GridData(SWT.FILL, SWT.CENTER, true, false)
 
           val browser = try {
@@ -79,13 +84,18 @@ object DesktopSiteAccessDialog {
 
           val closeBtn = Button(bar, SWT.PUSH)
           closeBtn.text = "Close"
-          closeBtn.addListener(SWT.Selection) { shell.close() }
+          closeBtn.addListener(SWT.Selection) {
+            syncCookies(browser)
+            shell.close()
+          }
 
           browser.addLocationListener(object : LocationAdapter() {
             override fun changing(event: LocationEvent) {
               val loc = event.location.orEmpty()
               val lower = loc.lowercase()
-              if (lower.contains(".epub") || lower.contains(".pdf") || lower.contains(".fb2") || lower.contains("/get.php") || lower.contains("/dl/")) {
+              if (lower.contains(".epub") || lower.contains(".pdf") || lower.contains(".fb2") ||
+                lower.contains("/get.php") || lower.contains("/dl/") || lower.contains("/api/file/")
+              ) {
                 syncCookies(browser)
                 val html = CatalogDownloadBridge.encode(
                   downloadUrl = loc,

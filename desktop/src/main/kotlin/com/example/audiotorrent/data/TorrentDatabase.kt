@@ -467,6 +467,32 @@ class TorrentDatabase(
 
   fun getLatestPlayedBook(): ListeningHistoryItem? = getListeningHistory(1).firstOrNull()
 
+  fun getBookSortTimestamps(): Map<String, BookSortTimestamps> = runCatching {
+    query(
+      """
+      SELECT t.info_hash,
+             COALESCE(p.max_updated, 0) AS last_played_at,
+             t.added_at
+      FROM torrents t
+      LEFT JOIN (
+        SELECT info_hash, MAX(updated_at) AS max_updated
+        FROM playback_state
+        WHERE updated_at > 0
+        GROUP BY info_hash
+      ) p ON p.info_hash = t.info_hash
+      """.trimIndent(),
+    ) { rs ->
+      buildMap {
+        while (rs.next()) {
+          put(
+            rs.getString(1),
+            BookSortTimestamps(lastPlayedAt = rs.getLong(2), addedAt = rs.getLong(3)),
+          )
+        }
+      }
+    }
+  }.getOrDefault(emptyMap())
+
   fun recordPlaybackHistory(infoHash: String, fileIndex: Int, fileName: String, positionMs: Long, durationMs: Long) {
     if (positionMs <= 0L && durationMs <= 0L) return
     runCatching {

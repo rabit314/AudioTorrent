@@ -231,12 +231,25 @@ class ReadAlongStore(private val database: TorrentDatabase) {
   ) { rs -> buildList { while (rs.next()) add(rs.getLong(1)..rs.getLong(2)) } }
 
   fun retryWindow(track: ReadAlongTrack, bookId: String, startMs: Long, endMs: Long = startMs + 20_000L, clearTimingsInWindow: Boolean = false) {
+    retryWindowsRange(track, bookId, startMs, endMs, clearTimingsInRange = clearTimingsInWindow)
+  }
+
+  fun retryWindowsRange(
+    track: ReadAlongTrack,
+    bookId: String,
+    startMs: Long,
+    endMs: Long,
+    clearTimingsInRange: Boolean = false,
+  ) {
+    if (endMs <= startMs) return
     database.inTransaction { conn ->
-      conn.prepareStatement("DELETE FROM readalong_windows WHERE info_hash = ? AND file_index = ? AND book_id = ? AND start_ms <= ? AND end_ms > ?").use { ps ->
+      conn.prepareStatement(
+        "DELETE FROM readalong_windows WHERE info_hash = ? AND file_index = ? AND book_id = ? AND start_ms < ? AND end_ms > ?"
+      ).use { ps ->
         ps.setString(1, track.infoHash); ps.setInt(2, track.fileIndex); ps.setString(3, bookId)
-        ps.setLong(4, startMs); ps.setLong(5, startMs); ps.executeUpdate()
+        ps.setLong(4, endMs); ps.setLong(5, startMs); ps.executeUpdate()
       }
-      if (clearTimingsInWindow) {
+      if (clearTimingsInRange) {
         val overlapFloor = (startMs - 500L).coerceAtLeast(0L)
         conn.prepareStatement(
           "DELETE FROM readalong_timings WHERE info_hash = ? AND file_index = ? AND book_id = ? AND " +
@@ -245,6 +258,56 @@ class ReadAlongStore(private val database: TorrentDatabase) {
           ps.setString(1, track.infoHash); ps.setInt(2, track.fileIndex); ps.setString(3, bookId)
           ps.setLong(4, startMs); ps.setLong(5, endMs)
           ps.setLong(6, overlapFloor); ps.setLong(7, startMs); ps.setLong(8, endMs)
+          ps.executeUpdate()
+        }
+      }
+    }
+  }
+
+  fun replaceWindowTimings(
+    track: ReadAlongTrack,
+    bookId: String,
+    startMs: Long,
+    endMs: Long,
+    lines: List<TimedLine>,
+    complete: Boolean = true,
+    persistText: Boolean = false,
+  ) {
+    database.inTransaction { conn ->
+      val current = conn.prepareStatement("SELECT book_id FROM readalong_tracks WHERE info_hash = ? AND file_index = ?").use { ps ->
+        ps.setString(1, track.infoHash); ps.setInt(2, track.fileIndex)
+        ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+      }
+      if (current != bookId) return@inTransaction
+      if (lines.any { it.isTimed }) {
+        val overlapFloor = (startMs - 500L).coerceAtLeast(0L)
+        conn.prepareStatement(
+          "DELETE FROM readalong_timings WHERE info_hash = ? AND file_index = ? AND book_id = ? AND " +
+            "((start_ms >= ? AND start_ms < ?) OR (start_ms >= ? AND ((start_ms + end_ms) / 2) >= ? AND ((start_ms + end_ms) / 2) < ?))"
+        ).use { ps ->
+          ps.setString(1, track.infoHash); ps.setInt(2, track.fileIndex); ps.setString(3, bookId)
+          ps.setLong(4, startMs); ps.setLong(5, endMs)
+          ps.setLong(6, overlapFloor); ps.setLong(7, startMs); ps.setLong(8, endMs)
+          ps.executeUpdate()
+        }
+        conn.prepareStatement(
+          "INSERT OR REPLACE INTO readalong_timings(info_hash, file_index, book_id, sentence_id, start_ms, end_ms, text) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        ).use { ps ->
+          lines.filter { it.isTimed }.forEach { line ->
+            ps.setString(1, track.infoHash); ps.setInt(2, track.fileIndex); ps.setString(3, bookId)
+            ps.setLong(4, line.id); ps.setLong(5, line.startTimeMs); ps.setLong(6, line.endTimeMs)
+            ps.setString(7, if (persistText) line.text else "")
+            ps.addBatch()
+          }
+          ps.executeBatch()
+        }
+      }
+      if (complete) {
+        conn.prepareStatement(
+          "INSERT OR REPLACE INTO readalong_windows(info_hash, file_index, book_id, start_ms, end_ms) VALUES (?, ?, ?, ?, ?)"
+        ).use { ps ->
+          ps.setString(1, track.infoHash); ps.setInt(2, track.fileIndex); ps.setString(3, bookId)
+          ps.setLong(4, startMs); ps.setLong(5, endMs)
           ps.executeUpdate()
         }
       }

@@ -39,11 +39,11 @@ data class DesktopTrackSnapshot(
 )
 
 /**
- * Full v0.7.0 Read-Along & Whisper Script repository for Windows Desktop.
- * Supports explicit lookup across LibGen -> Z-Library -> WeLib -> Project Gutenberg,
+ * Full v0.8.0 Read-Along & Whisper Script repository for Windows Desktop.
+ * Supports explicit lookup across Randombook -> LibGen -> Z-Library -> WeLib -> Project Gutenberg,
  * local & bundled-torrent EPUB/PDF/FB2/TXT/LRC/SRT import (with embedded images),
  * pre-bundled Whisper models, hysteresis lookahead, load-time corrupted-timing self-healing,
- * cross-window word stitching, and TXT/SRT export.
+ * multi-window passage re-sync, cross-window word stitching, and TXT/SRT export.
  */
 class DesktopReadAlongRepository(
   private val database: TorrentDatabase,
@@ -55,6 +55,7 @@ class DesktopReadAlongRepository(
     libgen = LibGenClient(),
     welib = WeLibClient(),
     zlibrary = ZLibraryClient(),
+    randombook = RandombookClient(),
   ),
   private val whisper: DesktopWhisperEngine = DesktopWhisperEngine(),
 ) : AutoCloseable {
@@ -79,6 +80,7 @@ class DesktopReadAlongRepository(
   private var lastSyncSpeedRatio: Float? = null
   private var lastWindowEndMs = -1L
   private var lastWindowTailWords: List<SpeechWord> = emptyList()
+  private val retryReplaceWindowStarts = HashSet<Long>()
 
   @Volatile private var readerVisible = false
 
@@ -322,7 +324,16 @@ class DesktopReadAlongRepository(
     activePendingEdition = null
     searchJob?.cancel()
     searchJob = scope.launch {
-      mutable.update { it.copy(searching = true, lookupMessage = "Searching ${provider.label}…", accessUrl = null, editions = emptyList()) }
+      mutable.update {
+        it.copy(
+          searching = true,
+          lookupMessage = "Searching ${provider.label}…",
+          accessUrl = null,
+          accessPrompts = emptyList(),
+          isDownloadAccess = false,
+          editions = emptyList(),
+        )
+      }
       try {
         val result = runInterruptible(Dispatchers.IO) { catalog.lookup(request) }
         val ranked = BookSearch.rank(result.editions, request.query, request.title, request.author)
@@ -332,6 +343,8 @@ class DesktopReadAlongRepository(
             searching = false,
             editions = ranked,
             accessUrl = result.accessUrl,
+            accessPrompts = result.accessPrompts,
+            isDownloadAccess = false,
             lookupMessage = result.message ?: if (ranked.isEmpty()) "No matching editions found." else null,
             interactiveAccessNonce = if (triggerDialog) it.interactiveAccessNonce + 1L else it.interactiveAccessNonce,
           )
@@ -340,10 +353,13 @@ class DesktopReadAlongRepository(
         throw ce
       } catch (site: SiteAccessRequired) {
         val triggerDialog = provider in setOf(TextProvider.WELIB, TextProvider.ZLIBRARY, TextProvider.LIBGEN)
+        val promptProvider = if (provider == TextProvider.ALL) TextProvider.ZLIBRARY else provider
         mutable.update {
           it.copy(
             searching = false,
             accessUrl = site.url,
+            accessPrompts = listOf(SiteAccessPrompt(promptProvider, site.url, site.message)),
+            isDownloadAccess = false,
             lookupMessage = site.message,
             interactiveAccessNonce = if (triggerDialog) it.interactiveAccessNonce + 1L else it.interactiveAccessNonce,
           )
@@ -354,19 +370,32 @@ class DesktopReadAlongRepository(
     }
   }
 
+  fun clearPendingDownloadForSearch() {
+    activePendingEdition = null
+    mutable.update { it.copy(isDownloadAccess = false) }
+  }
+
   fun acceptRenderedSearch(renderedHtml: String, pageUrl: String? = null) {
     val request = activeLookupRequest
     val edition = activePendingEdition
     val targetUrl = pageUrl ?: mutable.value.accessUrl.orEmpty()
+    if (targetUrl.isNotBlank()) {
+      (catalog as? VerifiedHostAware)?.noteVerifiedUrl(targetUrl)
+    }
     if (edition != null) {
       downloadEdition(edition, renderedHtml)
       return
     }
     val provider = when {
+      targetUrl.contains("randombook", true) || targetUrl.contains("libgen.pw", true) || targetUrl.contains("libgen.xyz", true) -> TextProvider.RANDOMBOOK
       targetUrl.contains("welib", true) || renderedHtml.contains("aarecord-list", true) -> TextProvider.WELIB
       targetUrl.contains("z-lib", true) || targetUrl.contains("1lib", true) || targetUrl.contains("z-library", true) || renderedHtml.contains("z-bookcard", true) -> TextProvider.ZLIBRARY
       targetUrl.contains("libgen", true) || renderedHtml.contains("tablelibgen", true) -> TextProvider.LIBGEN
       else -> request?.provider ?: TextProvider.LIBGEN
+    }
+    if (provider == TextProvider.RANDOMBOOK && request != null) {
+      searchBooks(request.query, request.author, request.provider)
+      return
     }
     val parsed = when (provider) {
       TextProvider.WELIB -> WeLibClient.parseResults(renderedHtml, targetUrl.ifBlank { WeLibClient.BASE })
@@ -379,6 +408,8 @@ class DesktopReadAlongRepository(
         editions = ranked,
         searching = false,
         accessUrl = if (ranked.isNotEmpty()) null else it.accessUrl,
+        accessPrompts = if (ranked.isNotEmpty()) emptyList() else it.accessPrompts,
+        isDownloadAccess = false,
         lookupMessage = if (ranked.isNotEmpty()) "Loaded ${ranked.size} editions from verification browser." else "No books found on that page yet.",
       )
     }
@@ -389,12 +420,28 @@ class DesktopReadAlongRepository(
     activePendingEdition = edition
     searchJob?.cancel()
     searchJob = scope.launch {
-      mutable.update { it.copy(searching = true, lookupMessage = "Downloading ${edition.title}…", accessUrl = null) }
+      mutable.update {
+        it.copy(
+          searching = true,
+          lookupMessage = "Downloading ${edition.title}…",
+          accessUrl = null,
+          accessPrompts = emptyList(),
+          isDownloadAccess = false,
+        )
+      }
       try {
         val (bytes, fileName, mime) = runInterruptible(Dispatchers.IO) { catalog.download(edition, renderedHtml) }
         importBytes(bytes, fileName, mime, snap)
         activePendingEdition = null
-        mutable.update { it.copy(searching = false, lookupMessage = null) }
+        mutable.update {
+          it.copy(
+            searching = false,
+            accessUrl = null,
+            accessPrompts = emptyList(),
+            isDownloadAccess = false,
+            lookupMessage = null,
+          )
+        }
       } catch (ce: CancellationException) {
         throw ce
       } catch (site: SiteAccessRequired) {
@@ -403,6 +450,8 @@ class DesktopReadAlongRepository(
           it.copy(
             searching = false,
             accessUrl = site.url,
+            accessPrompts = listOf(SiteAccessPrompt(edition.provider, site.url, site.message)),
+            isDownloadAccess = true,
             lookupMessage = site.message,
             interactiveAccessNonce = if (autoOpen) it.interactiveAccessNonce + 1L else it.interactiveAccessNonce,
           )
@@ -629,6 +678,39 @@ class DesktopReadAlongRepository(
     restingAtHorizon = false
   }
 
+  fun retryCurrentPassage() {
+    val snap = lastTrack ?: return
+    val book = currentBook ?: return
+    val track = mutable.value.track ?: return
+    if (snap.durationMs <= 0L) return
+    val base = (snap.positionMs.coerceAtLeast(0L) / 20_000L) * 20_000L
+    val spanEnd = minOf(base + 40_000L, snap.durationMs)
+    scope.launch {
+      store.retryWindowsRange(
+        track = track,
+        bookId = book.id,
+        startMs = base,
+        endMs = spanEnd,
+        clearTimingsInRange = book.source == TextSyncSource.WHISPER_SCRIPT,
+      )
+      if (book.source == TextSyncSource.NARRATION) {
+        var cursor = base
+        while (cursor < spanEnd) {
+          retryReplaceWindowStarts += cursor
+          cursor += 20_000L
+        }
+      } else {
+        baseTimings.entries.removeAll { (_, line) ->
+          val mid = (line.startTimeMs + line.endTimeMs) / 2L
+          line.startTimeMs in base until spanEnd || mid in base until spanEnd
+        }
+      }
+      lastWindowEndMs = -1L
+      lastWindowTailWords = emptyList()
+      restingAtHorizon = false
+    }
+  }
+
   fun exportCurrentScriptTxt(): String {
     val st = mutable.value
     return ScriptExporter.toPlainText(st.title ?: "Transcript", st.lines)
@@ -739,11 +821,27 @@ class DesktopReadAlongRepository(
 
         val hintIdx = anchorHintSentenceIndex(windowStartMs)
           ?: chapterHint?.let { ch -> sentences.indexOfFirst { it.chapterIndex == ch }.takeIf { it >= 0 } }
-        val matched = matcher?.align(combinedWords, hintIdx).orEmpty()
-        val filtered = filterMonotonic(matched)
-        val newLines = filtered.filter { it.id !in baseTimings }
-        store.saveWindow(track, book.id, windowStartMs, windowEndMs, newLines, complete = true, persistText = false)
-        newLines.forEach { baseTimings[it.id] = it }
+        var matched = matcher?.align(combinedWords, hintIdx).orEmpty()
+        if (matched.isEmpty() && combinedWords !== shifted && shifted.isNotEmpty()) {
+          matched = matcher?.align(shifted, hintIdx).orEmpty()
+        }
+        if (matched.isEmpty() && hintIdx != null) {
+          matched = matcher?.align(combinedWords, null).orEmpty()
+        }
+        val replaceMode = retryReplaceWindowStarts.remove(windowStartMs)
+        val filtered = filterMonotonic(matched, excludeRange = if (replaceMode) windowStartMs until windowEndMs else null)
+        if (replaceMode && filtered.isNotEmpty()) {
+          store.replaceWindowTimings(track, book.id, windowStartMs, windowEndMs, filtered, complete = true, persistText = false)
+          baseTimings.entries.removeAll { (_, line) ->
+            val mid = (line.startTimeMs + line.endTimeMs) / 2L
+            line.startTimeMs in windowStartMs until windowEndMs || mid in windowStartMs until windowEndMs
+          }
+          filtered.forEach { baseTimings[it.id] = it }
+        } else {
+          val newLines = filtered.filter { it.id !in baseTimings }
+          store.saveWindow(track, book.id, windowStartMs, windowEndMs, newLines, complete = true, persistText = false)
+          newLines.forEach { baseTimings[it.id] = it }
+        }
       }
 
       if (currentBook?.id == book.id && mutable.value.track == track) {
@@ -790,13 +888,15 @@ class DesktopReadAlongRepository(
     return sentences.indexOfFirst { it.id == bestId }.takeIf { it >= 0 }
   }
 
-  private fun filterMonotonic(matches: List<TimedLine>): List<TimedLine> {
+  private fun filterMonotonic(matches: List<TimedLine>, excludeRange: LongRange? = null): List<TimedLine> {
     if (matches.isEmpty() || sentences.isEmpty()) return matches
     val idxById = HashMap<Long, Int>(sentences.size)
     sentences.forEachIndexed { idx, s -> idxById[s.id] = idx }
     val anchors = baseTimings.values
       .asSequence()
-      .filter { it.isTimed }
+      .filter { line ->
+        line.isTimed && (excludeRange == null || (line.startTimeMs !in excludeRange && ((line.startTimeMs + line.endTimeMs) / 2L) !in excludeRange))
+      }
       .mapNotNull { line -> idxById[line.id]?.let { Triple(it, line.startTimeMs, line.endTimeMs) } }
       .sortedBy { it.first }
       .toList()

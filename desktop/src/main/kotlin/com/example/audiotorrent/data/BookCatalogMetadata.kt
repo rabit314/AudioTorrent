@@ -24,6 +24,15 @@ class BookCatalogMetadata {
     preferences.edit { putBoolean("$hash:scriptMode", enabled) }
   }
 
+  fun fileSortOrder(hash: String): FileSortOrder =
+    preferences.getString("$hash:sortOrder", null)
+      ?.let { runCatching { FileSortOrder.valueOf(it) }.getOrNull() }
+      ?: FileSortOrder.TORRENT_ORDER
+
+  fun saveFileSortOrder(hash: String, order: FileSortOrder) {
+    preferences.edit { putString("$hash:sortOrder", order.name) }
+  }
+
   fun book(hash: String): CatalogBook? = preferences.getString("$hash:book", null)?.let { json ->
     books[hash]?.takeIf { it.first == json }?.let { return it.second }
     runCatching {
@@ -67,6 +76,7 @@ class BookCatalogMetadata {
       remove("$hash:book")
       remove("$hash:speed")
       remove("$hash:scriptMode")
+      remove("$hash:sortOrder")
     }
   }
 }

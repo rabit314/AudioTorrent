@@ -1,8 +1,8 @@
-AudioTorrent - Windows x64 Portable (v0.7.0)
+AudioTorrent - Windows x64 Portable (v0.8.0)
 =============================================
 
 UNZIP AND GO. No installer, no extra downloads, and nothing left behind when deleted.
-Matches Android v0.7.0 (Build 14) feature parity.
+Matches Android v0.8.0 (Build 18) feature parity.
 
 Everything needed is bundled inside this folder: private Java 21 runtime,
 libtorrent4j, libmpv, ffmpeg, whisper-server, and ALL 3 Whisper English models
@@ -50,7 +50,14 @@ KEY FEATURES
   and All / Unplayed / Played filters.
 - Discover & search AudiobookBay, HDAudiobooks (direct HTTP streaming), and LibriVox.
 - Drag and drop .torrent or ebook files onto the window (or use Add Magnet / Open .torrent).
-- Read-along text lookup: LibGen -> Z-Library -> WeLib -> Project Gutenberg (with file sizes).
+- Read-along text lookup: Randombook (randombook.org / libgen.pw / libgen.xyz) ->
+  LibGen -> Z-Library -> WeLib -> Project Gutenberg (with file sizes, concurrent
+  All Sources search, guaranteed Z-Library prompt when direct sources fail, and
+  hardened Z-Library download retries & timeouts).
+- Last-played-first My Audiobooks sorting, persistent per-book Torrent Order vs
+  Path / Name sorting synced with playback queues, Audio default tab on mixed torrents,
+  and full-recall AudiobookBay & LibriVox search.
+- Multi-window "Re-sync passage" and enhanced Read-Along alignment recovery.
 - All 3 Whisper speech models pre-bundled for offline sync & script generation:
     Fast (tiny.en-q8_0, 44 MB)
     Accurate (base.en-q8_0, 82 MB) - default

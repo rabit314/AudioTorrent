@@ -1,8 +1,8 @@
-# AudioTorrent — Windows x64 Portable (`v0.7.0`)
+# AudioTorrent — Windows x64 Portable (`v0.8.0`)
 
 **Unzip and run. No installer, no downloads, and nothing left behind when you delete the folder.**
 
-Everything AudioTorrent needs is already inside this folder — including the Java runtime, `libtorrent4j`, `libmpv`, `ffmpeg`, `whisper-server`, and **all 3 Whisper English speech models** (`tiny.en-q8_0`, `base.en-q8_0`, and `small.en-q5_1`). Matches Android **`v0.7.0` (Build 14)** feature parity.
+Everything AudioTorrent needs is already inside this folder — including the Java runtime, `libtorrent4j`, `libmpv`, `ffmpeg`, `whisper-server`, and **all 3 Whisper English speech models** (`tiny.en-q8_0`, `base.en-q8_0`, and `small.en-q5_1`). Matches Android **`v0.8.0` (Build 18)** feature parity.
 
 ---
 
@@ -54,7 +54,7 @@ AudioTorrent\
 - **Search:** Open **Search** in the left bar to search across one or all 3 audio sources, clear queries with `×`, manage recent searches, load more pages, or bookmark books to **Wishlist**.
 - **Add your own:** Click **Add Magnet** or **Open .torrent** — or **drag and drop** a `.torrent` file straight onto the AudioTorrent window (including non-audio-only torrents).
 - **Command-line launch (optional):** `AudioTorrent.exe "magnet:?..."` or `AudioTorrent.exe "C:\path\to\book.torrent"`.
-- **Playback Progress & Filtering:** Chapter rows display a theme-matched proportional playback progress fill and accent bar. Toggle **Mark played / Mark unplayed** per track, filter by **All / Unplayed / Played**, toggle **Natural order / Source order**, click **Resume** to jump straight to the next unfinished chapter, or delete individual local files without removing the book.
+- **Playback Progress, Persistent Sort & Library Order:** **My Audiobooks** automatically keeps the currently playing / most recently played book on top. Chapter rows display a theme-matched proportional playback progress fill and accent bar. Toggle **Mark played / Mark unplayed** per track, filter by **All / Unplayed / Played**, persist **Torrent Order** vs **Path / Name** sorting per book (synced with the player queue), default mixed torrents to **Audio**, click **Resume** to jump straight to the next unfinished chapter, or delete individual local files without removing the book.
 
 ### Non-Audio Torrent Files & Built-In Viewers (`v0.7.0`)
 - **All / Audio / Other filters:** Mixed torrents display images, PDFs, EPUB/FB2 ebooks, text/NFO/CUE/SRT/LRC notes, videos, and archives alongside audio chapters with unified search and per-file downloads.
@@ -75,7 +75,7 @@ AudioTorrent\
   - `→` (Right arrow) — Forward 30 seconds
 
 ### Synchronized Read-Along, Book Images & Whisper Scripts
-- **Find book text:** Inside the Player, click **Find book text** (or **Replace edition**) to search **LibGen → Z-Library → WeLib → Project Gutenberg**, showing subtle file sizes (`KB/MB/GB`) when available.
+- **Find book text:** Inside the Player, click **Find book text** (or **Replace edition**) to search **Randombook (`randombook.org`, `libgen.pw`, `libgen.xyz`) → LibGen → Z-Library → WeLib → Project Gutenberg**, showing subtle file sizes (`KB/MB/GB`) when available. When direct sources return no editions, clear **Open Z-Library** / **Open WeLib** prompt buttons appear automatically.
 - **Import local books:** Click **Import file** (or drag and drop `.epub`, `.pdf`, `.fb2`, `.txt`, `.lrc`, or `.srt` onto the window while a book is open), or attach a bundled torrent book in one click.
 - **Embedded book images:** Illustrations inside EPUB, PDF, and FB2 appear inline in the reader. Click any image to open the full-screen viewer with **mouse-wheel zoom**, **click-drag pan**, and **double-click reset**.
 - **All 3 Whisper Models Pre-Bundled (offline-ready, no downloads):**
@@ -83,7 +83,7 @@ AudioTorrent\
   - **Accurate (`base.en-q8_0`, 82 MB)** — default balanced choice for desktop CPUs.
   - **High Accuracy (`small.en-q5_1`, 190 MB)** — best punctuation and hard accents on modern PCs.
 - **Generate script from audio:** Click **Generate script** if no ebook exists, then export via the Tune (`⚙`) button → **Export .txt**, **Export .srt**, or **Export book**.
-- **Sync controls:** Click the status chip (`Synced` / `Syncing…`) to switch speech models, lookahead horizon (**Playhead +1 min**, **Balanced 5m/3m**, **Extended 15m/10m**, **Full track**), text size, Serif/Sans font, or nudge sync offset (`±0.5s`). Long-press any sentence to sync it to the current audio position.
+- **Sync controls:** Click the status chip (`Synced` / `Syncing…`) to switch speech models, lookahead horizon (**Playhead +1 min**, **Balanced 5m/3m**, **Extended 15m/10m**, **Full track**), text size, Serif/Sans font, nudge sync offset (`±0.5s`), or click **Re-sync passage** to re-align a multi-window span. Long-press any sentence to sync it to the current audio position.
 - **Site verification popup:** If LibGen, WeLib, or Z-Library asks you to verify you're human or log in, a built-in Edge WebView2 window opens (saving cookies strictly inside `data\webview\`). Complete the check and click **Use This Page** (or **Download**). If Windows WebView2 Runtime is missing on an older PC, click **Open in Browser** to download manually and import the file.
 
 ### Themes

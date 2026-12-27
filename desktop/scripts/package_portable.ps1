@@ -1,6 +1,6 @@
 ﻿param(
-  [string]$Version = "0.7.0",
-  [string]$OutZip = "d:\Work\Projects\AudioTorrent\exports\AudioTorrent-v0.7.0-win64-portable.zip",
+  [string]$Version = "0.8.0",
+  [string]$OutZip = "d:\Work\Projects\AudioTorrent\exports\AudioTorrent-v0.8.0-win64-portable.zip",
   [switch]$SkipGradleBuild
 )
 

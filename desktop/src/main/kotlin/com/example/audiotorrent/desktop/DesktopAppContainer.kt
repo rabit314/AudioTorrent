@@ -1,10 +1,12 @@
 package com.example.audiotorrent.desktop
 
 import com.example.audiotorrent.data.BookCatalogMetadata
+import com.example.audiotorrent.data.BookSortTimestamps
 import com.example.audiotorrent.data.PreviewFile
 import com.example.audiotorrent.data.TorrentDatabase
 import com.example.audiotorrent.data.TorrentPreview
 import com.example.audiotorrent.data.TorrentUi
+import com.example.audiotorrent.data.sortLibraryBooks
 import com.example.audiotorrent.data.audiobookbay.AudioBookBayClient
 import com.example.audiotorrent.data.audiobookbay.AudioBookDetail
 import com.example.audiotorrent.data.audiobookbay.AudioBookSource
@@ -24,9 +26,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
@@ -47,12 +52,7 @@ class DesktopAppContainer : AutoCloseable {
   val hdaudiobooks = HdAudiobooksClient()
   val catalog = AudiobookCatalog(audiobookbay, librivox, hdaudiobooks)
 
-  val library: StateFlow<List<TorrentUi>> =
-    combine(torrentEngine.torrents, directEngine.books) { torrents, direct ->
-      (torrents + direct).sortedByDescending { book ->
-        database.getTorrent(book.infoHash)?.addedAt ?: 0L
-      }
-    }.stateIn(scope, SharingStarted.Eagerly, emptyList())
+  private val bookSortTimestamps = MutableStateFlow<Map<String, BookSortTimestamps>>(emptyMap())
 
   val readAlong = DesktopReadAlongRepository(database, catalogMetadata, preferences, models)
   val playback = DesktopPlaybackController(
@@ -65,6 +65,21 @@ class DesktopAppContainer : AutoCloseable {
     libraryProvider = { library.value },
   )
 
+  private val activePlaybackHash = playback.state
+    .map { if (it.hasMedia) it.infoHash else null }
+    .distinctUntilChanged()
+
+  val library: StateFlow<List<TorrentUi>> =
+    combine(torrentEngine.torrents, directEngine.books, bookSortTimestamps, activePlaybackHash) { torrents, direct, timestamps, activeHash ->
+      sortLibraryBooks(torrents + direct, timestamps, activeHash)
+    }.stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+  fun refreshBookSortTimestamps() {
+    scope.launch {
+      bookSortTimestamps.value = database.getBookSortTimestamps()
+    }
+  }
+
   val homeDiscovery = HomeDiscoveryFeed(
     initialSource = AudioBookSource.entries.firstOrNull { it.name == homePrefs.getString("source", null) }
       ?: AudioBookSource.AUDIOBOOKBAY,
@@ -74,12 +89,14 @@ class DesktopAppContainer : AutoCloseable {
   )
 
   init {
+    refreshBookSortTimestamps()
     playback.onPlaybackProgressPersisted = { infoHash ->
       if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
         directEngine.notifyPlaybackStateChanged()
       } else {
         torrentEngine.notifyPlaybackStateChanged()
       }
+      refreshBookSortTimestamps()
     }
     streamServer.start()
     homeDiscovery.ensureLoaded()
@@ -167,9 +184,10 @@ class DesktopAppContainer : AutoCloseable {
         coverUrl = preview.coverUrl,
         catalogTitle = preview.title,
         catalogBook = detail?.catalogBook,
-      )
+      ).also { if (it.isSuccess) refreshBookSortTimestamps() }
       detail != null -> addAudiobook(detail)
       !preview.magnetUri.isNullOrBlank() -> torrentEngine.addMagnet(preview.magnetUri, preview.coverUrl, detail?.catalogBook)
+        .also { if (it.isSuccess) refreshBookSortTimestamps() }
       else -> Result.failure(IllegalStateException("Nothing to add from this preview."))
     }
   } catch (ce: CancellationException) {
@@ -193,7 +211,7 @@ class DesktopAppContainer : AutoCloseable {
         )
       }
       else -> torrentEngine.addMagnet(detail.magnetUri, detail.coverUrl, detail.catalogBook)
-    }
+    }.also { if (it.isSuccess) refreshBookSortTimestamps() }
   } catch (ce: CancellationException) {
     throw ce
   } catch (t: Throwable) {
@@ -269,6 +287,7 @@ class DesktopAppContainer : AutoCloseable {
     scope.launch {
       if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) directEngine.deleteBook(infoHash, deleteFiles)
       else torrentEngine.deleteTorrent(infoHash, deleteFiles)
+      refreshBookSortTimestamps()
       playback.notifyHistoryChanged()
     }
   }

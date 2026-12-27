@@ -292,4 +292,55 @@ class DesktopCoreTest {
       assertEquals("Unexpected size for ${tier.fileName}", tier.exactBytes, file.length())
     }
   }
+
+  @Test
+  fun v080DesktopParityCoversLastPlayedSortPersistentSortReSyncAndRandombook() {
+    val dbFile = File(temp.root, "parity_v080.db")
+    val imgDir = File(temp.root, "parity_imgs")
+    TorrentDatabase(dbFile, imgDir).use { db ->
+      db.saveTorrent(SavedTorrent("h1", "Alpha", 1000L, null, null, null))
+      db.saveTorrent(SavedTorrent("h2", "Beta", 2000L, null, null, null))
+      db.saveTorrent(SavedTorrent("h3", "Gamma", 1500L, null, null, null))
+      db.savePlaybackPosition("h1", 0, 10_000L, 60_000L)
+      // Manual preserveOrder mark must not hijack lastPlayedAt
+      db.setFilePlayed("h3", 0, played = true, durationMs = 60_000L, preserveOrder = true)
+
+      val ts = db.getBookSortTimestamps()
+      assertTrue((ts["h1"]?.lastPlayedAt ?: 0L) > 0L)
+      assertEquals(0L, ts["h3"]?.lastPlayedAt ?: -1L)
+      val books = listOf(
+        com.example.audiotorrent.data.TorrentUi("h2", "Beta", "Ready", 0f, 0L, 0L, 0, 0, 0L, 0L, true, emptyList()),
+        com.example.audiotorrent.data.TorrentUi("h3", "Gamma", "Ready", 0f, 0L, 0L, 0, 0, 0L, 0L, true, emptyList()),
+        com.example.audiotorrent.data.TorrentUi("h1", "Alpha", "Ready", 0f, 0L, 0L, 0, 0, 0L, 0L, true, emptyList()),
+      )
+      val ordered = com.example.audiotorrent.data.sortLibraryBooks(books, ts, activeInfoHash = null)
+      assertEquals(listOf("h1", "h2", "h3"), ordered.map { it.infoHash })
+
+      // ReadAlongStore retryWindowsRange + replaceWindowTimings
+      val store = ReadAlongStore(db)
+      val track = ReadAlongTrack("h1", 0)
+      val stored = StoredReadAlongBook(
+        "b1",
+        EpubBook("Test", "Author", listOf(EpubChapter(1, "c1", "c1.xhtml", "Ch 1", "One. Two.", 2))),
+        "test.epub",
+      )
+      store.attach(track, stored, setOf(0))
+      store.saveWindow(track, "b1", 0L, 20_000L, listOf(TimedLine(1L, 1_000L, 3_000L, "")), complete = true)
+      store.saveWindow(track, "b1", 20_000L, 40_000L, listOf(TimedLine(2L, 21_000L, 24_000L, "")), complete = true)
+      store.retryWindowsRange(track, "b1", 0L, 40_000L, clearTimingsInRange = false)
+      assertTrue(store.windows(track, "b1").isEmpty())
+      assertEquals(2, store.timings(track, "b1").size)
+      store.replaceWindowTimings(track, "b1", 0L, 20_000L, listOf(TimedLine(10L, 2_000L, 5_000L, "")), complete = true)
+      assertEquals(listOf(10L, 2L), store.timings(track, "b1").map { it.id })
+    }
+
+    // Randombook JSON parser works cleanly on Desktop JVM
+    val rbJson = """{"result":{"books":[{"id":"42","title":"Dune","description":"","author":["Frank Herbert"],"year":1965,"language":"eng","fileExtension":"epub","fileSize":1500000}],"total":1},"isError":false}"""
+    val rbResults = RandombookClient.parseSearchJson(rbJson)
+    assertEquals(1, rbResults.size)
+    assertEquals(TextProvider.RANDOMBOOK, rbResults.single().provider)
+    assertEquals("English", rbResults.single().language)
+    assertEquals("0.8.0", DesktopPaths.APP_VERSION)
+    assertEquals(18, DesktopPaths.APP_BUILD)
+  }
 }

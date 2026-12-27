@@ -40,7 +40,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.audiotorrent.data.AudioFile
-import com.example.audiotorrent.data.NATURAL_PATH_COMPARATOR
+import com.example.audiotorrent.data.FileSortOrder
 import com.example.audiotorrent.data.ReadAlongAttachScope
 import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.WishlistBook
@@ -50,6 +50,7 @@ import com.example.audiotorrent.data.catalog.AudiobookCatalog
 import com.example.audiotorrent.data.filterTorrentFiles
 import com.example.audiotorrent.data.lyrics.*
 import com.example.audiotorrent.data.resolveReadAlongAttachScope
+import com.example.audiotorrent.data.sortedByOrder
 import com.example.audiotorrent.playback.PlaybackUi
 import com.example.audiotorrent.theme.*
 import com.example.audiotorrent.ui.formatBytes
@@ -576,12 +577,13 @@ fun DesktopBookDetailScreen(
   val hasAudio = book.audioFiles.isNotEmpty()
 
   var fileQuery by remember(book.infoHash) { mutableStateOf("") }
-  var naturalSort by remember(book.infoHash) { mutableStateOf(true) }
+  var fileSortOrder by remember(book.infoHash) {
+    mutableStateOf(container.catalogMetadata.fileSortOrder(book.infoHash))
+  }
   var fileTypeFilter by remember(book.infoHash) {
     mutableStateOf(
       when {
         !hasAudio && hasNonAudio -> DesktopFileTypeFilter.OTHER
-        hasNonAudio -> DesktopFileTypeFilter.ALL
         else -> DesktopFileTypeFilter.AUDIO
       }
     )
@@ -601,18 +603,18 @@ fun DesktopBookDetailScreen(
     if (!hasNonAudio && fileTypeFilter != DesktopFileTypeFilter.AUDIO) {
       fileTypeFilter = DesktopFileTypeFilter.AUDIO
     } else if (!hasAudio && hasNonAudio && fileTypeFilter == DesktopFileTypeFilter.AUDIO) {
-      fileTypeFilter = DesktopFileTypeFilter.ALL
+      fileTypeFilter = DesktopFileTypeFilter.OTHER
     }
   }
 
-  val sortedAudio = remember(book.audioFiles, naturalSort) {
-    if (naturalSort) book.audioFiles.sortedWith(NATURAL_PATH_COMPARATOR) else book.audioFiles
+  val sortedAudio = remember(book.audioFiles, fileSortOrder) {
+    book.audioFiles.sortedByOrder(fileSortOrder)
   }
-  val sortedOther = remember(book.nonAudioFiles, naturalSort) {
-    if (naturalSort) book.nonAudioFiles.sortedWith(NATURAL_PATH_COMPARATOR) else book.nonAudioFiles
+  val sortedOther = remember(book.nonAudioFiles, fileSortOrder) {
+    book.nonAudioFiles.sortedByOrder(fileSortOrder)
   }
-  val sortedAll = remember(book.files, naturalSort) {
-    if (naturalSort) book.files.sortedWith(NATURAL_PATH_COMPARATOR) else book.files
+  val sortedAll = remember(book.files, fileSortOrder) {
+    book.files.sortedByOrder(fileSortOrder)
   }
 
   val playedCount = remember(sortedAudio) { sortedAudio.count { it.isPlayed } }
@@ -770,7 +772,16 @@ fun DesktopBookDetailScreen(
         },
         modifier = Modifier.weight(1f),
       )
-      FilterChip(selected = naturalSort, onClick = { naturalSort = !naturalSort }, label = { Text(if (naturalSort) "Natural order" else "Source order") })
+      FilterChip(
+        selected = fileSortOrder == FileSortOrder.NATURAL_PATH,
+        onClick = {
+          val next = if (fileSortOrder == FileSortOrder.TORRENT_ORDER) FileSortOrder.NATURAL_PATH else FileSortOrder.TORRENT_ORDER
+          fileSortOrder = next
+          container.catalogMetadata.saveFileSortOrder(book.infoHash, next)
+          container.playback.updateQueueOrder(book.infoHash, book.audioFiles.sortedByOrder(next))
+        },
+        label = { Text(if (fileSortOrder == FileSortOrder.NATURAL_PATH) "Path / Name" else "Torrent Order") },
+      )
     }
 
     // Filter chips: All / Audio / Other + All / Unplayed / Played
@@ -1135,6 +1146,7 @@ fun DesktopPlayerScreen(
       handledNonce = readAlong.interactiveAccessNonce
       DesktopSiteAccessDialog.open(
         url = url,
+        isDownloadAccess = readAlong.isDownloadAccess,
         onResultHtml = { html, finalUrl -> container.readAlong.acceptRenderedSearch(html, finalUrl) },
       )
     }
@@ -1396,7 +1408,7 @@ fun DesktopPlayerScreen(
     }
   }
 
-  // Find Book Text dialog (LibGen -> Z-Library -> WeLib -> Gutenberg, with subtle file sizes)
+  // Find Book Text dialog (Randombook -> LibGen -> Z-Library -> WeLib -> Gutenberg, with subtle file sizes)
   if (showSearchDialog) {
     var searchTitle by remember { mutableStateOf(playback.bookTitle) }
     var searchAuthor by remember { mutableStateOf("") }
@@ -1418,19 +1430,38 @@ fun DesktopPlayerScreen(
               }, label = { Text(p.label) })
             }
           }
-          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { container.readAlong.searchBooks(searchTitle, searchAuthor, selectedProvider) }, enabled = !readAlong.searching) {
               Text(if (readAlong.searching) "Searching…" else "Search")
             }
             OutlinedButton(onClick = ::pickBookFile) { Text("Import local file") }
-            val accessUrl = readAlong.accessUrl
-            if (!accessUrl.isNullOrBlank()) {
-              OutlinedButton(onClick = {
-                DesktopSiteAccessDialog.open(
-                  url = accessUrl,
-                  onResultHtml = { html, finalUrl -> container.readAlong.acceptRenderedSearch(html, finalUrl) },
-                )
-              }) { Text("Open site access") }
+            if (readAlong.accessPrompts.isNotEmpty()) {
+              readAlong.accessPrompts.forEachIndexed { idx, prompt ->
+                val openPrompt = {
+                  if (!readAlong.isDownloadAccess) container.readAlong.clearPendingDownloadForSearch()
+                  DesktopSiteAccessDialog.open(
+                    url = prompt.url,
+                    isDownloadAccess = readAlong.isDownloadAccess,
+                    onResultHtml = { html, finalUrl -> container.readAlong.acceptRenderedSearch(html, finalUrl) },
+                  )
+                }
+                if (readAlong.editions.isEmpty() && idx == 0) {
+                  FilledTonalButton(onClick = openPrompt) { Text("Open ${prompt.provider.label}") }
+                } else {
+                  OutlinedButton(onClick = openPrompt) { Text("Open ${prompt.provider.label}") }
+                }
+              }
+            } else {
+              val accessUrl = readAlong.accessUrl
+              if (!accessUrl.isNullOrBlank()) {
+                OutlinedButton(onClick = {
+                  DesktopSiteAccessDialog.open(
+                    url = accessUrl,
+                    isDownloadAccess = readAlong.isDownloadAccess,
+                    onResultHtml = { html, finalUrl -> container.readAlong.acceptRenderedSearch(html, finalUrl) },
+                  )
+                }) { Text("Open site access") }
+              }
             }
           }
           readAlong.lookupMessage?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -1520,6 +1551,10 @@ fun DesktopPlayerScreen(
               OutlinedButton(onClick = { container.readAlong.adjustOffset(-500L) }) { Text("Sync −0.5s") }
               Text("${readAlong.offsetMs / 1000.0}s", Modifier.align(Alignment.CenterVertically), style = MaterialTheme.typography.labelMedium)
               OutlinedButton(onClick = { container.readAlong.adjustOffset(500L) }) { Text("Sync +0.5s") }
+              OutlinedButton(onClick = {
+                container.readAlong.retryCurrentPassage()
+                onShowMessage("Re-syncing current passage…")
+              }) { Text("Re-sync passage") }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
               OutlinedButton(onClick = {
@@ -1732,14 +1767,14 @@ fun DesktopAboutDialog(onDismiss: () -> Unit) {
         Text(DesktopPaths.dataDir.absolutePath, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
         Text("Bundled Whisper speech models (zero download needed): tiny.en-q8_0, base.en-q8_0, small.en-q5_1.", style = MaterialTheme.typography.bodySmall)
         HorizontalDivider()
-        Text("What's New in v0.7.0 (Matches Android v0.7.0)", style = MaterialTheme.typography.labelLarge)
+        Text("What's New in v0.8.0 (Matches Android v0.8.0)", style = MaterialTheme.typography.labelLarge)
         listOf(
-          "Non-audio torrent file support: view and manage images, PDFs, EPUB/FB2 ebooks, text/NFO/CUE/SRT/LRC notes, videos, and archives alongside audio tracks with All / Audio / Other filters.",
-          "Built-in Desktop viewers for zoomable images, page-by-page PDFs (PDFBox renderer with zoom & page jump), encoding-safe UTF-8/UTF-16/CP437 text files, and EPUB/FB2 chapter previews.",
-          "One-tap 'Use for Read-Along' on companion EPUB, PDF, FB2, TXT, LRC, or SRT files bundled inside audiobook torrents, with folder-aware track targeting.",
-          "Pre-add file preview dialog before adding torrents or catalog audiobooks (caches magnet metadata for instant add, supports non-audio-only torrents).",
-          "Theme-matched proportional playback progress fill on chapter rows, Mark Played / Unplayed toggles, All / Unplayed / Played filters, and SQLite v11 automatic migration.",
-          "Reliability & sync hardening: load-time corrupted Read-Along timing cleanup, deduplicated Listening History, hardened HTTP range downloads with 416 retry, Base32 magnet support, and O(1) reader auto-scroll.",
+          "Added Randombook (randombook.org, libgen.pw, libgen.xyz) as a fast, zero-CAPTCHA book-text source using its native JSON API and direct EPUB/PDF/FB2/TXT downloads.",
+          "Fixed All Sources missing Z-Library fallback prompt: all providers search concurrently without slow/dead LibGen mirrors starving Z-Library, bare 403 mirrors rotate cleanly, and clear 'Open Z-Library' / 'Open WeLib' buttons appear automatically when direct sources return nothing.",
+          "Fixed Z-Library downloads & site access: raised streaming download timeouts (60s read, unbounded streaming call timeout), preserved all cookies, added fresh /dl/ link retry & daily-limit detection, and kept verification popups interactive for downloads.",
+          "Maximum audiobook search recall (v0.7.2): AudiobookBay session warmup, quote sanitization, empty-page skip, and sparse-query broadening; LibriVox ^ prefix & fallback search; last-played-first My Audiobooks sorting; persistent Torrent Order vs Path / Name sorting synced with the player queue; and Audio default tab on mixed torrents.",
+          "Read-Along sync reliability (v0.7.1): overlap-anchored word splicing, boundary-word recovery, unstitched/unhinted fallbacks, and multi-window 'Re-sync passage'.",
+          "Includes all v0.7.0 desktop features: non-audio torrent viewers (zoomable images, PDFBox pages, CP437/UTF-16 text, EPUB/FB2 preview), 1-tap Read-Along attach, pre-add file preview, and proportional playback progress fill.",
         ).forEach { Text("• $it", style = MaterialTheme.typography.bodySmall) }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
           OutlinedButton(onClick = { runCatching { Desktop.getDesktop().open(DesktopPaths.dataDir) } }) { Text("Open data folder") }

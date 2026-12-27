@@ -6,6 +6,7 @@ import com.example.audiotorrent.data.BookCatalogMetadata
 import com.example.audiotorrent.data.BookmarkEntry
 import com.example.audiotorrent.data.TorrentDatabase
 import com.example.audiotorrent.data.TorrentUi
+import com.example.audiotorrent.data.sortedByOrder
 import com.example.audiotorrent.data.lyrics.DesktopReadAlongRepository
 import com.example.audiotorrent.data.lyrics.DesktopTrackSnapshot
 import com.example.audiotorrent.direct.DirectAudioEngine
@@ -82,6 +83,19 @@ class DesktopPlaybackController(
     }
   }
 
+  fun updateQueueOrder(infoHash: String, orderedQueue: List<AudioFile>) {
+    val cur = mutable.value
+    if (cur.infoHash != infoHash || orderedQueue.isEmpty()) return
+    val qIdx = orderedQueue.indexOfFirst { it.index == cur.fileIndex }
+    mutable.update {
+      it.copy(
+        queue = orderedQueue,
+        hasPrevious = qIdx > 0,
+        hasNext = qIdx >= 0 && qIdx < orderedQueue.lastIndex,
+      )
+    }
+  }
+
   init {
     scope.launch {
       while (isActive) {
@@ -100,7 +114,7 @@ class DesktopPlaybackController(
   ) {
     scope.launch {
       val book = libraryProvider().firstOrNull { it.infoHash == infoHash }
-      val queue = queueOverride ?: book?.audioFiles.orEmpty()
+      val queue = queueOverride ?: book?.audioFiles?.sortedByOrder(catalogMetadata.fileSortOrder(infoHash)).orEmpty()
       val file = queue.firstOrNull { it.index == fileIndex } ?: book?.files?.firstOrNull { it.index == fileIndex }
       val bookTitle = book?.catalogTitle ?: book?.name ?: catalogMetadata.title(infoHash) ?: "Audiobook"
       val chapterTitle = file?.displayTitle ?: "Track ${fileIndex + 1}"
