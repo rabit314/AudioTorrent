@@ -1,8 +1,8 @@
-AudioTorrent - Windows x64 Portable (v0.8.1)
+AudioTorrent - Windows x64 Portable (v0.9.0)
 =============================================
 
 UNZIP AND GO. No installer, no extra downloads, and nothing left behind when deleted.
-Matches Android v0.8.1 (Build 19) feature parity.
+Matches Android v0.9.0 (Build 20) feature parity.
 
 Everything needed is bundled inside this folder: private Java 21 runtime,
 libtorrent4j, libmpv, ffmpeg, whisper-server, and ALL 3 Whisper English models

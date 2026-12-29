@@ -86,8 +86,9 @@ fun DesktopLibraryScreen(
 ) {
   val discovery by container.homeDiscovery.state.collectAsState()
   val historyRev by container.playback.historyRevision.collectAsState()
-  val latestPlayed = remember(library, historyRev) { container.database.getLatestPlayedBook() }
-  val recentHistory = remember(library, historyRev) { container.database.getListeningHistory(8) }
+  val backupRev by container.backupRevision.collectAsState()
+  val latestPlayed = remember(library, historyRev, backupRev) { container.database.getLatestPlayedBook() }
+  val recentHistory = remember(library, historyRev, backupRev) { container.database.getListeningHistory(8) }
   var pendingDelete by remember { mutableStateOf<TorrentUi?>(null) }
 
   LazyColumn(
@@ -408,8 +409,9 @@ fun DesktopSearchScreen(
   var errorText by remember { mutableStateOf<String?>(null) }
   var page by remember { mutableStateOf(1) }
   var hasMore by remember { mutableStateOf(false) }
-  var recent by remember { mutableStateOf(container.database.getRecentSearches(8)) }
-  val wishlistIds = remember(results) { container.database.getWishlist().map { it.infoHash }.toSet() }
+  val backupRev by container.backupRevision.collectAsState()
+  var recent by remember(backupRev) { mutableStateOf(container.database.getRecentSearches(8)) }
+  val wishlistIds = remember(results, backupRev) { container.database.getWishlist().map { it.infoHash }.toSet() }
   var wishSet by remember { mutableStateOf(wishlistIds) }
 
   fun runSearch(targetPage: Int) {
@@ -1671,7 +1673,8 @@ fun DesktopHistoryScreen(
   onResume: (String, Int) -> Unit,
 ) {
   val historyRev by container.playback.historyRevision.collectAsState()
-  var grouped by remember(historyRev) { mutableStateOf(container.database.getOrganizedHistory()) }
+  val backupRev by container.backupRevision.collectAsState()
+  var grouped by remember(historyRev, backupRev) { mutableStateOf(container.database.getOrganizedHistory()) }
   Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
       Text("Listening History", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
@@ -1719,7 +1722,8 @@ fun DesktopWishlistScreen(
   onPreviewMagnet: (String, String, String?) -> Unit,
   onShowMessage: (String) -> Unit,
 ) {
-  var itemsList by remember { mutableStateOf(container.database.getWishlist()) }
+  val backupRev by container.backupRevision.collectAsState()
+  var itemsList by remember(backupRev) { mutableStateOf(container.database.getWishlist()) }
   Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
     Text("Want to Listen", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
     if (itemsList.isEmpty()) {
@@ -1768,8 +1772,9 @@ fun DesktopAboutDialog(onDismiss: () -> Unit) {
         Text(DesktopPaths.dataDir.absolutePath, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
         Text("Bundled Whisper speech models (zero download needed): tiny.en-q8_0, base.en-q8_0, small.en-q5_1.", style = MaterialTheme.typography.bodySmall)
         HorizontalDivider()
-        Text("What's New in v0.8.1 (Matches Android v0.8.1)", style = MaterialTheme.typography.labelLarge)
+        Text("What's New in v0.9.0 (Matches Android v0.9.0)", style = MaterialTheme.typography.labelLarge)
         listOf(
+          "v0.9.0: Added cross-platform Export / Import (.atbackup v1) compatible with Android and Windows Desktop. Export selected categories or specific books (excluding audio binaries and Whisper models), preview imports with side-by-side merging (Keep mine / Prefer newer / Skip overlapping), keep App Preferences opt-in, and drag-and-drop .atbackup files directly onto the window. Newly imported books arrive ready to stream without auto-downloading.",
           "v0.8.1: Clicking an audio chapter row now opens the Player paused (preserving play/pause state if that track is already loaded), while the Play button starts playback immediately. Bundled ffmpeg already decodes .m4b audiobooks with malformed 0x12 0x12 AAC AudioSpecificConfig headers.",
           "Added Randombook (randombook.org, libgen.pw, libgen.xyz) as a fast, zero-CAPTCHA book-text source using its native JSON API and direct EPUB/PDF/FB2/TXT downloads.",
           "Fixed All Sources missing Z-Library fallback prompt: all providers search concurrently without slow/dead LibGen mirrors starving Z-Library, bare 403 mirrors rotate cleanly, and clear 'Open Z-Library' / 'Open WeLib' buttons appear automatically when direct sources return nothing.",

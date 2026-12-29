@@ -14,8 +14,8 @@ import java.util.concurrent.TimeUnit
  * so deleting the unzipped folder completely removes the application and all state.
  */
 object DesktopPaths {
-  const val APP_VERSION = "0.8.1"
-  const val APP_BUILD = 19
+  const val APP_VERSION = "0.9.0"
+  const val APP_BUILD = 20
 
   val appRoot: File by lazy { resolveAppRoot() }
   val dataDir: File by lazy { File(appRoot, "data").apply { mkdirs() } }
@@ -207,6 +207,17 @@ class PortableJsonPrefs(name: String) {
 
   fun getFloat(key: String, default: Float): Float = synchronized(lock) {
     if (!data.has(key) || data.isNull(key)) default else data.optDouble(key, default.toDouble()).toFloat()
+  }
+
+  fun contains(key: String): Boolean = synchronized(lock) {
+    data.has(key) && !data.isNull(key)
+  }
+
+  fun keys(): Set<String> = synchronized(lock) {
+    buildSet {
+      val iter = data.keys()
+      while (iter.hasNext()) add(iter.next())
+    }
   }
 
   fun edit(block: Editor.() -> Unit) {

@@ -49,6 +49,7 @@ fun AudiobookSearchScreen(
 ) {
   val state by search.state.collectAsStateWithLifecycle()
   val player by container.playback.metaState.collectAsStateWithLifecycle()
+  val backupRevision by container.backupRevision.collectAsStateWithLifecycle()
   val scope = rememberCoroutineScope()
   val focus = LocalFocusManager.current
   var query by rememberSaveable { mutableStateOf(state.query) }
@@ -64,6 +65,9 @@ fun AudiobookSearchScreen(
     focus.clearFocus()
     search.search(query, state.source)
     if (query.isNotBlank()) scope.launch { withContext(Dispatchers.IO) { container.database.saveRecentSearch(query.trim()) }; refreshRecent() }
+  }
+  LaunchedEffect(backupRevision) {
+    if (backupRevision > 0L) refreshRecent()
   }
   LaunchedEffect(initialSource) {
     refreshRecent()

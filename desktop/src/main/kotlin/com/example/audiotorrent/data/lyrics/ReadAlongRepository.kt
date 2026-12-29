@@ -630,6 +630,16 @@ class DesktopReadAlongRepository(
     }
   }
 
+  /** Reloads the currently active Read-Along track if an import updated it, without stopping mpv. */
+  fun reloadCurrentTrackIfAffected(affectedHashes: Set<String>) {
+    val snapshot = lastTrack ?: return
+    if (snapshot.infoHash.lowercase() !in affectedHashes && snapshot.infoHash !in affectedHashes) return
+    restingAtHorizon = false
+    lastWindowEndMs = -1L
+    lastWindowTailWords = emptyList()
+    loadTrack(ReadAlongTrack(snapshot.infoHash, snapshot.fileIndex), snapshot)
+  }
+
   fun clearBook(infoHash: String) {
     if (mutable.value.track?.infoHash == infoHash) {
       loadJob?.cancel()

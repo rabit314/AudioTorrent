@@ -2,6 +2,7 @@ package com.example.audiotorrent.data.lyrics
 
 import android.content.Context
 import androidx.core.content.edit
+import com.example.audiotorrent.data.backup.BackupPreferencesRecord
 import com.example.audiotorrent.theme.ReaderFontFamily
 import com.example.audiotorrent.theme.ReaderLineSpacing
 import com.example.audiotorrent.theme.ReaderThemePreset
@@ -272,6 +273,54 @@ class ReaderPreferences(context: Context) {
   fun setSpeechModelTier(tier: SpeechModelTier) {
     speechModelTierState.value = tier
     preferences.edit { putString("speech_model_tier", tier.name) }
+  }
+
+  fun toBackupRecord(homeDiscoverySource: String): BackupPreferencesRecord {
+    val appearance = appearanceState.value
+    return BackupPreferencesRecord(
+      textSizeSp = size.value,
+      themeMode = appearance.mode.name,
+      lightTheme = appearance.lightTheme.name,
+      darkTheme = appearance.darkTheme.name,
+      themeAccent = appearance.accent.name,
+      oledPureBlack = appearance.oledPureBlack,
+      textContrast = appearance.textContrast.name,
+      fontFamily = fontState.value.name,
+      lineSpacing = spacingState.value.name,
+      keepScreenOn = keepScreenState.value,
+      syncMode = syncModeState.value.name,
+      speechModelTier = speechModelTierState.value.name,
+      homeDiscoverySource = homeDiscoverySource,
+    )
+  }
+
+  fun applyBackupRecord(record: BackupPreferencesRecord) {
+    record.textSizeSp?.let(::setTextSize)
+    val cur = appearanceState.value
+    val nextMode = record.themeMode?.let { raw -> ThemeMode.entries.firstOrNull { it.name == raw } } ?: cur.mode
+    val nextLight = record.lightTheme?.let { raw -> ReaderThemePreset.entries.firstOrNull { it.name == raw && it.isLight } } ?: cur.lightTheme
+    val nextDark = record.darkTheme?.let { raw -> ReaderThemePreset.entries.firstOrNull { it.name == raw && !it.isLight } } ?: cur.darkTheme
+    val nextAccent = record.themeAccent?.let { raw -> ThemeAccent.entries.firstOrNull { it.name == raw } } ?: cur.accent
+    val nextOled = record.oledPureBlack ?: cur.oledPureBlack
+    val nextContrast = record.textContrast?.let { raw -> TextContrast.entries.firstOrNull { it.name == raw } } ?: cur.textContrast
+    persistAppearance(
+      ThemeAppearance(
+        mode = nextMode,
+        lightTheme = nextLight,
+        darkTheme = nextDark,
+        accent = nextAccent,
+        oledPureBlack = nextOled,
+        textContrast = nextContrast,
+      )
+    )
+    record.fontFamily?.let { raw -> ReaderFontFamily.entries.firstOrNull { it.name == raw }?.let(::setFontFamily) }
+    record.lineSpacing?.let { raw -> ReaderLineSpacing.entries.firstOrNull { it.name == raw }?.let(::setLineSpacing) }
+    record.keepScreenOn?.let(::setKeepScreenOn)
+    record.syncMode?.let { setSyncMode(SyncMode.fromPersisted(it)) }
+    record.speechModelTier?.let { raw ->
+      val mapped = if (raw == "HIGH") SpeechModelTier.ACCURATE else SpeechModelTier.entries.firstOrNull { it.name == raw }
+      mapped?.let(::setSpeechModelTier)
+    }
   }
 
   private inline fun <reified T : Enum<T>> enumOrDefault(raw: String?, default: T): T =

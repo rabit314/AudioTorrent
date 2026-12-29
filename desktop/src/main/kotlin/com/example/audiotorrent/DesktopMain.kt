@@ -24,11 +24,18 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.example.audiotorrent.data.TorrentPreview
 import com.example.audiotorrent.data.audiobookbay.AudioBookItem
+import com.example.audiotorrent.data.backup.BackupArchive
+import com.example.audiotorrent.data.backup.BackupExportPreview
+import com.example.audiotorrent.data.backup.BackupInspectResult
 import com.example.audiotorrent.data.lyrics.BookImport
 import com.example.audiotorrent.desktop.*
 import com.example.audiotorrent.theme.AudioTorrentTheme
 import com.example.audiotorrent.theme.ThemeCustomizationSection
 import com.example.audiotorrent.torrent.TorrentEngine
+import com.example.audiotorrent.ui.backup.BackupExportDialog
+import com.example.audiotorrent.ui.backup.BackupHubDialog
+import com.example.audiotorrent.ui.backup.BackupImportPreviewDialog
+import com.example.audiotorrent.ui.backup.BackupResultDialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -112,6 +119,16 @@ fun main(args: Array<String>) {
       var showThemeDialog by remember { mutableStateOf(false) }
       var showAboutDialog by remember { mutableStateOf(false) }
 
+      // Cross-platform Export / Import (.atbackup) dialog state
+      var showBackupHub by remember { mutableStateOf(false) }
+      var backupBusy by remember { mutableStateOf(false) }
+      var backupStatus by remember { mutableStateOf<String?>(null) }
+      var backupError by remember { mutableStateOf<String?>(null) }
+      var exportPreview by remember { mutableStateOf<BackupExportPreview?>(null) }
+      var importInspect by remember { mutableStateOf<BackupInspectResult?>(null) }
+      var importSourceFile by remember { mutableStateOf<File?>(null) }
+      var backupResult by remember { mutableStateOf<Triple<String, String, List<String>>?>(null) }
+
       // Pre-add torrent/audiobook file preview dialog state (v0.6.0+ / v0.7.0)
       var previewVisible by remember { mutableStateOf(false) }
       var previewTitle by remember { mutableStateOf("") }
@@ -189,9 +206,32 @@ fun main(args: Array<String>) {
         }
       }
 
+      fun inspectIncomingBackup(file: File) {
+        backupBusy = true
+        backupStatus = "Inspecting backup archive…"
+        backupError = null
+        scope.launch {
+          container.backupAccess.inspectFile(file)
+            .onSuccess { result ->
+              backupBusy = false
+              backupStatus = null
+              showBackupHub = false
+              importSourceFile = file
+              importInspect = result
+            }
+            .onFailure { err ->
+              backupBusy = false
+              backupStatus = null
+              backupError = err.message ?: "Could not open backup file."
+              showBackupHub = true
+            }
+        }
+      }
+
       fun handleIncomingFile(file: File) {
         val name = file.name.lowercase()
         when {
+          name.endsWith(BackupArchive.FILE_EXTENSION) -> inspectIncomingBackup(file)
           name.endsWith(".torrent") -> {
             startPreview(file.nameWithoutExtension.ifBlank { file.name }, "Torrent file", null) {
               runCatching {
@@ -296,6 +336,16 @@ fun main(args: Array<String>) {
                   label = { Text("Wishlist") },
                 )
                 Spacer(Modifier.weight(1f))
+                NavigationRailItem(
+                  selected = false,
+                  onClick = {
+                    backupError = null
+                    backupStatus = null
+                    showBackupHub = true
+                  },
+                  icon = { Icon(Icons.Default.ImportExport, "Backup") },
+                  label = { Text("Backup") },
+                )
                 NavigationRailItem(
                   selected = false,
                   onClick = { showThemeDialog = true },
@@ -510,6 +560,123 @@ fun main(args: Array<String>) {
 
         if (showAboutDialog) {
           DesktopAboutDialog(onDismiss = { showAboutDialog = false })
+        }
+
+        if (showBackupHub) {
+          BackupHubDialog(
+            busy = backupBusy,
+            statusMessage = backupStatus,
+            error = backupError,
+            onExportClick = {
+              backupBusy = true
+              backupStatus = "Reading library summary…"
+              backupError = null
+              scope.launch {
+                container.backupAccess.buildExportPreview()
+                  .onSuccess { preview ->
+                    backupBusy = false
+                    backupStatus = null
+                    showBackupHub = false
+                    exportPreview = preview
+                  }
+                  .onFailure { err ->
+                    backupBusy = false
+                    backupStatus = null
+                    backupError = err.message ?: "Could not read library for export."
+                  }
+              }
+            },
+            onImportClick = {
+              val fd = FileDialog(null as Frame?, "Import AudioTorrent Backup (.atbackup)", FileDialog.LOAD)
+              fd.setFilenameFilter { _, name -> name.endsWith(BackupArchive.FILE_EXTENSION, true) }
+              fd.isVisible = true
+              val f = fd.file ?: return@BackupHubDialog
+              inspectIncomingBackup(File(fd.directory, f))
+            },
+            onDismiss = {
+              showBackupHub = false
+              backupError = null
+            },
+          )
+        }
+
+        exportPreview?.let { preview ->
+          BackupExportDialog(
+            preview = preview,
+            busy = backupBusy,
+            error = backupError,
+            onConfirm = { options ->
+              val fd = FileDialog(null as Frame?, "Export AudioTorrent Backup", FileDialog.SAVE)
+              fd.file = container.backupAccess.defaultExportFileName()
+              fd.isVisible = true
+              val f = fd.file ?: return@BackupExportDialog
+              val chosenName = if (f.endsWith(BackupArchive.FILE_EXTENSION, true)) f else "$f${BackupArchive.FILE_EXTENSION}"
+              val targetFile = File(fd.directory, chosenName)
+              backupBusy = true
+              backupError = null
+              scope.launch {
+                container.backupAccess.exportToFile(targetFile, options)
+                  .onSuccess { (manifest, warnings) ->
+                    backupBusy = false
+                    exportPreview = null
+                    val booksCount = manifest.bookSummaries.size
+                    backupResult = Triple(
+                      "Backup Saved",
+                      "Exported $booksCount book${if (booksCount == 1) "" else "s"} across ${manifest.selectedSections.size} categor${if (manifest.selectedSections.size == 1) "y" else "ies"} to ${targetFile.name}.",
+                      warnings,
+                    )
+                  }
+                  .onFailure { err ->
+                    backupBusy = false
+                    backupError = err.message ?: "Could not export backup."
+                  }
+              }
+            },
+            onDismiss = {
+              exportPreview = null
+              backupError = null
+            },
+          )
+        }
+
+        importInspect?.let { inspect ->
+          BackupImportPreviewDialog(
+            inspect = inspect,
+            busy = backupBusy,
+            error = backupError,
+            onConfirm = { options ->
+              val file = importSourceFile ?: return@BackupImportPreviewDialog
+              backupBusy = true
+              backupError = null
+              scope.launch {
+                container.backupAccess.importFromFile(file, options)
+                  .onSuccess { summary ->
+                    backupBusy = false
+                    importInspect = null
+                    importSourceFile = null
+                    backupResult = Triple("Backup Imported", summary.toHumanMessage(), summary.warnings)
+                  }
+                  .onFailure { err ->
+                    backupBusy = false
+                    backupError = err.message ?: "Could not import this backup."
+                  }
+              }
+            },
+            onDismiss = {
+              importSourceFile = null
+              importInspect = null
+              backupError = null
+            },
+          )
+        }
+
+        backupResult?.let { (title, message, warnings) ->
+          BackupResultDialog(
+            title = title,
+            summaryText = message,
+            warnings = warnings,
+            onDismiss = { backupResult = null },
+          )
         }
       }
     }

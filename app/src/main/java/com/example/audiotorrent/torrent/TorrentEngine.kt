@@ -207,6 +207,72 @@ class TorrentEngine(
     refresh(logStats = true)
   }
 
+  /**
+   * Incrementally loads newly imported torrents from SQLite with every file set to
+   * [Priority.IGNORE] (stream-ready, zero auto-download). Never touches existing handles,
+   * active streams, or local offline downloads.
+   */
+  suspend fun reloadImportedTorrents(
+    newHashes: Set<String>,
+    updatedCoverUrls: Map<String, String>,
+  ) = withContext(Dispatchers.IO) {
+    updatedCoverUrls.forEach { (hash, cover) ->
+      if (cover.isNotBlank()) coverCache[hash] = cover
+    }
+    if (newHashes.isEmpty()) {
+      if (updatedCoverUrls.isNotEmpty()) refresh(logStats = false)
+      return@withContext
+    }
+    runCatching { ensureReady() }.onFailure {
+      Log.w(TAG, "Torrent session not ready for imported reload: ${it.message}")
+      return@withContext
+    }
+    for (rawHash in newHashes) {
+      val hash = rawHash.lowercase()
+      if (hash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) continue
+      if (handles.containsKey(hash)) continue
+      val st = database.getTorrent(hash) ?: continue
+      st.coverUrl?.let { coverCache[st.infoHash] = it }
+      try {
+        if (st.torrentBytes != null && st.torrentBytes.isNotEmpty()) {
+          val info = TorrentInfo(st.torrentBytes)
+          val priorities = Array(info.numFiles()) { Priority.IGNORE }
+          session.download(info, saveDir, null, priorities, null, torrent_flags_t())
+          val handle = awaitHandle(info.infoHash())
+          if (handle != null && handle.isValid) {
+            handles[info.infoHash().toHex()] = handle
+            configurePublicWebseed(info.infoHash().toHex(), handle, info)
+            Log.i(TAG, "Loaded imported torrent $hash stream-ready: ${info.name()}")
+          }
+        } else if (!st.magnetUri.isNullOrBlank()) {
+          scope.launch {
+            runCatching {
+              val bytes = session.fetchMagnet(st.magnetUri, MAGNET_TIMEOUT_SECONDS, magnetTempDir)
+              if (bytes != null) {
+                val info = TorrentInfo(bytes)
+                val fetchedHash = info.infoHash().toHex()
+                database.saveTorrent(
+                  SavedTorrent(
+                    infoHash = fetchedHash,
+                    name = info.name(),
+                    addedAt = st.addedAt,
+                    magnetUri = st.magnetUri,
+                    torrentBytes = bytes,
+                    coverUrl = st.coverUrl,
+                  )
+                )
+                addTorrentInfo(info)
+              }
+            }
+          }
+        }
+      } catch (t: Throwable) {
+        Log.w(TAG, "Failed to load imported torrent $hash", t)
+      }
+    }
+    refresh(logStats = true)
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Previewing & Adding torrents
   // ---------------------------------------------------------------------------------------------

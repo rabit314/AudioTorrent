@@ -140,6 +140,38 @@ class TorrentEngine(
     refresh()
   }
 
+  /**
+   * Incrementally loads newly imported torrents from SQLite with every file set to
+   * [Priority.IGNORE] (stream-ready, zero auto-download). Never disturbs live handles or streams.
+   */
+  suspend fun reloadImportedTorrents(
+    newHashes: Set<String>,
+    updatedCoverUrls: Map<String, String>,
+  ) = withContext(Dispatchers.IO) {
+    if (newHashes.isEmpty()) {
+      if (updatedCoverUrls.isNotEmpty()) refresh()
+      return@withContext
+    }
+    runCatching { awaitReady() }.onFailure {
+      Log.w(TAG, "Torrent session not ready for imported reload: ${it.message}")
+      return@withContext
+    }
+    for (rawHash in newHashes) {
+      val hash = rawHash.lowercase()
+      if (hash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX) || stopping) continue
+      if (findHandle(hash) != null) continue
+      val item = database.getTorrent(hash) ?: continue
+      runCatching {
+        if (item.torrentBytes != null && item.torrentBytes.isNotEmpty()) {
+          addTorrentBytesInternal(item.torrentBytes, item.coverUrl, saveToDb = false)
+        } else if (!item.magnetUri.isNullOrBlank()) {
+          addMagnetInternal(item.magnetUri, item.coverUrl, saveToDb = false)
+        }
+      }.onFailure { Log.w(TAG, "Imported torrent reload skipped for $hash: ${it.message}") }
+    }
+    refresh()
+  }
+
   suspend fun inspectTorrentBytes(
     bytes: ByteArray,
     sourceLabel: String = "Torrent file",

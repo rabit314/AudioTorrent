@@ -18,9 +18,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import android.provider.OpenableColumns
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.example.audiotorrent.data.backup.BackupArchive
 import com.example.audiotorrent.theme.AudioTorrentTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -108,6 +110,14 @@ class MainActivity : ComponentActivity() {
                 .onSuccess { container.pendingTorrent.value = it }
             }
           }
+          intent.type == "application/vnd.audiotorrent.backup" ||
+            isBackupUri(uri) -> {
+            lifecycleScope.launch {
+              container.backupAccess
+                .stageIncomingUri(uri, requireExtensionOrMagic = true)
+                .onSuccess { container.pendingBackupFile.value = it }
+            }
+          }
           intent.type == "application/x-bittorrent" ||
             uri.path?.endsWith(".torrent", ignoreCase = true) == true -> {
             lifecycleScope.launch {
@@ -136,5 +146,15 @@ class MainActivity : ComponentActivity() {
         }
       }
     }
+  }
+
+  private fun isBackupUri(uri: android.net.Uri): Boolean {
+    if (uri.path?.endsWith(BackupArchive.FILE_EXTENSION, ignoreCase = true) == true) return true
+    val displayName = runCatching {
+      contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+      }
+    }.getOrNull()
+    return displayName?.endsWith(BackupArchive.FILE_EXTENSION, ignoreCase = true) == true
   }
 }

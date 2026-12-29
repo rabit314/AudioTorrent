@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.ImportExport
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.NewReleases
@@ -139,11 +140,13 @@ fun LibraryScreen(
   onOpenPlayer: () -> Unit = {},
   onOpenAudioBookBay: (AudioBookSource?) -> Unit = {},
   onOpenHistory: () -> Unit = {},
+  onOpenBackup: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val torrents by container.library.collectAsStateWithLifecycle()
   val playbackState by container.playback.metaState.collectAsStateWithLifecycle()
   val historyRevision by container.playback.historyRevision.collectAsStateWithLifecycle()
+  val backupRevision by container.backupRevision.collectAsStateWithLifecycle()
   val discoveryState by container.homeDiscovery.state.collectAsStateWithLifecycle()
   val themeAppearance by container.playback.readAlong.readerPreferences.themeAppearance.collectAsStateWithLifecycle()
   val activeTheme = themeAppearance.resolvePreset(isSystemInDarkTheme())
@@ -288,6 +291,13 @@ fun LibraryScreen(
     refreshHistory()
   }
 
+  LaunchedEffect(backupRevision) {
+    if (backupRevision > 0L) {
+      refreshHistory()
+      refreshWishlist()
+    }
+  }
+
   val filePicker =
     rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
       if (uri == null) return@rememberLauncherForActivityResult
@@ -345,6 +355,10 @@ fun LibraryScreen(
         onAddTorrent = {
           scope.launch { drawerState.close() }
           showAddDialog = true
+        },
+        onOpenBackup = {
+          scope.launch { drawerState.close() }
+          onOpenBackup()
         },
         onOpenChangelog = {
           scope.launch { drawerState.close() }
@@ -958,6 +972,7 @@ private fun AppDrawerSheet(
   onOpenHistory: () -> Unit,
   onOpenSearch: () -> Unit,
   onAddTorrent: () -> Unit,
+  onOpenBackup: () -> Unit,
   onOpenChangelog: () -> Unit,
   onOpenAbout: () -> Unit,
   onOpenUrl: (String) -> Unit,
@@ -1078,6 +1093,13 @@ private fun AppDrawerSheet(
         icon = { Icon(Icons.Default.AddCircleOutline, contentDescription = null) },
         selected = false,
         onClick = onAddTorrent,
+        colors = itemColors,
+      )
+      NavigationDrawerItem(
+        label = { Text("Export / Import") },
+        icon = { Icon(Icons.Default.ImportExport, contentDescription = null) },
+        selected = false,
+        onClick = onOpenBackup,
         colors = itemColors,
       )
 

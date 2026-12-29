@@ -1,5 +1,7 @@
 package com.example.audiotorrent
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -13,6 +15,13 @@ import androidx.navigation3.runtime.rememberNavBackStack
 import androidx.navigation3.ui.NavDisplay
 import com.example.audiotorrent.data.TorrentPreview
 import com.example.audiotorrent.data.audiobookbay.AudioBookSource
+import com.example.audiotorrent.data.backup.BackupExportOptions
+import com.example.audiotorrent.data.backup.BackupExportPreview
+import com.example.audiotorrent.data.backup.BackupInspectResult
+import com.example.audiotorrent.ui.backup.BackupExportDialog
+import com.example.audiotorrent.ui.backup.BackupHubDialog
+import com.example.audiotorrent.ui.backup.BackupImportPreviewDialog
+import com.example.audiotorrent.ui.backup.BackupResultDialog
 import com.example.audiotorrent.ui.catalog.AudiobookSearchScreen
 import com.example.audiotorrent.ui.common.TorrentPreviewSheet
 import com.example.audiotorrent.ui.history.HistoryScreen
@@ -20,6 +29,7 @@ import com.example.audiotorrent.ui.library.LibraryScreen
 import com.example.audiotorrent.ui.player.PlayerScreen
 import com.example.audiotorrent.ui.torrent.TorrentScreen
 import kotlinx.coroutines.launch
+import java.io.File
 
 @Composable
 fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
@@ -34,6 +44,80 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
   var externalPreview by remember { mutableStateOf<TorrentPreview?>(null) }
   var externalPreviewAdding by remember { mutableStateOf(false) }
   var externalPreviewAddError by remember { mutableStateOf<String?>(null) }
+
+  // Global Export / Import (.atbackup) dialog state
+  var showBackupHub by remember { mutableStateOf(false) }
+  var backupBusy by remember { mutableStateOf(false) }
+  var backupStatus by remember { mutableStateOf<String?>(null) }
+  var backupError by remember { mutableStateOf<String?>(null) }
+  var exportPreview by remember { mutableStateOf<BackupExportPreview?>(null) }
+  var pendingExportOptions by remember { mutableStateOf<BackupExportOptions?>(null) }
+  var importInspect by remember { mutableStateOf<BackupInspectResult?>(null) }
+  var importSourceFile by remember { mutableStateOf<File?>(null) }
+  var backupResult by remember { mutableStateOf<Triple<String, String, List<String>>?>(null) }
+
+  val exportLauncher = rememberLauncherForActivityResult(
+    ActivityResultContracts.CreateDocument("application/octet-stream")
+  ) { uri ->
+    val options = pendingExportOptions
+    pendingExportOptions = null
+    if (uri == null || options == null) return@rememberLauncherForActivityResult
+    backupBusy = true
+    backupStatus = "Building .atbackup archive…"
+    backupError = null
+    scope.launch {
+      container.backupAccess.exportToUri(uri, options)
+        .onSuccess { (manifest, warnings) ->
+          backupBusy = false
+          backupStatus = null
+          exportPreview = null
+          val booksCount = manifest.bookSummaries.size
+          backupResult = Triple(
+            "Backup Saved",
+            "Exported $booksCount book${if (booksCount == 1) "" else "s"} across ${manifest.selectedSections.size} categor${if (manifest.selectedSections.size == 1) "y" else "ies"} to a cross-platform .atbackup file.",
+            warnings,
+          )
+        }
+        .onFailure { err ->
+          backupBusy = false
+          backupStatus = null
+          backupError = err.message ?: "Could not export backup."
+        }
+    }
+  }
+
+  val importLauncher = rememberLauncherForActivityResult(
+    ActivityResultContracts.OpenDocument()
+  ) { uri ->
+    if (uri == null) return@rememberLauncherForActivityResult
+    backupBusy = true
+    backupStatus = "Inspecting backup archive…"
+    backupError = null
+    scope.launch {
+      container.backupAccess.stageIncomingUri(uri, requireExtensionOrMagic = false)
+        .onSuccess { stagedFile ->
+          container.backupAccess.inspectFile(stagedFile)
+            .onSuccess { result ->
+              backupBusy = false
+              backupStatus = null
+              showBackupHub = false
+              importSourceFile = stagedFile
+              importInspect = result
+            }
+            .onFailure { err ->
+              container.backupAccess.deleteStagedFileIfManaged(stagedFile)
+              backupBusy = false
+              backupStatus = null
+              backupError = err.message ?: "Couldn't read that backup file."
+            }
+        }
+        .onFailure { err ->
+          backupBusy = false
+          backupStatus = null
+          backupError = err.message ?: "Couldn't open that file."
+        }
+    }
+  }
 
   LaunchedEffect(container) {
     container.pendingTorrent.collect { hash ->
@@ -55,6 +139,32 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
     }
   }
 
+  LaunchedEffect(container) {
+    container.pendingBackupFile.collect { file ->
+      if (file != null) {
+        container.pendingBackupFile.value = null
+        backupError = null
+        backupBusy = true
+        backupStatus = "Inspecting backup archive…"
+        container.backupAccess.inspectFile(file)
+          .onSuccess { result ->
+            backupBusy = false
+            backupStatus = null
+            showBackupHub = false
+            importSourceFile = file
+            importInspect = result
+          }
+          .onFailure { err ->
+            container.backupAccess.deleteStagedFileIfManaged(file)
+            backupBusy = false
+            backupStatus = null
+            backupError = err.message ?: "This file is not a valid AudioTorrent backup."
+            showBackupHub = true
+          }
+      }
+    }
+  }
+
   NavDisplay(
     backStack = backStack,
     onBack = popBack,
@@ -67,6 +177,11 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
             onOpenPlayer = { navigateTo(Player) },
             onOpenAudioBookBay = { source -> navigateTo(AudioBookBay(source?.name)) },
             onOpenHistory = { navigateTo(History) },
+            onOpenBackup = {
+              backupError = null
+              backupStatus = null
+              showBackupHub = true
+            },
           )
         }
         entry<History> {
@@ -130,6 +245,100 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
         externalPreviewAdding = false
         externalPreviewAddError = null
       },
+    )
+  }
+
+  if (showBackupHub) {
+    BackupHubDialog(
+      busy = backupBusy,
+      statusMessage = backupStatus,
+      error = backupError,
+      onExportClick = {
+        backupBusy = true
+        backupStatus = "Reading library summary…"
+        backupError = null
+        scope.launch {
+          container.backupAccess.buildExportPreview()
+            .onSuccess { preview ->
+              backupBusy = false
+              backupStatus = null
+              showBackupHub = false
+              exportPreview = preview
+            }
+            .onFailure { err ->
+              backupBusy = false
+              backupStatus = null
+              backupError = err.message ?: "Could not read your library for export."
+            }
+        }
+      },
+      onImportClick = {
+        backupError = null
+        importLauncher.launch(arrayOf("*/*"))
+      },
+      onDismiss = {
+        showBackupHub = false
+        backupError = null
+      },
+    )
+  }
+
+  exportPreview?.let { preview ->
+    BackupExportDialog(
+      preview = preview,
+      busy = backupBusy,
+      error = backupError,
+      onConfirm = { options ->
+        pendingExportOptions = options
+        backupError = null
+        exportLauncher.launch(container.backupAccess.defaultExportFileName())
+      },
+      onDismiss = {
+        exportPreview = null
+        pendingExportOptions = null
+        backupError = null
+      },
+    )
+  }
+
+  importInspect?.let { inspect ->
+    BackupImportPreviewDialog(
+      inspect = inspect,
+      busy = backupBusy,
+      error = backupError,
+      onConfirm = { options ->
+        val file = importSourceFile ?: return@BackupImportPreviewDialog
+        backupBusy = true
+        backupError = null
+        scope.launch {
+          container.backupAccess.importFromFile(file, options, deleteSourceAfter = true)
+            .onSuccess { summary ->
+              backupBusy = false
+              importInspect = null
+              importSourceFile = null
+              backupResult = Triple("Backup Imported", summary.toHumanMessage(), summary.warnings)
+            }
+            .onFailure { err ->
+              backupBusy = false
+              backupError = err.message ?: "Could not import this backup."
+            }
+        }
+      },
+      onDismiss = {
+        container.backupAccess.deleteStagedFileIfManaged(importSourceFile)
+        importSourceFile = null
+        importInspect = null
+        backupError = null
+      },
+    )
+  }
+
+  backupResult?.let { (title, message, warnings) ->
+    BackupResultDialog(
+      title = title,
+      summaryText = message,
+      warnings = warnings,
+      onDismiss = { backupResult = null },
     )
   }
 }

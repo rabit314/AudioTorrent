@@ -132,6 +132,17 @@ class DirectAudioEngine(
     }
   }
 
+  /**
+   * Surfaces newly imported direct-HTTP books without starting any background downloads
+   * or disrupting existing active downloads.
+   */
+  suspend fun reloadImportedBooks(newBookIds: Set<String>) = withContext(Dispatchers.IO) {
+    refresh()
+    newBookIds.forEach { bookId ->
+      probeMissingSizesAsync(bookId)
+    }
+  }
+
   fun preparePlayback(bookId: String, trackIndex: Int): PreparedPlayback {
     val track = database.getDirectTracks(bookId).firstOrNull { it.trackIndex == trackIndex }
       ?: error("Audio chapter #$trackIndex was not found.")

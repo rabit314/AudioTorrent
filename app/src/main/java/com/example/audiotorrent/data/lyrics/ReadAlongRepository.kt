@@ -2146,6 +2146,27 @@ class ReadAlongRepository(
     publishCoverageOnly(isSyncingNow = false)
   }
 
+  /**
+   * Reloads the currently active Read-Along track from SQLite if an import updated its book,
+   * chapters, images, or sync timings — without touching ExoPlayer playback.
+   */
+  fun reloadCurrentTrackIfAffected(affectedHashes: Set<String>) {
+    val track = mutable.value.track ?: return
+    if (track.infoHash.lowercase() !in affectedHashes && track.infoHash !in affectedHashes) return
+    invalidateCorrection()
+    generation++
+    loadJob?.cancel(); analysisJob?.cancel(); bufferRetryJob?.cancel()
+    decoder.release()
+    source = null; sentences = emptyList(); sentenceIndexById.clear(); sentenceTokenCounts = IntArray(0); cachedParagraphs = emptyList()
+    cachedWindows.clear(); matcher = null; timings.clear(); estimated = false
+    lastNarrationWindowEndMs = -1L; lastNarrationTailWords = emptyList()
+    retryReplaceWindowStarts.clear(); autoRetriedHoleWindows.clear()
+    inFlightWindowStartMs = null; inFlightWindowEndMs = null; inFlightWindowLines = emptyList()
+    selectedHint = null; chapterHint = null; lastMatchedSentenceHint = null; restingAtHorizon = false
+    mutable.update { it.copy(phase = ReadAlongPhase.LOADING, message = "Refreshing Read-Along…") }
+    load(track, generation)
+  }
+
   fun clearBook(infoHash: String) {
     if (mutable.value.track?.infoHash != infoHash) return
     invalidateCorrection()

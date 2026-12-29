@@ -68,8 +68,18 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.9.0 (Build 20)",
+    subtitle = "Current · Cross-Platform Export / Import (.atbackup)",
+    highlights = listOf(
+      "Added cross-platform Export / Import (.atbackup v1) under 'Add Magnet / .torrent' in the navigation drawer (and Backup on Windows Desktop), compatible Android ↔ Windows Desktop.",
+      "Choose exactly which categories to export (Library & Sources, Progress & History, Bookmarks, Wishlist, Recent Searches, Read-Along Text & Images, Read-Along Sync & Scripts, and optional App Preferences) plus an optional 'Choose specific books…' filter.",
+      "Side-by-side non-destructive Import Preview detects overlapping books and lets you pick Keep mine (default), Prefer newer, or Skip overlapping — App Preferences is always unchecked by default on import.",
+      "Tapping a .atbackup file in Files/Telegram/WhatsApp opens AudioTorrent straight into Import Preview (and drag-and-drop works on Windows Desktop). Offline audio and Whisper models are excluded, and newly imported books arrive ready to stream with zero auto-downloading.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.8.1 (Build 19)",
-    subtitle = "Current · M4B Read-Along/Script Decoding & File Row UX Fixes",
+    subtitle = "M4B Read-Along/Script Decoding & File Row UX Fixes",
     highlights = listOf(
       "Added an automatic Media3 audio-extractor fallback and malformed 2-byte AAC AudioSpecificConfig repair (e.g. 0x12 0x12 → 0x12 0x10) in AudioWindowDecoder so .m4b audiobooks that play in ExoPlayer also decode cleanly for Read-Along and Audio Script instead of failing with 'This file has no decodable audio track.'",
       "Stopped the Audio Script placeholder spinner from displaying 'Listening to audio and writing script…' when an error occurs, replacing it with a paused-error state until you tap Retry matching.",

@@ -1,6 +1,8 @@
 package com.example.audiotorrent.data
 
 import android.content.Context
+import com.example.audiotorrent.data.backup.BackupCatalogMetaRecord
+import com.example.audiotorrent.data.backup.normalizeBackupInfoHash
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -51,5 +53,55 @@ class BookCatalogMetadata(context: Context) {
   fun remove(hash: String) {
     books.remove(hash)
     preferences.edit().remove(hash).remove("$hash:book").remove("$hash:speed").remove("$hash:scriptMode").remove("$hash:sortOrder").apply()
+  }
+
+  fun exportAll(knownHashes: Set<String>): List<BackupCatalogMetaRecord> {
+    val all = preferences.all
+    val hashes = LinkedHashSet<String>()
+    knownHashes.forEach { normalizeBackupInfoHash(it)?.let(hashes::add) }
+    all.keys.forEach { key ->
+      val base = when {
+        key.endsWith(":book") -> key.removeSuffix(":book")
+        key.endsWith(":speed") -> key.removeSuffix(":speed")
+        key.endsWith(":scriptMode") -> key.removeSuffix(":scriptMode")
+        key.endsWith(":sortOrder") -> key.removeSuffix(":sortOrder")
+        else -> key
+      }
+      normalizeBackupInfoHash(base)?.let(hashes::add)
+    }
+    return hashes.mapNotNull { hash ->
+      val title = preferences.getString(hash, null)
+      val bookJson = preferences.getString("$hash:book", null)
+      val hasSpeed = preferences.contains("$hash:speed")
+      val hasScript = preferences.contains("$hash:scriptMode")
+      val sortOrder = preferences.getString("$hash:sortOrder", null)
+      if (title == null && bookJson == null && !hasSpeed && !hasScript && sortOrder == null) null
+      else BackupCatalogMetaRecord(
+        infoHash = hash,
+        title = title,
+        catalogBookJson = bookJson,
+        speed = if (hasSpeed) preferences.getFloat("$hash:speed", 1.0f).coerceIn(0.5f, 3.0f) else null,
+        scriptMode = if (hasScript) preferences.getBoolean("$hash:scriptMode", false) else null,
+        sortOrder = sortOrder,
+      )
+    }
+  }
+
+  fun applyBackupRecord(record: BackupCatalogMetaRecord) {
+    val hash = record.infoHash
+    val editor = preferences.edit()
+    record.title?.takeIf { it.isNotBlank() }?.let { editor.putString(hash, it.take(1000)) }
+    record.catalogBookJson?.takeIf { it.isNotBlank() }?.let { json ->
+      editor.putString("$hash:book", json)
+      books.remove(hash)
+    }
+    record.speed?.let { editor.putFloat("$hash:speed", it.coerceIn(0.5f, 3.0f)) }
+    record.scriptMode?.let { editor.putBoolean("$hash:scriptMode", it) }
+    record.sortOrder?.let { raw ->
+      runCatching { FileSortOrder.valueOf(raw) }.getOrNull()?.let { order ->
+        editor.putString("$hash:sortOrder", order.name)
+      }
+    }
+    editor.commit()
   }
 }

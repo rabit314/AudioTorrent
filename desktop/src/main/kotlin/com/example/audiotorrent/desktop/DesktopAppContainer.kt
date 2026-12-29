@@ -10,6 +10,7 @@ import com.example.audiotorrent.data.sortLibraryBooks
 import com.example.audiotorrent.data.audiobookbay.AudioBookBayClient
 import com.example.audiotorrent.data.audiobookbay.AudioBookDetail
 import com.example.audiotorrent.data.audiobookbay.AudioBookSource
+import com.example.audiotorrent.data.backup.DesktopBackupAccess
 import com.example.audiotorrent.data.catalog.AudiobookCatalog
 import com.example.audiotorrent.data.catalog.HdAudiobooksClient
 import com.example.audiotorrent.data.catalog.HomeDiscoveryFeed
@@ -87,6 +88,28 @@ class DesktopAppContainer : AutoCloseable {
     scope = scope,
     loader = { source, query, page -> catalog.page(source, query, page) },
   )
+
+  val backupRevision = MutableStateFlow(0L)
+
+  val backupAccess = DesktopBackupAccess(
+    database = database,
+    catalogMetadata = catalogMetadata,
+    readerPreferences = preferences,
+    homeDiscovery = homeDiscovery,
+    homePrefs = homePrefs,
+    onReloadTorrents = { newHashes, updatedCovers -> torrentEngine.reloadImportedTorrents(newHashes, updatedCovers) },
+    onReloadDirectBooks = { newBookIds -> directEngine.reloadImportedBooks(newBookIds) },
+    onReloadReadAlong = { affected -> readAlong.reloadCurrentTrackIfAffected(affected) },
+    onDataImported = { notifyBackupImported() },
+  )
+
+  fun notifyBackupImported() {
+    backupRevision.value += 1L
+    torrentEngine.notifyPlaybackStateChanged()
+    directEngine.notifyPlaybackStateChanged()
+    refreshBookSortTimestamps()
+    playback.notifyHistoryChanged()
+  }
 
   init {
     refreshBookSortTimestamps()

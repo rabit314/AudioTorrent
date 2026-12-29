@@ -14,6 +14,7 @@ import com.example.audiotorrent.data.PreviewFile
 import com.example.audiotorrent.data.TorrentDatabase
 import com.example.audiotorrent.data.TorrentPreview
 import com.example.audiotorrent.data.TorrentUi
+import com.example.audiotorrent.data.backup.AndroidBackupAccess
 import com.example.audiotorrent.data.sortLibraryBooks
 import com.example.audiotorrent.data.sortedByOrder
 import com.example.audiotorrent.data.audiobookbay.AudioBookBayClient
@@ -291,6 +292,31 @@ class AppContainer(context: Context) {
 
   /** Set when an external .torrent intent is inspected before adding; consumed by the library screen. */
   val pendingPreview = MutableStateFlow<TorrentPreview?>(null)
+
+  /** Set when an external .atbackup file is opened via ACTION_VIEW; consumed by MainNavigation. */
+  val pendingBackupFile = MutableStateFlow<File?>(null)
+
+  /** Bumped after every backup import so History, Wishlist, Library & Recent Searches refresh immediately. */
+  val backupRevision = MutableStateFlow(0L)
+
+  val backupAccess: AndroidBackupAccess = AndroidBackupAccess(
+    context = context,
+    database = database,
+    catalogMetadata = catalogMetadata,
+    readerPreferences = playback.readAlong.readerPreferences,
+    homeDiscovery = homeDiscovery,
+    onReloadTorrents = { newHashes, updatedCovers -> engine.reloadImportedTorrents(newHashes, updatedCovers) },
+    onReloadDirectBooks = { newBookIds -> directEngine.reloadImportedBooks(newBookIds) },
+    onReloadReadAlong = { affected -> playback.readAlong.reloadCurrentTrackIfAffected(affected) },
+    onDataImported = { notifyBackupImported() },
+  )
+
+  fun notifyBackupImported() {
+    backupRevision.value += 1L
+    engine.notifyPlaybackStateChanged()
+    directEngine.notifyPlaybackStateChanged()
+    playback.notifyHistoryChanged()
+  }
 
   init {
     playback.onPlaybackProgressPersisted = { infoHash ->

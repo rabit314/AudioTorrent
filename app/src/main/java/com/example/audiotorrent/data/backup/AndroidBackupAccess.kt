@@ -1,0 +1,623 @@
+package com.example.audiotorrent.data.backup
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.example.audiotorrent.BuildConfig
+import com.example.audiotorrent.data.BookCatalogMetadata
+import com.example.audiotorrent.data.TorrentDatabase
+import com.example.audiotorrent.data.audiobookbay.AudioBookSource
+import com.example.audiotorrent.data.catalog.HomeDiscoveryFeed
+import com.example.audiotorrent.data.lyrics.ReaderPreferences
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+/**
+ * Android persistence, SAF streaming, staged image promotion, and incremental reload adapter
+ * for cross-platform `.atbackup` v1 archives. Excluded from `:desktop`.
+ */
+class AndroidBackupAccess(
+  context: Context,
+  private val database: TorrentDatabase,
+  private val catalogMetadata: BookCatalogMetadata,
+  private val readerPreferences: ReaderPreferences,
+  private val homeDiscovery: HomeDiscoveryFeed,
+  private val onReloadTorrents: suspend (newHashes: Set<String>, updatedCoverUrls: Map<String, String>) -> Unit,
+  private val onReloadDirectBooks: suspend (newBookIds: Set<String>) -> Unit,
+  private val onReloadReadAlong: (affectedHashes: Set<String>) -> Unit,
+  private val onDataImported: () -> Unit,
+) {
+  private val appContext = context.applicationContext
+  private val discoveryPrefs = appContext.getSharedPreferences("home_discovery", Context.MODE_PRIVATE)
+  private val incomingDir = File(appContext.cacheDir, "incoming_backup")
+
+  fun defaultExportFileName(): String {
+    val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    return BackupArchive.defaultFileName(date)
+  }
+
+  suspend fun buildExportPreview(): Result<BackupExportPreview> = withContext(Dispatchers.IO) {
+    runCatching { BackupMergeEngine.buildExportPreview(readSnapshot()) }
+  }
+
+  suspend fun exportToUri(uri: Uri, options: BackupExportOptions): Result<Pair<BackupManifest, List<String>>> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val snapshot = readSnapshot()
+        val payload = BackupMergeEngine.buildExportPayload(
+          snapshot = snapshot,
+          options = options,
+          appVersion = BuildConfig.VERSION_NAME,
+          platform = BackupPlatform.ANDROID,
+        )
+        val outStream = appContext.contentResolver.openOutputStream(uri)
+          ?: throw IOException("Couldn't open the selected location for writing.")
+        val warnings = outStream.use { BackupArchive.writeArchive(payload, it) }
+        payload.manifest to warnings
+      }
+    }
+
+  /**
+   * Copies an incoming SAF/intent URI into a bounded temp file under `cacheDir/incoming_backup/`
+   * so read permissions never expire across Activity/Compose lifecycle changes.
+   */
+  suspend fun stageIncomingUri(uri: Uri, requireExtensionOrMagic: Boolean = false): Result<File> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        cleanStaleIncomingFiles()
+        incomingDir.mkdirs()
+        val displayName = resolveDisplayName(uri)
+        val looksLikeBackup = displayName.endsWith(BackupArchive.FILE_EXTENSION, ignoreCase = true) ||
+          uri.path?.endsWith(BackupArchive.FILE_EXTENSION, ignoreCase = true) == true
+        val dest = File(incomingDir, "import_${UUID.randomUUID()}${BackupArchive.FILE_EXTENSION}")
+        try {
+          val input = appContext.contentResolver.openInputStream(uri)
+            ?: throw IOException("Couldn't read the selected backup file.")
+          input.use { src ->
+            FileOutputStream(dest).buffered().use { dst ->
+              val buf = ByteArray(32 * 1024)
+              var total = 0L
+              while (true) {
+                val n = src.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > BackupArchive.MAX_TOTAL_UNCOMPRESSED_BYTES) {
+                  throw IOException("Selected backup file is too large.")
+                }
+                dst.write(buf, 0, n)
+              }
+            }
+          }
+          if (requireExtensionOrMagic && !looksLikeBackup) {
+            val valid = dest.inputStream().use { BackupArchive.isBackupArchive(it) }
+            if (!valid) throw IOException("This file is not an AudioTorrent backup (.atbackup).")
+          }
+          dest
+        } catch (t: Throwable) {
+          dest.delete()
+          throw t
+        }
+      }
+    }
+
+  suspend fun inspectFile(file: File): Result<BackupInspectResult> = withContext(Dispatchers.IO) {
+    runCatching {
+      val (manifest, presentSections) = file.inputStream().use {
+        BackupArchive.inspectArchive(it).getOrThrow()
+      }
+      val localBooks = readLocalBookMap()
+      BackupMergeEngine.inspectForImport(manifest, presentSections, localBooks)
+    }
+  }
+
+  suspend fun importFromFile(
+    file: File,
+    options: BackupImportOptions,
+    deleteSourceAfter: Boolean = false,
+  ): Result<BackupImportSummary> = withContext(Dispatchers.IO) {
+    val stagingDir = File(database.readAlongImagesDir, ".import_staging_${UUID.randomUUID()}")
+    try {
+      val payload = file.inputStream().use {
+        BackupArchive.readArchiveForImport(it, options.selectedSections, stagingDir).getOrThrow()
+      }
+      val local = readSnapshot()
+      val plan = BackupMergeEngine.planMerge(
+        local = local,
+        incoming = payload,
+        options = options,
+        targetPlatform = BackupPlatform.ANDROID,
+        targetImagesDir = database.readAlongImagesDir,
+      )
+
+      applyMergeTransaction(plan)
+      promoteStagedImages(plan.imagePromotions)
+
+      // Apply SharedPreferences-backed metadata through cache-aware helpers after DB commit.
+      plan.catalogMetaToApply.forEach { record ->
+        catalogMetadata.applyBackupRecord(record)
+      }
+
+      // Preferences are applied only when explicitly checked in BackupImportOptions.
+      plan.preferencesToApply?.let { prefs ->
+        readerPreferences.applyBackupRecord(prefs)
+        prefs.homeDiscoverySource?.let { raw ->
+          AudioBookSource.entries.firstOrNull { it.name == raw }?.let { source ->
+            withContext(Dispatchers.Main) { homeDiscovery.selectSource(source) }
+          }
+        }
+      }
+
+      // Incremental live engine reloads — never touches active handles, streams, or offline files.
+      if (plan.newTorrentHashes.isNotEmpty() || plan.updatedCoverUrls.isNotEmpty()) {
+        runCatching { onReloadTorrents(plan.newTorrentHashes, plan.updatedCoverUrls) }
+      }
+      if (plan.newDirectBookIds.isNotEmpty()) {
+        runCatching { onReloadDirectBooks(plan.newDirectBookIds) }
+      }
+      if (plan.affectedReadAlongHashes.isNotEmpty()) {
+        withContext(Dispatchers.Main) {
+          onReloadReadAlong(plan.affectedReadAlongHashes)
+        }
+      }
+      withContext(Dispatchers.Main) {
+        onDataImported()
+      }
+
+      Result.success(plan.summary)
+    } catch (t: Throwable) {
+      Result.failure(t)
+    } finally {
+      runCatching { if (stagingDir.exists()) stagingDir.deleteRecursively() }
+      if (deleteSourceAfter) {
+        runCatching { if (file.isFile && file.canonicalPath.startsWith(incomingDir.canonicalPath)) file.delete() }
+      }
+    }
+  }
+
+  fun deleteStagedFileIfManaged(file: File?) {
+    if (file == null) return
+    runCatching {
+      if (file.isFile && file.canonicalPath.startsWith(incomingDir.canonicalPath)) {
+        file.delete()
+      }
+    }
+  }
+
+  private fun resolveDisplayName(uri: Uri): String = runCatching {
+    appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+      if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else ""
+    }.orEmpty()
+  }.getOrDefault("")
+
+  private fun cleanStaleIncomingFiles() {
+    runCatching {
+      val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+      incomingDir.listFiles()?.forEach { f ->
+        if (f.isFile && f.lastModified() < cutoff) f.delete()
+      }
+    }
+  }
+
+  private fun readLocalBookMap(): Map<String, String> {
+    val db = database.readableDatabase
+    val out = LinkedHashMap<String, String>()
+    db.query("torrents", arrayOf("info_hash", "name"), null, null, null, null, null).use { c ->
+      while (c.moveToNext()) {
+        normalizeBackupInfoHash(c.getString(0))?.let { hash ->
+          out[hash] = c.getString(1) ?: hash
+        }
+      }
+    }
+    return out
+  }
+
+  private fun readSnapshot(): BackupSnapshot {
+    val db = database.readableDatabase
+    val torrents = ArrayList<BackupTorrentRecord>()
+    val knownHashes = HashSet<String>()
+
+    db.query("torrents", arrayOf("info_hash", "name", "added_at", "magnet_uri", "torrent_bytes", "cover_url"), null, null, null, null, "added_at DESC").use { c ->
+      while (c.moveToNext()) {
+        val hash = normalizeBackupInfoHash(c.getString(0)) ?: continue
+        knownHashes += hash
+        torrents += BackupTorrentRecord(
+          infoHash = hash,
+          name = c.getString(1) ?: hash,
+          addedAt = c.getLong(2),
+          magnetUri = if (c.isNull(3)) null else c.getString(3),
+          coverUrl = if (c.isNull(5)) null else c.getString(5),
+          torrentBytes = if (c.isNull(4)) null else c.getBlob(4),
+        )
+      }
+    }
+
+    val directTracks = ArrayList<BackupDirectTrackRecord>()
+    db.query("direct_audio_tracks", arrayOf("book_id", "track_index", "title", "audio_url", "size_bytes"), null, null, null, null, "book_id, track_index").use { c ->
+      while (c.moveToNext()) {
+        val bookId = normalizeBackupInfoHash(c.getString(0)) ?: continue
+        directTracks += BackupDirectTrackRecord(
+          bookId = bookId,
+          trackIndex = c.getInt(1),
+          title = c.getString(2) ?: "",
+          audioUrl = c.getString(3) ?: "",
+          sizeBytes = c.getLong(4),
+        )
+      }
+    }
+
+    val playbackStates = ArrayList<BackupPlaybackStateRecord>()
+    db.query("playback_state", arrayOf("info_hash", "file_index", "position_ms", "duration_ms", "updated_at", "completed"), null, null, null, null, null).use { c ->
+      while (c.moveToNext()) {
+        val hash = normalizeBackupInfoHash(c.getString(0)) ?: continue
+        playbackStates += BackupPlaybackStateRecord(
+          infoHash = hash,
+          fileIndex = c.getInt(1),
+          positionMs = c.getLong(2),
+          durationMs = c.getLong(3),
+          updatedAt = c.getLong(4),
+          completed = c.getInt(5) != 0,
+        )
+      }
+    }
+
+    val history = ArrayList<BackupHistoryRecord>()
+    db.query("playback_history", arrayOf("info_hash", "file_index", "file_name", "position_ms", "duration_ms", "played_at"), null, null, null, null, "played_at DESC").use { c ->
+      while (c.moveToNext()) {
+        val hash = normalizeBackupInfoHash(c.getString(0)) ?: continue
+        history += BackupHistoryRecord(
+          infoHash = hash,
+          fileIndex = c.getInt(1),
+          fileName = c.getString(2) ?: "",
+          positionMs = c.getLong(3),
+          durationMs = c.getLong(4),
+          playedAt = c.getLong(5),
+        )
+      }
+    }
+
+    val bookmarks = ArrayList<BackupBookmarkRecord>()
+    db.query("bookmarks", arrayOf("info_hash", "file_index", "chapter_title", "position_ms", "note", "created_at"), null, null, null, null, "created_at ASC").use { c ->
+      while (c.moveToNext()) {
+        val hash = normalizeBackupInfoHash(c.getString(0)) ?: continue
+        bookmarks += BackupBookmarkRecord(
+          infoHash = hash,
+          fileIndex = c.getInt(1),
+          chapterTitle = c.getString(2) ?: "",
+          positionMs = c.getLong(3),
+          note = if (c.isNull(4)) null else c.getString(4),
+          createdAt = c.getLong(5),
+        )
+      }
+    }
+
+    val wishlist = ArrayList<BackupWishlistRecord>()
+    db.query("wishlist_books", arrayOf("info_hash", "title", "author", "cover_url", "magnet_uri", "added_at"), null, null, null, null, "added_at DESC").use { c ->
+      while (c.moveToNext()) {
+        wishlist += BackupWishlistRecord(
+          infoHash = c.getString(0) ?: continue,
+          title = c.getString(1) ?: "",
+          author = if (c.isNull(2)) "" else c.getString(2),
+          coverUrl = if (c.isNull(3)) null else c.getString(3),
+          magnetUri = c.getString(4) ?: continue,
+          addedAt = c.getLong(5),
+        )
+      }
+    }
+
+    val searches = ArrayList<BackupSearchRecord>()
+    db.query("recent_searches", arrayOf("query", "searched_at"), null, null, null, null, "searched_at DESC").use { c ->
+      while (c.moveToNext()) {
+        val q = c.getString(0)?.takeIf { it.isNotBlank() } ?: continue
+        searches += BackupSearchRecord(q, c.getLong(1))
+      }
+    }
+
+    val raBooks = ArrayList<BackupReadAlongBookRecord>()
+    db.query("readalong_books", arrayOf("id", "info_hash", "title", "author", "isbn", "file_name", "source"), null, null, null, null, null).use { c ->
+      while (c.moveToNext()) {
+        val id = c.getString(0) ?: continue
+        val hash = normalizeBackupInfoHash(c.getString(1)) ?: continue
+        raBooks += BackupReadAlongBookRecord(
+          id = id,
+          infoHash = hash,
+          title = c.getString(2) ?: "",
+          author = if (c.isNull(3)) null else c.getString(3),
+          isbn = if (c.isNull(4)) null else c.getString(4),
+          fileName = c.getString(5) ?: "book.epub",
+          source = c.getString(6) ?: "NARRATION",
+        )
+      }
+    }
+
+    val raChapters = ArrayList<BackupReadAlongChapterRecord>()
+    db.query("readalong_chapters", arrayOf("book_id", "chapter_index", "chapter_id", "href", "title", "content", "word_count"), null, null, null, null, "book_id, chapter_index").use { c ->
+      while (c.moveToNext()) {
+        raChapters += BackupReadAlongChapterRecord(
+          bookId = c.getString(0) ?: continue,
+          chapterIndex = c.getInt(1),
+          chapterId = c.getString(2) ?: "",
+          href = c.getString(3) ?: "",
+          title = c.getString(4) ?: "",
+          content = c.getString(5) ?: "",
+          wordCount = c.getInt(6),
+        )
+      }
+    }
+
+    val raImages = ArrayList<BackupReadAlongImageRecord>()
+    db.query("readalong_images", arrayOf("book_id", "chapter_index", "image_order", "image_id", "char_offset", "alt_text", "file_path", "width", "height"), null, null, null, null, "book_id, chapter_index, image_order").use { c ->
+      while (c.moveToNext()) {
+        val localPath = c.getString(6) ?: ""
+        raImages += BackupReadAlongImageRecord(
+          bookId = c.getString(0) ?: continue,
+          chapterIndex = c.getInt(1),
+          imageOrder = c.getInt(2),
+          imageId = c.getString(3) ?: "",
+          charOffset = c.getInt(4),
+          altText = c.getString(5) ?: "",
+          archivePath = "",
+          width = c.getInt(7),
+          height = c.getInt(8),
+          localFilePath = localPath.takeIf { it.isNotBlank() },
+        )
+      }
+    }
+
+    val raTracks = ArrayList<BackupReadAlongTrackRecord>()
+    db.query("readalong_tracks", arrayOf("info_hash", "file_index", "book_id", "offset_ms", "chapter_hint"), null, null, null, null, null).use { c ->
+      while (c.moveToNext()) {
+        val hash = normalizeBackupInfoHash(c.getString(0)) ?: continue
+        raTracks += BackupReadAlongTrackRecord(
+          infoHash = hash,
+          fileIndex = c.getInt(1),
+          bookId = c.getString(2) ?: continue,
+          offsetMs = c.getLong(3),
+          chapterHint = if (c.isNull(4)) null else c.getInt(4),
+        )
+      }
+    }
+
+    val raTimings = ArrayList<BackupReadAlongTimingRecord>()
+    db.query("readalong_timings", arrayOf("info_hash", "file_index", "book_id", "sentence_id", "start_ms", "end_ms", "text"), null, null, null, null, null).use { c ->
+      while (c.moveToNext()) {
+        val hash = normalizeBackupInfoHash(c.getString(0)) ?: continue
+        raTimings += BackupReadAlongTimingRecord(
+          infoHash = hash,
+          fileIndex = c.getInt(1),
+          bookId = c.getString(2) ?: continue,
+          sentenceId = c.getLong(3),
+          startMs = c.getLong(4),
+          endMs = c.getLong(5),
+          text = c.getString(6) ?: "",
+        )
+      }
+    }
+
+    val raWindows = ArrayList<BackupReadAlongWindowRecord>()
+    db.query("readalong_windows", arrayOf("info_hash", "file_index", "book_id", "start_ms", "end_ms"), null, null, null, null, null).use { c ->
+      while (c.moveToNext()) {
+        val hash = normalizeBackupInfoHash(c.getString(0)) ?: continue
+        raWindows += BackupReadAlongWindowRecord(
+          infoHash = hash,
+          fileIndex = c.getInt(1),
+          bookId = c.getString(2) ?: continue,
+          startMs = c.getLong(3),
+          endMs = c.getLong(4),
+        )
+      }
+    }
+
+    val discoverySource = HomeDiscoveryFeed.fromPersisted(discoveryPrefs.getString("selected_source", null)).name
+    val prefs = readerPreferences.toBackupRecord(discoverySource)
+    val meta = catalogMetadata.exportAll(knownHashes)
+
+    return BackupSnapshot(
+      torrents = torrents,
+      directTracks = directTracks,
+      catalogMeta = meta,
+      playbackStates = playbackStates,
+      history = history,
+      bookmarks = bookmarks,
+      wishlist = wishlist,
+      searches = searches,
+      readAlongBooks = raBooks,
+      readAlongChapters = raChapters,
+      readAlongImages = raImages,
+      readAlongTracks = raTracks,
+      readAlongTimings = raTimings,
+      readAlongWindows = raWindows,
+      preferences = prefs,
+    )
+  }
+
+  private fun applyMergeTransaction(plan: BackupMergePlan) {
+    val db = database.writableDatabase
+    db.beginTransaction()
+    try {
+      plan.torrentsToUpsert.forEach { t ->
+        db.insertWithOnConflict("torrents", null, ContentValues().apply {
+          put("info_hash", t.infoHash)
+          put("name", t.name)
+          put("added_at", t.addedAt)
+          if (t.magnetUri != null) put("magnet_uri", t.magnetUri) else putNull("magnet_uri")
+          if (t.torrentBytes != null) put("torrent_bytes", t.torrentBytes) else putNull("torrent_bytes")
+          if (t.coverUrl != null) put("cover_url", t.coverUrl) else putNull("cover_url")
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+      }
+
+      // Newly imported direct tracks ALWAYS arrive stream-ready (downloaded_bytes=0, wanted=0).
+      plan.directTracksToInsert.forEach { d ->
+        db.insertWithOnConflict("direct_audio_tracks", null, ContentValues().apply {
+          put("book_id", d.bookId)
+          put("track_index", d.trackIndex)
+          put("title", d.title)
+          put("audio_url", d.audioUrl)
+          put("size_bytes", d.sizeBytes)
+          put("downloaded_bytes", 0L)
+          put("wanted", 0)
+        }, SQLiteDatabase.CONFLICT_IGNORE)
+      }
+
+      plan.playbackStatesToUpsert.forEach { s ->
+        db.insertWithOnConflict("playback_state", null, ContentValues().apply {
+          put("info_hash", s.infoHash)
+          put("file_index", s.fileIndex)
+          put("position_ms", s.positionMs)
+          put("duration_ms", s.durationMs)
+          put("updated_at", s.updatedAt)
+          put("completed", if (s.completed) 1 else 0)
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+      }
+
+      plan.historyToInsert.forEach { h ->
+        db.insert("playback_history", null, ContentValues().apply {
+          put("info_hash", h.infoHash)
+          put("file_index", h.fileIndex)
+          put("file_name", h.fileName)
+          put("position_ms", h.positionMs)
+          put("duration_ms", h.durationMs)
+          put("played_at", h.playedAt)
+        })
+      }
+
+      plan.bookmarksToInsert.forEach { b ->
+        db.insert("bookmarks", null, ContentValues().apply {
+          put("info_hash", b.infoHash)
+          put("file_index", b.fileIndex)
+          put("chapter_title", b.chapterTitle)
+          put("position_ms", b.positionMs)
+          if (b.note != null) put("note", b.note) else putNull("note")
+          put("created_at", b.createdAt)
+        })
+      }
+
+      plan.wishlistToInsert.forEach { w ->
+        db.insertWithOnConflict("wishlist_books", null, ContentValues().apply {
+          put("info_hash", w.infoHash)
+          put("title", w.title)
+          put("author", w.author)
+          if (w.coverUrl != null) put("cover_url", w.coverUrl) else putNull("cover_url")
+          put("magnet_uri", w.magnetUri)
+          put("added_at", w.addedAt)
+        }, SQLiteDatabase.CONFLICT_IGNORE)
+      }
+
+      plan.searchesToUpsert.forEach { s ->
+        db.insertWithOnConflict("recent_searches", null, ContentValues().apply {
+          put("query", s.query)
+          put("searched_at", s.searchedAt)
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+      }
+
+      plan.readAlongBooksToUpsert.forEach { b ->
+        db.insertWithOnConflict("readalong_books", null, ContentValues().apply {
+          put("id", b.id)
+          put("info_hash", b.infoHash)
+          put("title", b.title)
+          if (b.author != null) put("author", b.author) else putNull("author")
+          if (b.isbn != null) put("isbn", b.isbn) else putNull("isbn")
+          put("file_name", b.fileName)
+          put("source", b.source)
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+      }
+
+      plan.readAlongBookIdsWithReplacedContent.forEach { bookId ->
+        db.delete("readalong_chapters", "book_id = ?", arrayOf(bookId))
+        db.delete("readalong_images", "book_id = ?", arrayOf(bookId))
+      }
+
+      plan.readAlongChaptersToReplace.forEach { c ->
+        db.insertWithOnConflict("readalong_chapters", null, ContentValues().apply {
+          put("book_id", c.bookId)
+          put("chapter_index", c.chapterIndex)
+          put("chapter_id", c.chapterId)
+          put("href", c.href)
+          put("title", c.title)
+          put("content", c.content)
+          put("word_count", c.wordCount)
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+      }
+
+      plan.readAlongImagesToReplace.forEach { img ->
+        val destPath = img.localFilePath ?: return@forEach
+        db.insertWithOnConflict("readalong_images", null, ContentValues().apply {
+          put("book_id", img.bookId)
+          put("chapter_index", img.chapterIndex)
+          put("image_order", img.imageOrder)
+          put("image_id", img.imageId)
+          put("char_offset", img.charOffset)
+          put("alt_text", img.altText)
+          put("file_path", destPath)
+          put("width", img.width)
+          put("height", img.height)
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+      }
+
+      plan.trackKeysToClearSyncBeforeInsert.forEach { (hash, fileIndex) ->
+        db.delete("readalong_timings", "info_hash = ? AND file_index = ?", arrayOf(hash, fileIndex.toString()))
+        db.delete("readalong_windows", "info_hash = ? AND file_index = ?", arrayOf(hash, fileIndex.toString()))
+        db.delete("page_text_cache", "info_hash = ? AND file_index = ?", arrayOf(hash, fileIndex.toString()))
+      }
+
+      plan.readAlongTracksToUpsert.forEach { t ->
+        db.insertWithOnConflict("readalong_tracks", null, ContentValues().apply {
+          put("info_hash", t.infoHash)
+          put("file_index", t.fileIndex)
+          put("book_id", t.bookId)
+          put("offset_ms", t.offsetMs)
+          if (t.chapterHint != null) put("chapter_hint", t.chapterHint) else putNull("chapter_hint")
+        }, SQLiteDatabase.CONFLICT_REPLACE)
+      }
+
+      plan.readAlongTimingsToInsert.forEach { t ->
+        db.insertWithOnConflict("readalong_timings", null, ContentValues().apply {
+          put("info_hash", t.infoHash)
+          put("file_index", t.fileIndex)
+          put("book_id", t.bookId)
+          put("sentence_id", t.sentenceId)
+          put("start_ms", t.startMs)
+          put("end_ms", t.endMs)
+          put("text", t.text)
+        }, SQLiteDatabase.CONFLICT_IGNORE)
+      }
+
+      plan.readAlongWindowsToInsert.forEach { w ->
+        db.insertWithOnConflict("readalong_windows", null, ContentValues().apply {
+          put("info_hash", w.infoHash)
+          put("file_index", w.fileIndex)
+          put("book_id", w.bookId)
+          put("start_ms", w.startMs)
+          put("end_ms", w.endMs)
+        }, SQLiteDatabase.CONFLICT_IGNORE)
+      }
+
+      db.setTransactionSuccessful()
+    } finally {
+      db.endTransaction()
+    }
+  }
+
+  private fun promoteStagedImages(promotions: List<BackupImagePromotion>) {
+    promotions.forEach { p ->
+      runCatching {
+        p.destinationFile.parentFile?.mkdirs()
+        if (p.destinationFile.exists()) p.destinationFile.delete()
+        if (!p.stagedFile.renameTo(p.destinationFile)) {
+          p.stagedFile.inputStream().use { src ->
+            FileOutputStream(p.destinationFile).use { dst -> src.copyTo(dst) }
+          }
+          p.stagedFile.delete()
+        }
+      }
+    }
+  }
+}

@@ -102,6 +102,14 @@ class DirectAudioEngine(
     }
   }
 
+  /** Surfaces newly imported direct-HTTP books without starting any background downloads. */
+  suspend fun reloadImportedBooks(newBookIds: Set<String>) = withContext(Dispatchers.IO) {
+    refresh()
+    newBookIds.forEach { bookId ->
+      runCatching { probeMissingSizes(bookId) }
+    }
+  }
+
   fun playbackSource(bookId: String, trackIndex: Int): String {
     val local = trackFile(bookId, trackIndex)
     if (local.isFile && local.length() > 0L) return local.absolutePath
