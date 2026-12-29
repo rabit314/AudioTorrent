@@ -207,6 +207,7 @@ fun main(args: Array<String>) {
       }
 
       fun inspectIncomingBackup(file: File) {
+        exportPreview = null
         backupBusy = true
         backupStatus = "Inspecting backup archive…"
         backupError = null
@@ -619,10 +620,9 @@ fun main(args: Array<String>) {
                   .onSuccess { (manifest, warnings) ->
                     backupBusy = false
                     exportPreview = null
-                    val booksCount = manifest.bookSummaries.size
                     backupResult = Triple(
                       "Backup Saved",
-                      "Exported $booksCount book${if (booksCount == 1) "" else "s"} across ${manifest.selectedSections.size} categor${if (manifest.selectedSections.size == 1) "y" else "ies"} to ${targetFile.name}.",
+                      manifest.toExportSuccessMessage(targetFile.name),
                       warnings,
                     )
                   }

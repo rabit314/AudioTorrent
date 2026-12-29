@@ -51,7 +51,6 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
   var backupStatus by remember { mutableStateOf<String?>(null) }
   var backupError by remember { mutableStateOf<String?>(null) }
   var exportPreview by remember { mutableStateOf<BackupExportPreview?>(null) }
-  var pendingExportOptions by remember { mutableStateOf<BackupExportOptions?>(null) }
   var importInspect by remember { mutableStateOf<BackupInspectResult?>(null) }
   var importSourceFile by remember { mutableStateOf<File?>(null) }
   var backupResult by remember { mutableStateOf<Triple<String, String, List<String>>?>(null) }
@@ -59,8 +58,8 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
   val exportLauncher = rememberLauncherForActivityResult(
     ActivityResultContracts.CreateDocument("application/octet-stream")
   ) { uri ->
-    val options = pendingExportOptions
-    pendingExportOptions = null
+    val options = container.pendingExportOptions
+    container.pendingExportOptions = null
     if (uri == null || options == null) return@rememberLauncherForActivityResult
     backupBusy = true
     backupStatus = "Building .atbackup archive…"
@@ -71,10 +70,9 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
           backupBusy = false
           backupStatus = null
           exportPreview = null
-          val booksCount = manifest.bookSummaries.size
           backupResult = Triple(
             "Backup Saved",
-            "Exported $booksCount book${if (booksCount == 1) "" else "s"} across ${manifest.selectedSections.size} categor${if (manifest.selectedSections.size == 1) "y" else "ies"} to a cross-platform .atbackup file.",
+            manifest.toExportSuccessMessage(),
             warnings,
           )
         }
@@ -82,6 +80,7 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
           backupBusy = false
           backupStatus = null
           backupError = err.message ?: "Could not export backup."
+          if (exportPreview == null) showBackupHub = true
         }
     }
   }
@@ -143,6 +142,12 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
     container.pendingBackupFile.collect { file ->
       if (file != null) {
         container.pendingBackupFile.value = null
+        // Dismiss any active export dialog and clean up any prior staged file so dialogs never stack.
+        exportPreview = null
+        container.pendingExportOptions = null
+        container.backupAccess.deleteStagedFileIfManaged(importSourceFile)
+        importSourceFile = null
+        importInspect = null
         backupError = null
         backupBusy = true
         backupStatus = "Inspecting backup archive…"
@@ -161,6 +166,20 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
             backupError = err.message ?: "This file is not a valid AudioTorrent backup."
             showBackupHub = true
           }
+      }
+    }
+  }
+
+  LaunchedEffect(container) {
+    container.pendingBackupError.collect { err ->
+      if (!err.isNullOrBlank()) {
+        container.pendingBackupError.value = null
+        exportPreview = null
+        container.pendingExportOptions = null
+        backupBusy = false
+        backupStatus = null
+        backupError = err
+        showBackupHub = true
       }
     }
   }
@@ -289,13 +308,13 @@ fun MainNavigation(container: AppContainer, startInPlayer: Boolean = false) {
       busy = backupBusy,
       error = backupError,
       onConfirm = { options ->
-        pendingExportOptions = options
+        container.pendingExportOptions = options
         backupError = null
         exportLauncher.launch(container.backupAccess.defaultExportFileName())
       },
       onDismiss = {
         exportPreview = null
-        pendingExportOptions = null
+        container.pendingExportOptions = null
         backupError = null
       },
     )

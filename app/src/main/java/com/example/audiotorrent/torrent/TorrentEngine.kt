@@ -208,69 +208,128 @@ class TorrentEngine(
   }
 
   /**
-   * Incrementally loads newly imported torrents from SQLite with every file set to
-   * [Priority.IGNORE] (stream-ready, zero auto-download). Never touches existing handles,
-   * active streams, or local offline downloads.
+   * Incrementally loads newly imported torrents (and overlapping torrents whose `.torrent` bytes
+   * were backfilled) from SQLite with every file set to [Priority.IGNORE] (stream-ready, zero
+   * auto-download) while preserving any existing wanted flags for overlapping books.
+   * Properly clears `removedHashes` so re-importing a previously deleted torrent works immediately.
    */
   suspend fun reloadImportedTorrents(
-    newHashes: Set<String>,
+    hashesToReload: Set<String>,
     updatedCoverUrls: Map<String, String>,
+    updatedCatalogHashes: Set<String> = emptySet(),
   ) = withContext(Dispatchers.IO) {
     updatedCoverUrls.forEach { (hash, cover) ->
-      if (cover.isNotBlank()) coverCache[hash] = cover
+      if (cover.isNotBlank()) coverCache[hash.lowercase()] = cover
     }
-    if (newHashes.isEmpty()) {
-      if (updatedCoverUrls.isNotEmpty()) refresh(logStats = false)
+    if (hashesToReload.isEmpty() && updatedCatalogHashes.isEmpty()) {
+      if (updatedCoverUrls.isNotEmpty()) {
+        stateDirty.set(true)
+        refresh(logStats = false)
+      }
       return@withContext
     }
     runCatching { ensureReady() }.onFailure {
       Log.w(TAG, "Torrent session not ready for imported reload: ${it.message}")
       return@withContext
     }
-    for (rawHash in newHashes) {
-      val hash = rawHash.lowercase()
-      if (hash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) continue
-      if (handles.containsKey(hash)) continue
-      val st = database.getTorrent(hash) ?: continue
-      st.coverUrl?.let { coverCache[st.infoHash] = it }
-      try {
-        if (st.torrentBytes != null && st.torrentBytes.isNotEmpty()) {
-          val info = TorrentInfo(st.torrentBytes)
-          val priorities = Array(info.numFiles()) { Priority.IGNORE }
-          session.download(info, saveDir, null, priorities, null, torrent_flags_t())
-          val handle = awaitHandle(info.infoHash())
-          if (handle != null && handle.isValid) {
-            handles[info.infoHash().toHex()] = handle
-            configurePublicWebseed(info.infoHash().toHex(), handle, info)
-            Log.i(TAG, "Loaded imported torrent $hash stream-ready: ${info.name()}")
-          }
-        } else if (!st.magnetUri.isNullOrBlank()) {
-          scope.launch {
-            runCatching {
-              val bytes = session.fetchMagnet(st.magnetUri, MAGNET_TIMEOUT_SECONDS, magnetTempDir)
-              if (bytes != null) {
-                val info = TorrentInfo(bytes)
-                val fetchedHash = info.infoHash().toHex()
-                database.saveTorrent(
-                  SavedTorrent(
-                    infoHash = fetchedHash,
-                    name = info.name(),
-                    addedAt = st.addedAt,
-                    magnetUri = st.magnetUri,
-                    torrentBytes = bytes,
-                    coverUrl = st.coverUrl,
+    addLock.withLock {
+      for (rawHash in hashesToReload) {
+        val hash = rawHash.lowercase()
+        if (hash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) continue
+        removedHashes.remove(hash)
+        fileMetaCache.remove(hash)
+        prevRawDoneByHash.remove(hash)
+        errors.remove(hash)
+        fileListDirty.set(true)
+        stateDirty.set(true)
+
+        val st = database.getTorrent(hash) ?: continue
+        st.coverUrl?.let { coverCache[hash] = it }
+        try {
+          if (st.torrentBytes != null && st.torrentBytes.isNotEmpty()) {
+            val info = TorrentInfo(st.torrentBytes)
+            val actualHash = info.infoHash().toHex().lowercase()
+            if (actualHash != hash) {
+              Log.w(TAG, "Skipped mismatched .torrent blob for $hash (got $actualHash)")
+              continue
+            }
+            val existing = getLiveHandle(hash)
+            if (existing != null && existing.isValid) {
+              if (existing.torrentFile() != null) {
+                configurePublicWebseed(hash, existing, info)
+                continue
+              }
+              // Replace metadata-less handle with the backfilled .torrent metadata.
+              synchronized(metadataLock) {
+                handles.remove(hash)
+                runCatching { session.remove(existing) }
+              }
+            }
+            val wantedMap = database.getFilePriorities(hash)
+            val priorities = Array(info.numFiles()) { idx ->
+              if (wantedMap[idx] == true) Priority.DEFAULT else Priority.IGNORE
+            }
+            session.download(info, saveDir, null, priorities, null, torrent_flags_t())
+            val handle = awaitHandle(info.infoHash())
+            if (handle != null && handle.isValid) {
+              handles[hash] = handle
+              configurePublicWebseed(hash, handle, info)
+              Log.i(TAG, "Loaded imported torrent $hash stream-ready: ${info.name()}")
+            }
+          } else if (!st.magnetUri.isNullOrBlank()) {
+            if (getLiveHandle(hash) != null) continue
+            scope.launch {
+              runCatching {
+                val bytes = session.fetchMagnet(st.magnetUri, MAGNET_TIMEOUT_SECONDS, magnetTempDir)
+                if (bytes != null) {
+                  val info = TorrentInfo(bytes)
+                  val fetchedHash = info.infoHash().toHex().lowercase()
+                  if (fetchedHash != hash) {
+                    Log.w(TAG, "Imported magnet hash mismatch: expected $hash, got $fetchedHash")
+                    return@runCatching
+                  }
+                  database.saveTorrent(
+                    SavedTorrent(
+                      infoHash = hash,
+                      name = st.name.takeIf { it.isNotBlank() } ?: info.name(),
+                      addedAt = st.addedAt,
+                      magnetUri = st.magnetUri,
+                      torrentBytes = bytes,
+                      coverUrl = st.coverUrl,
+                    )
                   )
-                )
-                addTorrentInfo(info)
+                  addTorrentInfo(info)
+                } else {
+                  errors[hash] = "Couldn't fetch torrent metadata yet. Check your connection and retry."
+                  stateDirty.set(true)
+                  refresh(logStats = false)
+                }
+              }.onFailure { err ->
+                Log.w(TAG, "Background magnet fetch failed for imported $hash: ${err.message}")
               }
             }
           }
+        } catch (t: Throwable) {
+          Log.w(TAG, "Failed to load imported torrent $hash", t)
         }
-      } catch (t: Throwable) {
-        Log.w(TAG, "Failed to load imported torrent $hash", t)
       }
+
+      // Re-attach public webseeds for existing handles whose CatalogBook metadata was backfilled.
+      for (rawHash in updatedCatalogHashes) {
+        val hash = rawHash.lowercase()
+        if (hash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX) || hash in hashesToReload) continue
+        synchronized(metadataLock) {
+          val handle = getLiveHandle(hash)
+          val info = handle?.let { runCatching { it.torrentFile() }.getOrNull() }
+          if (handle != null && handle.isValid && info != null) {
+            configurePublicWebseed(hash, handle, info)
+          }
+        }
+      }
+      fileListDirty.set(true)
+      stateDirty.set(true)
+      refresh(logStats = true)
     }
-    refresh(logStats = true)
   }
 
   // ---------------------------------------------------------------------------------------------

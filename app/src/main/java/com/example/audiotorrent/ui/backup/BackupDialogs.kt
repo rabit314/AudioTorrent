@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.audiotorrent.data.backup.BackupBookSummary
 import com.example.audiotorrent.data.backup.BackupConflictStrategy
 import com.example.audiotorrent.data.backup.BackupExportOptions
 import com.example.audiotorrent.data.backup.BackupExportPreview
@@ -55,6 +56,9 @@ import com.example.audiotorrent.data.backup.BackupSection
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
+
+private val BOOK_SCOPED_SECTIONS = BackupSection.entries.filter { it.isBookScoped }
+private val APP_WIDE_SECTIONS = BackupSection.entries.filter { !it.isBookScoped }
 
 @Composable
 fun BackupHubDialog(
@@ -181,16 +185,17 @@ fun BackupExportDialog(
   onConfirm: (BackupExportOptions) -> Unit,
   onDismiss: () -> Unit,
 ) {
-  var selectedSections by remember {
+  var selectedSections by remember(preview) {
     mutableStateOf(
       BackupSection.entries.filter { it.defaultExport && (preview.counts[it] ?: 0) > 0 }.toSet()
     )
   }
-  var chooseSpecificBooks by remember { mutableStateOf(false) }
-  var selectedBookHashes by remember {
+  var chooseSpecificBooks by remember(preview) { mutableStateOf(false) }
+  var selectedBookHashes by remember(preview) {
     mutableStateOf<Set<String>>(preview.books.map { it.infoHash }.toSet())
   }
-  var filterQuery by remember { mutableStateOf("") }
+  var filterQuery by remember(preview) { mutableStateOf("") }
+  var wishlistTouchedManually by remember(preview) { mutableStateOf(false) }
 
   val filteredBooks = remember(preview.books, filterQuery) {
     val q = filterQuery.trim().lowercase(Locale.ROOT)
@@ -198,10 +203,17 @@ fun BackupExportDialog(
     else preview.books.filter { it.title.lowercase(Locale.ROOT).contains(q) }
   }
 
-  val effectiveSections = selectedSections.filterTo(LinkedHashSet()) {
-    (preview.counts[it] ?: 0) > 0 || it == BackupSection.PREFERENCES
+  // Recompute book-scoped counts live whenever the selected book subset changes.
+  val activeCounts = remember(preview, chooseSpecificBooks, selectedBookHashes) {
+    preview.countsForSelection(if (chooseSpecificBooks) selectedBookHashes else null)
+  }
+
+  val effectiveSections = selectedSections.filterTo(LinkedHashSet()) { section ->
+    section == BackupSection.PREFERENCES || (activeCounts[section] ?: 0) > 0
   }
   val hasBookScopedSection = effectiveSections.any { it.isBookScoped }
+  val needsBookPick = chooseSpecificBooks && preview.books.isNotEmpty() && selectedBookHashes.isEmpty() &&
+    selectedSections.any { it.isBookScoped } && effectiveSections.none { !it.isBookScoped }
   val canExport = !busy && effectiveSections.isNotEmpty() &&
     (!chooseSpecificBooks || !hasBookScopedSection || selectedBookHashes.isNotEmpty() || preview.books.isEmpty())
 
@@ -212,7 +224,7 @@ fun BackupExportDialog(
       Column(
         modifier = Modifier
           .fillMaxWidth()
-          .heightIn(max = 460.dp)
+          .heightIn(max = 480.dp)
           .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
@@ -220,13 +232,24 @@ fun BackupExportDialog(
           Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
               selected = !chooseSpecificBooks,
-              onClick = { chooseSpecificBooks = false },
+              onClick = {
+                chooseSpecificBooks = false
+                if (!wishlistTouchedManually && (preview.counts[BackupSection.WISHLIST] ?: 0) > 0) {
+                  selectedSections = selectedSections + BackupSection.WISHLIST
+                }
+              },
               label = { Text("All books (${preview.books.size})") },
               enabled = !busy,
             )
             FilterChip(
               selected = chooseSpecificBooks,
-              onClick = { chooseSpecificBooks = true },
+              onClick = {
+                chooseSpecificBooks = true
+                // Specific-book exports exclude app-wide Wishlist by default unless explicitly checked.
+                if (!wishlistTouchedManually) {
+                  selectedSections = selectedSections - BackupSection.WISHLIST
+                }
+              },
               label = { Text("Choose specific…") },
               enabled = !busy,
             )
@@ -234,114 +257,71 @@ fun BackupExportDialog(
         }
 
         if (chooseSpecificBooks && preview.books.isNotEmpty()) {
-          Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              if (preview.books.size > 5) {
-                OutlinedTextField(
-                  value = filterQuery,
-                  onValueChange = { filterQuery = it },
-                  singleLine = true,
-                  placeholder = { Text("Filter books…") },
-                  leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
-                  modifier = Modifier.fillMaxWidth(),
-                )
-              }
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-              ) {
-                Text(
-                  "${selectedBookHashes.size} of ${preview.books.size} selected",
-                  style = MaterialTheme.typography.labelSmall,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                  TextButton(onClick = { selectedBookHashes = preview.books.map { it.infoHash }.toSet() }, enabled = !busy) {
-                    Text("All")
-                  }
-                  TextButton(onClick = { selectedBookHashes = emptySet() }, enabled = !busy) {
-                    Text("Clear")
-                  }
-                }
-              }
-              Column(
-                modifier = Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-              ) {
-                filteredBooks.forEach { book ->
-                  val checked = book.infoHash in selectedBookHashes
-                  Row(
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .clip(RoundedCornerShape(8.dp))
-                      .clickable(enabled = !busy) {
-                        selectedBookHashes = if (checked) selectedBookHashes - book.infoHash else selectedBookHashes + book.infoHash
-                      }
-                      .padding(horizontal = 4.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                  ) {
-                    Checkbox(
-                      checked = checked,
-                      onCheckedChange = { on ->
-                        selectedBookHashes = if (on) selectedBookHashes + book.infoHash else selectedBookHashes - book.infoHash
-                      },
-                      enabled = !busy,
-                    )
-                    Column(Modifier.weight(1f)) {
-                      Text(
-                        book.title,
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                      )
-                      val tags = buildList {
-                        if (book.isDirectHttp) add("Direct HTTP")
-                        if (book.hasReadAlong) add("Read-Along")
-                      }
-                      if (tags.isNotEmpty()) {
-                        Text(
-                          tags.joinToString(" · "),
-                          style = MaterialTheme.typography.labelSmall,
-                          color = MaterialTheme.colorScheme.primary,
-                        )
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
+          BookSelectionBox(
+            books = preview.books,
+            filteredBooks = filteredBooks,
+            selectedBookHashes = selectedBookHashes,
+            filterQuery = filterQuery,
+            busy = busy,
+            overlappingHashes = emptySet(),
+            showOverlapBadges = false,
+            onFilterChange = { filterQuery = it },
+            onSelectionChange = { selectedBookHashes = it },
+          )
         }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Text(
-          "Include in backup",
+          if (chooseSpecificBooks) "Book data (for selected books)" else "Book data",
           style = MaterialTheme.typography.labelMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        BackupSection.entries.forEach { section ->
-          val count = preview.counts[section] ?: 0
-          val checked = section in selectedSections
-          val enabled = !busy && (count > 0 || section == BackupSection.PREFERENCES)
-          val countLabel = when (section) {
-            BackupSection.PREFERENCES -> "Theme & sync"
-            else -> "$count"
-          }
+        BOOK_SCOPED_SECTIONS.forEach { section ->
+          val count = activeCounts[section] ?: 0
+          val enabled = !busy && count > 0
+          val checked = section in selectedSections && enabled
           SectionCheckboxRow(
             section = section,
-            countLabel = countLabel,
-            checked = checked && enabled,
+            countLabel = "$count",
+            checked = checked,
             enabled = enabled,
             onToggle = { on ->
               selectedSections = if (on) selectedSections + section else selectedSections - section
             },
+          )
+        }
+
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Text(
+          if (chooseSpecificBooks) "App-wide data (optional · not tied to selected books)" else "App-wide data",
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        APP_WIDE_SECTIONS.forEach { section ->
+          val count = activeCounts[section] ?: 0
+          val enabled = !busy && (count > 0 || section == BackupSection.PREFERENCES)
+          val checked = section in selectedSections && enabled
+          val countLabel = if (section == BackupSection.PREFERENCES) "Theme & sync" else "$count"
+          SectionCheckboxRow(
+            section = section,
+            countLabel = countLabel,
+            checked = checked,
+            enabled = enabled,
+            onToggle = { on ->
+              if (section == BackupSection.WISHLIST) wishlistTouchedManually = true
+              selectedSections = if (on) selectedSections + section else selectedSections - section
+            },
+          )
+        }
+
+        if (!canExport && !busy) {
+          Text(
+            if (needsBookPick) "Select at least one book above (or check an app-wide category) to export."
+            else "Select at least one non-empty category to export.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
         }
 
@@ -392,6 +372,41 @@ fun BackupImportPreviewDialog(
     )
   }
   var strategy by remember(inspect) { mutableStateOf(BackupConflictStrategy.KEEP_MINE) }
+  var chooseSpecificBooks by remember(inspect) { mutableStateOf(false) }
+  var selectedBookHashes by remember(inspect) {
+    mutableStateOf<Set<String>>(inspect.allBooks.map { it.infoHash }.toSet())
+  }
+  var filterQuery by remember(inspect) { mutableStateOf("") }
+
+  val overlappingHashSet = remember(inspect) {
+    inspect.overlappingBooks.mapTo(HashSet()) { it.infoHash }
+  }
+  val filteredBooks = remember(inspect.allBooks, filterQuery) {
+    val q = filterQuery.trim().lowercase(Locale.ROOT)
+    if (q.isEmpty()) inspect.allBooks
+    else inspect.allBooks.filter { it.title.lowercase(Locale.ROOT).contains(q) }
+  }
+
+  val activeNewBooks = remember(inspect, chooseSpecificBooks, selectedBookHashes) {
+    if (!chooseSpecificBooks) inspect.newBooks
+    else inspect.newBooks.filter { it.infoHash in selectedBookHashes }
+  }
+  val activeOverlappingBooks = remember(inspect, chooseSpecificBooks, selectedBookHashes) {
+    if (!chooseSpecificBooks) inspect.overlappingBooks
+    else inspect.overlappingBooks.filter { it.infoHash in selectedBookHashes }
+  }
+  val activeCounts = remember(inspect, chooseSpecificBooks, selectedBookHashes) {
+    inspect.countsForSelection(if (chooseSpecificBooks) selectedBookHashes else null)
+  }
+
+  val effectiveSections = selectedSections.filterTo(LinkedHashSet()) { section ->
+    if (section == BackupSection.PREFERENCES) true
+    else if (chooseSpecificBooks && section.isBookScoped && inspect.hasPerBookStats) (activeCounts[section] ?: 0) > 0
+    else section in inspect.availableSections
+  }
+  val hasBookScopedSection = effectiveSections.any { it.isBookScoped }
+  val canImport = !busy && effectiveSections.isNotEmpty() &&
+    (!chooseSpecificBooks || !hasBookScopedSection || selectedBookHashes.isNotEmpty() || inspect.allBooks.isEmpty())
 
   val dateText = remember(inspect.manifest.createdAt) {
     if (inspect.manifest.createdAt > 0L) {
@@ -406,7 +421,7 @@ fun BackupImportPreviewDialog(
       Column(
         modifier = Modifier
           .fillMaxWidth()
-          .heightIn(max = 480.dp)
+          .heightIn(max = 500.dp)
           .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
@@ -429,8 +444,12 @@ fun BackupImportPreviewDialog(
             )
             Spacer(Modifier.height(2.dp))
             Text(
-              "${inspect.newBooks.size} new book${if (inspect.newBooks.size == 1) "" else "s"} · " +
-                "${inspect.overlappingBooks.size} already in library",
+              if (inspect.allBooks.isEmpty()) {
+                "App-wide backup (no library books)"
+              } else {
+                "${activeNewBooks.size} new book${if (activeNewBooks.size == 1) "" else "s"} · " +
+                  "${activeOverlappingBooks.size} already in library"
+              },
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.primary,
               fontWeight = FontWeight.Medium,
@@ -438,28 +457,61 @@ fun BackupImportPreviewDialog(
           }
         }
 
-        if (inspect.overlappingBooks.isNotEmpty()) {
-          Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-              "Already in your library:",
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
+        if (inspect.allBooks.size > 1) {
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+              selected = !chooseSpecificBooks,
+              onClick = { chooseSpecificBooks = false },
+              label = { Text("All books (${inspect.allBooks.size})") },
+              enabled = !busy,
             )
-            val shown = inspect.overlappingBooks.take(5)
-            shown.forEach { book ->
+            FilterChip(
+              selected = chooseSpecificBooks,
+              onClick = { chooseSpecificBooks = true },
+              label = { Text("Choose specific…") },
+              enabled = !busy,
+            )
+          }
+        }
+
+        if (chooseSpecificBooks && inspect.allBooks.size > 1) {
+          BookSelectionBox(
+            books = inspect.allBooks,
+            filteredBooks = filteredBooks,
+            selectedBookHashes = selectedBookHashes,
+            filterQuery = filterQuery,
+            busy = busy,
+            overlappingHashes = overlappingHashSet,
+            showOverlapBadges = true,
+            onFilterChange = { filterQuery = it },
+            onSelectionChange = { selectedBookHashes = it },
+          )
+        }
+
+        if (activeOverlappingBooks.isNotEmpty()) {
+          if (!chooseSpecificBooks) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
               Text(
-                "• ${book.title}",
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-            if (inspect.overlappingBooks.size > shown.size) {
-              Text(
-                "+${inspect.overlappingBooks.size - shown.size} more",
-                style = MaterialTheme.typography.labelSmall,
+                "Already in your library:",
+                style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
+              val shown = activeOverlappingBooks.take(5)
+              shown.forEach { book ->
+                Text(
+                  "• ${book.title}",
+                  style = MaterialTheme.typography.bodySmall,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+              if (activeOverlappingBooks.size > shown.size) {
+                Text(
+                  "+${activeOverlappingBooks.size - shown.size} more",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
             }
           }
 
@@ -506,16 +558,24 @@ fun BackupImportPreviewDialog(
         )
 
         BackupSection.entries.filter { it in inspect.availableSections }.forEach { section ->
-          val count = inspect.manifest.counts[section] ?: 0
-          val label = when (section) {
-            BackupSection.PREFERENCES -> "Off by default"
-            else -> if (count > 0) "$count" else "Included"
+          val count = activeCounts[section] ?: 0
+          val sectionEnabled = !busy && (
+            section == BackupSection.PREFERENCES ||
+              !chooseSpecificBooks ||
+              !section.isBookScoped ||
+              !inspect.hasPerBookStats ||
+              count > 0
+            )
+          val label = when {
+            section == BackupSection.PREFERENCES -> "Off by default"
+            count > 0 -> "$count"
+            else -> "0"
           }
           SectionCheckboxRow(
             section = section,
             countLabel = label,
-            checked = section in selectedSections,
-            enabled = !busy,
+            checked = section in selectedSections && sectionEnabled,
+            enabled = sectionEnabled,
             note = if (section == BackupSection.PREFERENCES) "Unchecked so your current theme & settings stay untouched." else null,
             onToggle = { on ->
               selectedSections = if (on) selectedSections + section else selectedSections - section
@@ -523,22 +583,35 @@ fun BackupImportPreviewDialog(
           )
         }
 
-        Surface(
-          shape = RoundedCornerShape(10.dp),
-          color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
-          modifier = Modifier.fillMaxWidth(),
+        if (activeNewBooks.isNotEmpty() &&
+          BackupSection.LIBRARY !in effectiveSections &&
+          effectiveSections.any { it.isBookScoped }
         ) {
-          Row(
-            modifier = Modifier.padding(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          Text(
+            "Library & Sources is unchecked — progress, bookmarks, and Read-Along will only merge for books already in your library.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+
+        if (BackupSection.LIBRARY in effectiveSections && activeNewBooks.isNotEmpty()) {
+          Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+            modifier = Modifier.fillMaxWidth(),
           ) {
-            Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
-            Text(
-              "New books are added ready to stream — nothing downloads automatically.",
-              style = MaterialTheme.typography.labelSmall,
-              color = MaterialTheme.colorScheme.onSecondaryContainer,
-            )
+            Row(
+              modifier = Modifier.padding(10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(Icons.Default.Info, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSecondaryContainer)
+              Text(
+                "New books are added ready to stream — nothing downloads automatically.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+              )
+            }
           }
         }
 
@@ -563,8 +636,16 @@ fun BackupImportPreviewDialog(
     },
     confirmButton = {
       Button(
-        enabled = !busy && selectedSections.isNotEmpty(),
-        onClick = { onConfirm(BackupImportOptions(selectedSections = selectedSections, conflictStrategy = strategy)) },
+        enabled = canImport,
+        onClick = {
+          onConfirm(
+            BackupImportOptions(
+              selectedSections = effectiveSections,
+              conflictStrategy = strategy,
+              selectedBookHashes = if (chooseSpecificBooks) selectedBookHashes else null,
+            )
+          )
+        },
       ) {
         Text("Import & Merge")
       }
@@ -573,6 +654,130 @@ fun BackupImportPreviewDialog(
       TextButton(onClick = onDismiss, enabled = !busy) { Text("Cancel") }
     },
   )
+}
+
+@Composable
+private fun BookSelectionBox(
+  books: List<BackupBookSummary>,
+  filteredBooks: List<BackupBookSummary>,
+  selectedBookHashes: Set<String>,
+  filterQuery: String,
+  busy: Boolean,
+  overlappingHashes: Set<String>,
+  showOverlapBadges: Boolean,
+  onFilterChange: (String) -> Unit,
+  onSelectionChange: (Set<String>) -> Unit,
+) {
+  val isFiltered = filterQuery.isNotBlank()
+  Surface(
+    shape = RoundedCornerShape(12.dp),
+    color = MaterialTheme.colorScheme.surfaceContainerLow,
+    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant),
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+      if (books.size > 5) {
+        OutlinedTextField(
+          value = filterQuery,
+          onValueChange = onFilterChange,
+          singleLine = true,
+          placeholder = { Text("Filter books…") },
+          leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+          modifier = Modifier.fillMaxWidth(),
+        )
+      }
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          "${selectedBookHashes.size} of ${books.size} selected",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+          TextButton(
+            onClick = {
+              val target = if (isFiltered) filteredBooks.map { it.infoHash } else books.map { it.infoHash }
+              onSelectionChange(selectedBookHashes + target)
+            },
+            enabled = !busy,
+          ) {
+            Text(if (isFiltered) "Select shown" else "All")
+          }
+          TextButton(
+            onClick = {
+              val target = if (isFiltered) filteredBooks.mapTo(HashSet()) { it.infoHash } else selectedBookHashes
+              onSelectionChange(selectedBookHashes - target)
+            },
+            enabled = !busy,
+          ) {
+            Text(if (isFiltered) "Clear shown" else "Clear")
+          }
+        }
+      }
+      if (filteredBooks.isEmpty()) {
+        Text(
+          "No books match \"$filterQuery\".",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          modifier = Modifier.padding(vertical = 6.dp),
+        )
+      } else {
+        // Rendered flat inside the dialog's single outer scroll container (no nested verticalScroll trap).
+        Column(
+          modifier = Modifier.fillMaxWidth(),
+          verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+          filteredBooks.forEach { book ->
+            val checked = book.infoHash in selectedBookHashes
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(enabled = !busy) {
+                  onSelectionChange(if (checked) selectedBookHashes - book.infoHash else selectedBookHashes + book.infoHash)
+                }
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Checkbox(
+                checked = checked,
+                onCheckedChange = { on ->
+                  onSelectionChange(if (on) selectedBookHashes + book.infoHash else selectedBookHashes - book.infoHash)
+                },
+                enabled = !busy,
+              )
+              Column(Modifier.weight(1f)) {
+                Text(
+                  book.title,
+                  style = MaterialTheme.typography.bodySmall,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                val tags = buildList {
+                  if (showOverlapBadges) {
+                    add(if (book.infoHash in overlappingHashes) "In library" else "New")
+                  }
+                  if (book.isDirectHttp) add("Direct HTTP")
+                  if (book.hasReadAlong) add("Read-Along")
+                  if (book.hasScript) add("Script")
+                }
+                if (tags.isNotEmpty()) {
+                  Text(
+                    tags.joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 @Composable
@@ -594,8 +799,15 @@ fun BackupResultDialog(
         if (warnings.isNotEmpty()) {
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
           Text("Notes:", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-          warnings.take(6).forEach { w ->
+          warnings.take(8).forEach { w ->
             Text("• $w", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+          }
+          if (warnings.size > 8) {
+            Text(
+              "+${warnings.size - 8} more notes",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
           }
         }
       }

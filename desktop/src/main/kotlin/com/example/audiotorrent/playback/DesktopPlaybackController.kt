@@ -96,6 +96,30 @@ class DesktopPlaybackController(
     }
   }
 
+  /** Refreshes active bookmarks, speed, and queue sort order when a backup import updates the current book. */
+  fun onBackupImported(updatedBookmarkHashes: Set<String>, updatedCatalogHashes: Set<String>) {
+    val hash = mutable.value.infoHash ?: return
+    val norm = hash.lowercase()
+    scope.launch {
+      if (norm in updatedBookmarkHashes || hash in updatedBookmarkHashes) {
+        val list = database.getBookmarks(hash)
+        mutable.update { it.copy(bookmarks = list) }
+      }
+      if (norm in updatedCatalogHashes || hash in updatedCatalogHashes) {
+        val savedSpeed = catalogMetadata.speed(hash)
+        if (mutable.value.speed != savedSpeed) {
+          mpv.setSpeed(savedSpeed)
+          mutable.update { it.copy(speed = savedSpeed) }
+        }
+        val book = libraryProvider().firstOrNull { it.infoHash == hash }
+        val ordered = book?.audioFiles?.sortedByOrder(catalogMetadata.fileSortOrder(hash)).orEmpty()
+        if (ordered.isNotEmpty()) {
+          updateQueueOrder(hash, ordered)
+        }
+      }
+    }
+  }
+
   init {
     scope.launch {
       while (isActive) {

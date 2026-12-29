@@ -68,8 +68,18 @@ data class ReleaseNote(
 
 val APP_CHANGELOG = listOf(
   ReleaseNote(
+    version = "v0.9.1 (Build 21)",
+    subtitle = "Current · Export / Import Hardening & Specific-Book Fixes",
+    highlights = listOf(
+      "Fixed specific-book Export (e.g. picking 1 of 10 books): category counts now recalculate live for the selected books, empty categories disable and are omitted from the .atbackup archive (no fake 'Included' badges on import), and app-wide Wishlist is separated and auto-unchecked in specific-book mode.",
+      "Added specific-book selection on Import Preview too so you can cherry-pick individual books out of a multi-book backup, and included local export time in default backup filenames (AudioTorrent-backup-yyyy-MM-dd_HH-mm-ss.atbackup).",
+      "Fixed Read-Along tick-box combinations: 'Read-Along Text & Images' now carries track attachments standalone so imported EPUBs/PDFs appear immediately even without timings, and 'Read-Along Sync & Scripts' carries self-contained Whisper generated scripts standalone while merging disjoint script windows cleanly.",
+      "Fixed repeated embedded EPUB/PDF image destruction on import, eliminated duplicate playback_history rows, prevented orphaned rows when Library & Sources is unchecked, fixed re-importing previously deleted torrents in the same session, preserved SAF export options across rotation, added URL/enum security validation, and switched Export Preview to lightweight SQLite aggregate queries.",
+    ),
+  ),
+  ReleaseNote(
     version = "v0.9.0 (Build 20)",
-    subtitle = "Current · Cross-Platform Export / Import (.atbackup)",
+    subtitle = "Cross-Platform Export / Import (.atbackup)",
     highlights = listOf(
       "Added cross-platform Export / Import (.atbackup v1) under 'Add Magnet / .torrent' in the navigation drawer (and Backup on Windows Desktop), compatible Android ↔ Windows Desktop.",
       "Choose exactly which categories to export (Library & Sources, Progress & History, Bookmarks, Wishlist, Recent Searches, Read-Along Text & Images, Read-Along Sync & Scripts, and optional App Preferences) plus an optional 'Choose specific books…' filter.",

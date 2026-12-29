@@ -355,6 +355,48 @@ class PlaybackController(
     }
   }
 
+  /**
+   * Synchronizes active player UI (bookmarks, per-book speed, queue order, and cold-restored
+   * resume position) when a backup import updates the currently loaded book.
+   */
+  fun onBackupImported(
+    updatedPlaybackHashes: Set<String>,
+    updatedBookmarkHashes: Set<String>,
+    updatedCatalogHashes: Set<String>,
+  ) {
+    val hash = currentInfoHash ?: return
+    val normHash = hash.lowercase()
+    if (normHash in updatedBookmarkHashes || hash in updatedBookmarkHashes) {
+      refreshBookmarks()
+    }
+    if (normHash in updatedCatalogHashes || hash in updatedCatalogHashes) {
+      val savedSpeed = catalogMetadata.speed(hash)
+      if (player.playbackParameters.speed != savedSpeed) {
+        player.playbackParameters = PlaybackParameters(savedSpeed)
+        publish()
+      }
+      val tracks = queueProvider?.invoke(hash).orEmpty()
+      if (tracks.isNotEmpty()) {
+        updateQueueOrder(hash, tracks)
+      }
+    }
+    if ((normHash in updatedPlaybackHashes || hash in updatedPlaybackHashes) &&
+      player.mediaItemCount == 0 &&
+      currentFileIndex >= 0
+    ) {
+      val targetIndex = currentFileIndex
+      scope.launch {
+        val (pos, dur) = withContext(Dispatchers.IO) {
+          database.getPlaybackPosition(hash, targetIndex) to database.getPlaybackDuration(hash, targetIndex)
+        }
+        if (currentInfoHash == hash && currentFileIndex == targetIndex && player.mediaItemCount == 0) {
+          emitState(_state.value.copy(positionMs = pos, durationMs = if (dur > 0L) dur else _state.value.durationMs))
+          syncReadAlongSnapshot()
+        }
+      }
+    }
+  }
+
   fun addBookmark(note: String? = null) {
     val hash = currentInfoHash ?: return
     val fileIdx = currentFileIndex

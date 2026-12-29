@@ -1,8 +1,8 @@
-# AudioTorrent — Windows x64 Portable (`v0.9.0`)
+# AudioTorrent — Windows x64 Portable (`v0.9.1`)
 
 **Unzip and run. No installer, no downloads, and nothing left behind when you delete the folder.**
 
-Everything AudioTorrent needs is already inside this folder — including the Java runtime, `libtorrent4j`, `libmpv`, `ffmpeg`, `whisper-server`, and **all 3 Whisper English speech models** (`tiny.en-q8_0`, `base.en-q8_0`, and `small.en-q5_1`). Matches Android **`v0.9.0` (Build 20)** feature parity.
+Everything AudioTorrent needs is already inside this folder — including the Java runtime, `libtorrent4j`, `libmpv`, `ffmpeg`, `whisper-server`, and **all 3 Whisper English speech models** (`tiny.en-q8_0`, `base.en-q8_0`, and `small.en-q5_1`). Matches Android **`v0.9.1` (Build 21)** feature parity.
 
 ---
 

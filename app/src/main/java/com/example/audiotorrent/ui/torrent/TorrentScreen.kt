@@ -232,7 +232,8 @@ fun TorrentScreen(
     }
   }
 
-  val initialSortOrder = remember(container, infoHash) {
+  val backupRevision by container.backupRevision.collectAsStateWithLifecycle()
+  val initialSortOrder = remember(container, infoHash, backupRevision) {
     container.catalogMetadata.fileSortOrder(infoHash)
   }
 

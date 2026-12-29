@@ -97,9 +97,12 @@ class DesktopAppContainer : AutoCloseable {
     readerPreferences = preferences,
     homeDiscovery = homeDiscovery,
     homePrefs = homePrefs,
-    onReloadTorrents = { newHashes, updatedCovers -> torrentEngine.reloadImportedTorrents(newHashes, updatedCovers) },
+    onReloadTorrents = { reloadHashes, updatedCovers, updatedCatalog ->
+      torrentEngine.reloadImportedTorrents(reloadHashes, updatedCovers, updatedCatalog)
+    },
     onReloadDirectBooks = { newBookIds -> directEngine.reloadImportedBooks(newBookIds) },
     onReloadReadAlong = { affected -> readAlong.reloadCurrentTrackIfAffected(affected) },
+    onPlaybackImported = { updatedBm, updatedCat -> playback.onBackupImported(updatedBm, updatedCat) },
     onDataImported = { notifyBackupImported() },
   )
 

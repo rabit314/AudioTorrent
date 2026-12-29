@@ -1,6 +1,10 @@
 package com.example.audiotorrent.data.backup
 
+import com.example.audiotorrent.data.lyrics.TextSyncSource
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.net.URI
 import java.util.Locale
 
 enum class BackupSection(
@@ -48,14 +52,14 @@ enum class BackupSection(
   READ_ALONG_BOOKS(
     key = "readalong_books",
     label = "Read-Along Text & Images",
-    summary = "Attached EPUB/PDF/FB2/TXT books and embedded illustrations",
+    summary = "Attached EPUB/PDF/FB2/TXT books, track links, and embedded illustrations",
     defaultExport = true,
     defaultImport = true,
   ),
   READ_ALONG_SYNC(
     key = "readalong_sync",
     label = "Read-Along Sync & Scripts",
-    summary = "Sentence timings, sync windows, offsets, and generated scripts",
+    summary = "Sentence timings, sync windows, offsets, and generated Whisper scripts",
     defaultExport = true,
     defaultImport = true,
   ),
@@ -267,11 +271,21 @@ data class BackupPreferencesRecord(
   val homeDiscoverySource: String? = null,
 )
 
+data class BackupBookStats(
+  val progressCount: Int = 0,
+  val bookmarkCount: Int = 0,
+  val readAlongBookCount: Int = 0,
+  val readAlongSyncCount: Int = 0,
+  val hasScript: Boolean = false,
+)
+
 data class BackupBookSummary(
   val infoHash: String,
   val title: String,
   val isDirectHttp: Boolean,
   val hasReadAlong: Boolean,
+  val hasScript: Boolean = false,
+  val stats: BackupBookStats? = null,
 )
 
 data class BackupSnapshot(
@@ -300,7 +314,23 @@ data class BackupManifest(
   val selectedSections: Set<BackupSection>,
   val counts: Map<BackupSection, Int>,
   val bookSummaries: List<BackupBookSummary>,
-)
+) {
+  fun toExportSuccessMessage(fileName: String? = null): String {
+    val destination = fileName?.takeIf { it.isNotBlank() } ?: "a cross-platform .atbackup file"
+    val booksCount = bookSummaries.size
+    val sectionCount = selectedSections.size
+    if (booksCount == 0) {
+      val labels = selectedSections.joinToString(", ") { it.label }
+      return if (labels.isNotBlank()) {
+        "Exported $labels to $destination."
+      } else {
+        "Exported backup to $destination."
+      }
+    }
+    return "Exported $booksCount book${if (booksCount == 1) "" else "s"} across " +
+      "$sectionCount categor${if (sectionCount == 1) "y" else "ies"} to $destination."
+  }
+}
 
 data class BackupPayload(
   val manifest: BackupManifest,
@@ -315,9 +345,12 @@ data class BackupPayload(
   val readAlongBooks: List<BackupReadAlongBookRecord> = emptyList(),
   val readAlongChapters: List<BackupReadAlongChapterRecord> = emptyList(),
   val readAlongImages: List<BackupReadAlongImageRecord> = emptyList(),
+  val readAlongTrackLinks: List<BackupReadAlongTrackRecord> = emptyList(),
   val readAlongTracks: List<BackupReadAlongTrackRecord> = emptyList(),
   val readAlongTimings: List<BackupReadAlongTimingRecord> = emptyList(),
   val readAlongWindows: List<BackupReadAlongWindowRecord> = emptyList(),
+  val scriptBooks: List<BackupReadAlongBookRecord> = emptyList(),
+  val scriptChapters: List<BackupReadAlongChapterRecord> = emptyList(),
   val preferences: BackupPreferencesRecord? = null,
   val warnings: List<String> = emptyList(),
 )
@@ -325,7 +358,37 @@ data class BackupPayload(
 data class BackupExportPreview(
   val books: List<BackupBookSummary>,
   val counts: Map<BackupSection, Int>,
-)
+  val perBookStats: Map<String, BackupBookStats> = emptyMap(),
+) {
+  fun countsForSelection(selectedBookHashes: Set<String>?): Map<BackupSection, Int> {
+    if (selectedBookHashes == null) return counts
+    val statsByHash = perBookStats.ifEmpty {
+      books.mapNotNull { b -> b.stats?.let { b.infoHash to it } }.toMap()
+    }
+    val matching = books.filter { it.infoHash in selectedBookHashes }
+    var progress = 0
+    var bookmarks = 0
+    var raBooks = 0
+    var raSync = 0
+    matching.forEach { b ->
+      val s = statsByHash[b.infoHash] ?: return@forEach
+      progress += s.progressCount
+      bookmarks += s.bookmarkCount
+      raBooks += s.readAlongBookCount
+      raSync += s.readAlongSyncCount
+    }
+    return LinkedHashMap<BackupSection, Int>().apply {
+      put(BackupSection.LIBRARY, matching.size)
+      put(BackupSection.PROGRESS, progress)
+      put(BackupSection.BOOKMARKS, bookmarks)
+      put(BackupSection.WISHLIST, counts[BackupSection.WISHLIST] ?: 0)
+      put(BackupSection.SEARCHES, counts[BackupSection.SEARCHES] ?: 0)
+      put(BackupSection.READ_ALONG_BOOKS, raBooks)
+      put(BackupSection.READ_ALONG_SYNC, raSync)
+      put(BackupSection.PREFERENCES, counts[BackupSection.PREFERENCES] ?: 0)
+    }
+  }
+}
 
 data class BackupExportOptions(
   val selectedSections: Set<BackupSection>,
@@ -338,11 +401,46 @@ data class BackupInspectResult(
   val newBooks: List<BackupBookSummary>,
   val overlappingBooks: List<BackupBookSummary>,
   val warnings: List<String> = emptyList(),
-)
+) {
+  val allBooks: List<BackupBookSummary> get() = manifest.bookSummaries
+  val hasPerBookStats: Boolean get() = manifest.bookSummaries.any { it.stats != null }
+
+  fun countsForSelection(selectedBookHashes: Set<String>?): Map<BackupSection, Int> {
+    if (selectedBookHashes == null) return manifest.counts
+    val matching = manifest.bookSummaries.filter { it.infoHash in selectedBookHashes }
+    if (!hasPerBookStats) {
+      return LinkedHashMap(manifest.counts).apply {
+        if (BackupSection.LIBRARY in availableSections) put(BackupSection.LIBRARY, matching.size)
+      }
+    }
+    var progress = 0
+    var bookmarks = 0
+    var raBooks = 0
+    var raSync = 0
+    matching.forEach { b ->
+      val s = b.stats ?: return@forEach
+      progress += s.progressCount
+      bookmarks += s.bookmarkCount
+      raBooks += s.readAlongBookCount
+      raSync += s.readAlongSyncCount
+    }
+    return LinkedHashMap<BackupSection, Int>().apply {
+      if (BackupSection.LIBRARY in availableSections) put(BackupSection.LIBRARY, matching.size)
+      if (BackupSection.PROGRESS in availableSections) put(BackupSection.PROGRESS, progress)
+      if (BackupSection.BOOKMARKS in availableSections) put(BackupSection.BOOKMARKS, bookmarks)
+      if (BackupSection.WISHLIST in availableSections) put(BackupSection.WISHLIST, manifest.counts[BackupSection.WISHLIST] ?: 0)
+      if (BackupSection.SEARCHES in availableSections) put(BackupSection.SEARCHES, manifest.counts[BackupSection.SEARCHES] ?: 0)
+      if (BackupSection.READ_ALONG_BOOKS in availableSections) put(BackupSection.READ_ALONG_BOOKS, raBooks)
+      if (BackupSection.READ_ALONG_SYNC in availableSections) put(BackupSection.READ_ALONG_SYNC, raSync)
+      if (BackupSection.PREFERENCES in availableSections) put(BackupSection.PREFERENCES, manifest.counts[BackupSection.PREFERENCES] ?: 1)
+    }
+  }
+}
 
 data class BackupImportOptions(
   val selectedSections: Set<BackupSection>,
   val conflictStrategy: BackupConflictStrategy = BackupConflictStrategy.KEEP_MINE,
+  val selectedBookHashes: Set<String>? = null,
 )
 
 data class BackupImagePromotion(
@@ -365,10 +463,9 @@ data class BackupImportSummary(
   val warnings: List<String> = emptyList(),
 ) {
   fun toHumanMessage(): String {
-    val parts = buildList {
+    val importedParts = buildList {
       if (booksAdded > 0) add("$booksAdded new book${if (booksAdded == 1) "" else "s"} added")
       if (booksUpdated > 0) add("$booksUpdated updated")
-      if (booksSkipped > 0) add("$booksSkipped skipped")
       if (progressMerged > 0) add("$progressMerged progress entr${if (progressMerged == 1) "y" else "ies"}")
       if (historyAdded > 0) add("$historyAdded history item${if (historyAdded == 1) "" else "s"}")
       if (bookmarksAdded > 0) add("$bookmarksAdded bookmark${if (bookmarksAdded == 1) "" else "s"}")
@@ -378,8 +475,16 @@ data class BackupImportSummary(
       if (readAlongTimingsMerged > 0) add("$readAlongTimingsMerged sync timing${if (readAlongTimingsMerged == 1) "" else "s"}")
       if (preferencesApplied) add("app preferences applied")
     }
-    return if (parts.isEmpty()) "Everything was already up to date — nothing new needed to be imported."
-    else "Imported: ${parts.joinToString(", ")}."
+    return when {
+      importedParts.isEmpty() && booksSkipped > 0 ->
+        "Skipped $booksSkipped overlapping book${if (booksSkipped == 1) "" else "s"} — nothing new needed to be imported."
+      importedParts.isEmpty() ->
+        "Everything was already up to date — nothing new needed to be imported."
+      booksSkipped > 0 ->
+        "Imported: ${importedParts.joinToString(", ")} ($booksSkipped overlapping skipped)."
+      else ->
+        "Imported: ${importedParts.joinToString(", ")}."
+    }
   }
 }
 
@@ -407,12 +512,77 @@ data class BackupMergePlan(
   val updatedCoverUrls: Map<String, String>,
   val affectedReadAlongHashes: Set<String>,
   val summary: BackupImportSummary,
+  val torrentHashesToReload: Set<String> = newTorrentHashes,
+  val updatedCatalogHashes: Set<String> = emptySet(),
+  val updatedPlaybackHashes: Set<String> = emptySet(),
+  val updatedBookmarkHashes: Set<String> = emptySet(),
+  val pruneOrphanedReadAlong: Boolean = false,
 )
 
 private val VALID_INFO_HASH_REGEX = Regex("^([0-9a-f]{40}|http:[0-9a-f]{40})$")
+private val MAGNET_BTIH_REGEX = Regex("(?i)xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})(?:&|$)")
 
 /** Accepts 40-char hex SHA-1 or `http:<40-char-hex>` and normalizes to lowercase. */
 fun normalizeBackupInfoHash(raw: String?): String? {
   val cleaned = raw?.trim()?.lowercase(Locale.ROOT) ?: return null
   return cleaned.takeIf { VALID_INFO_HASH_REGEX.matches(it) }
+}
+
+/** Validates that a URL is strictly `http://` or `https://` with a non-blank host and no control characters. */
+fun isValidBackupHttpUrl(raw: String?): Boolean {
+  val cleaned = raw?.trim() ?: return false
+  if (cleaned.isEmpty() || cleaned.any { it.code < 0x20 }) return false
+  return runCatching {
+    val uri = URI(cleaned)
+    val scheme = uri.scheme?.lowercase(Locale.ROOT)
+    (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
+  }.getOrDefault(false)
+}
+
+/** Validates a BitTorrent magnet URI with a real BTIH token and no control characters. */
+fun isValidBackupMagnetUri(raw: String?): Boolean {
+  val cleaned = raw?.trim() ?: return false
+  if (cleaned.isEmpty() || cleaned.any { it.code < 0x20 }) return false
+  return cleaned.startsWith("magnet:", ignoreCase = true) && MAGNET_BTIH_REGEX.containsMatchIn(cleaned)
+}
+
+/** Returns a valid [TextSyncSource] enum name, or null if unrecognized. */
+fun normalizeReadAlongSource(raw: String?): String? {
+  val cleaned = raw?.trim() ?: return null
+  return TextSyncSource.entries.firstOrNull { it.name == cleaned }?.name
+}
+
+/**
+ * Validates `BookCatalogMetadata`'s serialized `CatalogBook` JSON and strips unsafe non-HTTP(S)
+ * `webSeeds` or `text` URLs before storing untrusted backup metadata.
+ */
+fun sanitizeCatalogBookJson(raw: String?): String? {
+  val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+  return runCatching {
+    val obj = JSONObject(trimmed)
+    val id = obj.optString("id", "").trim()
+    val title = obj.optString("title", "").trim()
+    val chapters = obj.optJSONArray("chapters") ?: return@runCatching null
+    if (id.isEmpty() || title.isEmpty()) return@runCatching null
+    val textUrl = obj.optString("text", "").trim()
+    if (textUrl.isNotEmpty() && !isValidBackupHttpUrl(textUrl)) {
+      obj.put("text", "")
+    }
+    obj.optJSONArray("webSeeds")?.let { seeds ->
+      val safeSeeds = JSONArray()
+      for (i in 0 until seeds.length()) {
+        val url = seeds.optString(i, "").trim()
+        if (isValidBackupHttpUrl(url)) safeSeeds.put(url)
+      }
+      obj.put("webSeeds", safeSeeds)
+    }
+    // Validate chapter array objects have non-negative file indices.
+    val validChapters = JSONArray()
+    for (i in 0 until chapters.length()) {
+      val ch = chapters.optJSONObject(i) ?: continue
+      if (ch.optInt("index", -1) >= 0) validChapters.put(ch)
+    }
+    obj.put("chapters", validChapters)
+    obj.toString()
+  }.getOrNull()
 }

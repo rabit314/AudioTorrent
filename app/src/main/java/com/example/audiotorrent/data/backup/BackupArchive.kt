@@ -1,5 +1,6 @@
 package com.example.audiotorrent.data.backup
 
+import com.example.audiotorrent.data.lyrics.TextSyncSource
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -15,7 +16,8 @@ import java.util.zip.ZipOutputStream
 
 /**
  * Streaming `.atbackup` v1 ZIP reader/writer with explicit `org.json` serialization (R8-safe),
- * Zip-Slip path rejection, and bounded decompression caps. Zero `android.*` dependencies.
+ * Zip-Slip & duplicate-entry rejection, URL/enum validation, and bounded decompression caps.
+ * Zero `android.*` dependencies.
  */
 object BackupArchive {
   const val FORMAT_ID = "audiotorrent-backup"
@@ -43,8 +45,15 @@ object BackupArchive {
   private val DRIVE_PREFIX_REGEX = Regex("^[a-zA-Z]:")
   private val TORRENT_ENTRY_REGEX = Regex("^torrents/([0-9a-f]{40})\\.torrent$")
 
-  fun defaultFileName(dateStamp: String): String =
-    "AudioTorrent-backup-${dateStamp.trim().ifBlank { "export" }}$FILE_EXTENSION"
+  fun defaultFileName(dateTimeStamp: String): String {
+    val safe = dateTimeStamp.trim()
+      .replace(':', '-')
+      .replace('/', '-')
+      .replace('\\', '-')
+      .replace(Regex("\\s+"), "_")
+      .ifBlank { "export" }
+    return "AudioTorrent-backup-$safe$FILE_EXTENSION"
+  }
 
   fun sectionForEntry(entryName: String): BackupSection? = when (entryName) {
     ENTRY_LIBRARY -> BackupSection.LIBRARY
@@ -108,22 +117,39 @@ object BackupArchive {
     val warnings = ArrayList<String>(payload.warnings)
     val selected = payload.manifest.selectedSections
     val writtenEntries = HashSet<String>()
+    var totalUncompressed = 0L
+
+    fun reserveBytes(added: Long) {
+      totalUncompressed += added
+      if (totalUncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES) {
+        throw IOException(
+          "This backup exceeds the 256 MB uncompressed size limit. Try exporting fewer books or unchecking Read-Along Text & Images."
+        )
+      }
+    }
 
     ZipOutputStream(output.buffered()).use { zip ->
       fun writeJson(name: String, json: JSONObject) {
         val bytes = json.toString().toByteArray(Charsets.UTF_8)
+        if (bytes.size.toLong() > MAX_JSON_ENTRY_BYTES) {
+          throw IOException("Backup section '$name' exceeds the 64 MB maximum entry size.")
+        }
+        reserveBytes(bytes.size.toLong())
         writeBytesEntry(zip, name, bytes, writtenEntries)
       }
 
       writeJson(ENTRY_MANIFEST, encodeManifest(payload.manifest))
 
-      if (BackupSection.LIBRARY in selected) {
+      if (BackupSection.LIBRARY in selected &&
+        (payload.torrents.isNotEmpty() || payload.directTracks.isNotEmpty() || payload.catalogMeta.isNotEmpty())
+      ) {
         writeJson(ENTRY_LIBRARY, encodeLibrary(payload.torrents, payload.directTracks, payload.catalogMeta))
         payload.torrents.forEach { torrent ->
           val blob = torrent.torrentBytes
           val hash = normalizeBackupInfoHash(torrent.infoHash)
           if (blob != null && blob.isNotEmpty() && hash != null && !hash.startsWith("http:")) {
             if (blob.size.toLong() <= MAX_TORRENT_ENTRY_BYTES) {
+              reserveBytes(blob.size.toLong())
               writeBytesEntry(zip, "torrents/$hash.torrent", blob, writtenEntries)
             } else {
               warnings += "Skipped oversized .torrent blob for '${torrent.name}'."
@@ -132,23 +158,25 @@ object BackupArchive {
         }
       }
 
-      if (BackupSection.PROGRESS in selected) {
+      if (BackupSection.PROGRESS in selected &&
+        (payload.playbackStates.isNotEmpty() || payload.history.isNotEmpty())
+      ) {
         writeJson(ENTRY_PROGRESS, encodeProgress(payload.playbackStates, payload.history))
       }
 
-      if (BackupSection.BOOKMARKS in selected) {
+      if (BackupSection.BOOKMARKS in selected && payload.bookmarks.isNotEmpty()) {
         writeJson(ENTRY_BOOKMARKS, encodeBookmarks(payload.bookmarks))
       }
 
-      if (BackupSection.WISHLIST in selected) {
+      if (BackupSection.WISHLIST in selected && payload.wishlist.isNotEmpty()) {
         writeJson(ENTRY_WISHLIST, encodeWishlist(payload.wishlist))
       }
 
-      if (BackupSection.SEARCHES in selected) {
+      if (BackupSection.SEARCHES in selected && payload.searches.isNotEmpty()) {
         writeJson(ENTRY_SEARCHES, encodeSearches(payload.searches))
       }
 
-      if (BackupSection.READ_ALONG_BOOKS in selected) {
+      if (BackupSection.READ_ALONG_BOOKS in selected && payload.readAlongBooks.isNotEmpty()) {
         val validImages = ArrayList<BackupReadAlongImageRecord>(payload.readAlongImages.size)
         var missingImages = 0
         payload.readAlongImages.forEach { img ->
@@ -159,6 +187,7 @@ object BackupArchive {
             val size = diskFile.length()
             if (size in 1..MAX_IMAGE_ENTRY_BYTES) {
               if (writtenEntries.add(safePath)) {
+                reserveBytes(size)
                 zip.putNextEntry(ZipEntry(safePath))
                 diskFile.inputStream().buffered().use { it.copyTo(zip) }
                 zip.closeEntry()
@@ -174,11 +203,26 @@ object BackupArchive {
         if (missingImages > 0) {
           warnings += "$missingImages embedded image${if (missingImages == 1) "" else "s"} could not be read from disk and were skipped."
         }
-        writeJson(ENTRY_READALONG_BOOKS, encodeReadAlongBooks(payload.readAlongBooks, payload.readAlongChapters, validImages))
+        writeJson(
+          ENTRY_READALONG_BOOKS,
+          encodeReadAlongBooks(payload.readAlongBooks, payload.readAlongChapters, validImages, payload.readAlongTrackLinks),
+        )
       }
 
-      if (BackupSection.READ_ALONG_SYNC in selected) {
-        writeJson(ENTRY_READALONG_SYNC, encodeReadAlongSync(payload.readAlongTracks, payload.readAlongTimings, payload.readAlongWindows))
+      if (BackupSection.READ_ALONG_SYNC in selected &&
+        (payload.readAlongTracks.isNotEmpty() || payload.readAlongTimings.isNotEmpty() ||
+          payload.readAlongWindows.isNotEmpty() || payload.scriptBooks.isNotEmpty())
+      ) {
+        writeJson(
+          ENTRY_READALONG_SYNC,
+          encodeReadAlongSync(
+            payload.readAlongTracks,
+            payload.readAlongTimings,
+            payload.readAlongWindows,
+            payload.scriptBooks,
+            payload.scriptChapters,
+          ),
+        )
       }
 
       if (BackupSection.PREFERENCES in selected && payload.preferences != null) {
@@ -191,6 +235,7 @@ object BackupArchive {
   fun inspectArchive(input: InputStream): Result<Pair<BackupManifest, Set<BackupSection>>> = runCatching {
     var manifest: BackupManifest? = null
     val presentSections = LinkedHashSet<BackupSection>()
+    val seenTopLevel = HashSet<String>()
     var entryCount = 0
     var totalBytes = 0L
 
@@ -206,6 +251,11 @@ object BackupArchive {
           continue
         }
         val name = validateEntryPath(entry.name)
+        if (name == ENTRY_MANIFEST || sectionForEntry(name) != null) {
+          if (!seenTopLevel.add(name)) {
+            throw IOException("Backup archive contains a duplicate '$name' entry.")
+          }
+        }
         when {
           name == ENTRY_MANIFEST -> {
             val bytes = readBoundedBytes(zip, MAX_JSON_ENTRY_BYTES)
@@ -226,8 +276,14 @@ object BackupArchive {
     }
 
     val parsedManifest = manifest ?: throw IOException("This file is not a valid AudioTorrent backup (missing manifest.json).")
-    val filteredSections = parsedManifest.selectedSections.intersect(presentSections)
+    val rawSections = parsedManifest.selectedSections.intersect(presentSections)
       .ifEmpty { presentSections }
+    // Drop 0-count non-preference sections (including legacy v0.9.0 exports that wrote empty JSON files).
+    val filteredSections = rawSections.filterTo(LinkedHashSet()) { section ->
+      section == BackupSection.PREFERENCES ||
+        !parsedManifest.counts.containsKey(section) ||
+        (parsedManifest.counts[section] ?: 0) > 0
+    }
     parsedManifest to filteredSections
   }
 
@@ -250,9 +306,12 @@ object BackupArchive {
     var readAlongBooks: List<BackupReadAlongBookRecord> = emptyList()
     var readAlongChapters: List<BackupReadAlongChapterRecord> = emptyList()
     var readAlongImages: List<BackupReadAlongImageRecord> = emptyList()
+    var readAlongTrackLinks: List<BackupReadAlongTrackRecord> = emptyList()
     var readAlongTracks: List<BackupReadAlongTrackRecord> = emptyList()
     var readAlongTimings: List<BackupReadAlongTimingRecord> = emptyList()
     var readAlongWindows: List<BackupReadAlongWindowRecord> = emptyList()
+    var scriptBooks: List<BackupReadAlongBookRecord> = emptyList()
+    var scriptChapters: List<BackupReadAlongChapterRecord> = emptyList()
     var preferences: BackupPreferencesRecord? = null
 
     val stagedImages = HashMap<String, File>()
@@ -263,6 +322,7 @@ object BackupArchive {
       null
     }
 
+    val seenTopLevel = HashSet<String>()
     var entryCount = 0
     var totalBytes = 0L
 
@@ -278,6 +338,11 @@ object BackupArchive {
           continue
         }
         val name = validateEntryPath(entry.name)
+        if (name == ENTRY_MANIFEST || sectionForEntry(name) != null) {
+          if (!seenTopLevel.add(name)) {
+            throw IOException("Backup archive contains a duplicate '$name' entry.")
+          }
+        }
         when {
           name == ENTRY_MANIFEST -> {
             val bytes = readBoundedBytes(zip, MAX_JSON_ENTRY_BYTES)
@@ -324,9 +389,10 @@ object BackupArchive {
             val bytes = readBoundedBytes(zip, MAX_JSON_ENTRY_BYTES)
             totalBytes = checkTotalCap(totalBytes, bytes.size.toLong())
             val parsed = decodeReadAlongBooks(JSONObject(String(bytes, Charsets.UTF_8)), warnings)
-            readAlongBooks = parsed.first
-            readAlongChapters = parsed.second
-            readAlongImages = parsed.third
+            readAlongBooks = parsed.books
+            readAlongChapters = parsed.chapters
+            readAlongImages = parsed.images
+            readAlongTrackLinks = parsed.trackLinks
           }
           BackupSection.READ_ALONG_BOOKS in selectedSections && name.startsWith("images/") && stagingCanonical != null -> {
             val targetFile = File(stagingDir, name)
@@ -343,9 +409,11 @@ object BackupArchive {
             val bytes = readBoundedBytes(zip, MAX_JSON_ENTRY_BYTES)
             totalBytes = checkTotalCap(totalBytes, bytes.size.toLong())
             val parsed = decodeReadAlongSync(JSONObject(String(bytes, Charsets.UTF_8)), warnings)
-            readAlongTracks = parsed.first
-            readAlongTimings = parsed.second
-            readAlongWindows = parsed.third
+            readAlongTracks = parsed.tracks
+            readAlongTimings = parsed.timings
+            readAlongWindows = parsed.windows
+            scriptBooks = parsed.scriptBooks
+            scriptChapters = parsed.scriptChapters
           }
           name == ENTRY_PREFERENCES && BackupSection.PREFERENCES in selectedSections -> {
             val bytes = readBoundedBytes(zip, MAX_JSON_ENTRY_BYTES)
@@ -380,9 +448,12 @@ object BackupArchive {
       readAlongBooks = readAlongBooks,
       readAlongChapters = readAlongChapters,
       readAlongImages = attachedImages,
+      readAlongTrackLinks = readAlongTrackLinks,
       readAlongTracks = readAlongTracks,
       readAlongTimings = readAlongTimings,
       readAlongWindows = readAlongWindows,
+      scriptBooks = scriptBooks,
+      scriptChapters = scriptChapters,
       preferences = preferences,
       warnings = warnings,
     )
@@ -457,6 +528,16 @@ object BackupArchive {
           put("title", b.title)
           put("isDirectHttp", b.isDirectHttp)
           put("hasReadAlong", b.hasReadAlong)
+          put("hasScript", b.hasScript)
+          b.stats?.let { s ->
+            put("stats", JSONObject().apply {
+              put("progressCount", s.progressCount)
+              put("bookmarkCount", s.bookmarkCount)
+              put("readAlongBookCount", s.readAlongBookCount)
+              put("readAlongSyncCount", s.readAlongSyncCount)
+              put("hasScript", s.hasScript)
+            })
+          }
         })
       }
     })
@@ -575,37 +656,54 @@ object BackupArchive {
     })
   }
 
+  private fun encodeReadAlongBookArray(books: List<BackupReadAlongBookRecord>): JSONArray = JSONArray().apply {
+    books.forEach { b ->
+      put(JSONObject().apply {
+        put("id", b.id)
+        put("infoHash", b.infoHash)
+        put("title", b.title)
+        putNullable("author", b.author)
+        putNullable("isbn", b.isbn)
+        put("fileName", b.fileName)
+        put("source", b.source)
+      })
+    }
+  }
+
+  private fun encodeReadAlongChapterArray(chapters: List<BackupReadAlongChapterRecord>): JSONArray = JSONArray().apply {
+    chapters.forEach { c ->
+      put(JSONObject().apply {
+        put("bookId", c.bookId)
+        put("chapterIndex", c.chapterIndex)
+        put("chapterId", c.chapterId)
+        put("href", c.href)
+        put("title", c.title)
+        put("content", c.content)
+        put("wordCount", c.wordCount)
+      })
+    }
+  }
+
+  private fun encodeReadAlongTrackArray(tracks: List<BackupReadAlongTrackRecord>): JSONArray = JSONArray().apply {
+    tracks.forEach { t ->
+      put(JSONObject().apply {
+        put("infoHash", t.infoHash)
+        put("fileIndex", t.fileIndex)
+        put("bookId", t.bookId)
+        put("offsetMs", t.offsetMs)
+        putNullable("chapterHint", t.chapterHint)
+      })
+    }
+  }
+
   private fun encodeReadAlongBooks(
     books: List<BackupReadAlongBookRecord>,
     chapters: List<BackupReadAlongChapterRecord>,
     images: List<BackupReadAlongImageRecord>,
+    trackLinks: List<BackupReadAlongTrackRecord>,
   ): JSONObject = JSONObject().apply {
-    put("books", JSONArray().apply {
-      books.forEach { b ->
-        put(JSONObject().apply {
-          put("id", b.id)
-          put("infoHash", b.infoHash)
-          put("title", b.title)
-          putNullable("author", b.author)
-          putNullable("isbn", b.isbn)
-          put("fileName", b.fileName)
-          put("source", b.source)
-        })
-      }
-    })
-    put("chapters", JSONArray().apply {
-      chapters.forEach { c ->
-        put(JSONObject().apply {
-          put("bookId", c.bookId)
-          put("chapterIndex", c.chapterIndex)
-          put("chapterId", c.chapterId)
-          put("href", c.href)
-          put("title", c.title)
-          put("content", c.content)
-          put("wordCount", c.wordCount)
-        })
-      }
-    })
+    put("books", encodeReadAlongBookArray(books))
+    put("chapters", encodeReadAlongChapterArray(chapters))
     put("images", JSONArray().apply {
       images.forEach { img ->
         put(JSONObject().apply {
@@ -621,24 +719,19 @@ object BackupArchive {
         })
       }
     })
+    if (trackLinks.isNotEmpty()) {
+      put("trackLinks", encodeReadAlongTrackArray(trackLinks))
+    }
   }
 
   private fun encodeReadAlongSync(
     tracks: List<BackupReadAlongTrackRecord>,
     timings: List<BackupReadAlongTimingRecord>,
     windows: List<BackupReadAlongWindowRecord>,
+    scriptBooks: List<BackupReadAlongBookRecord>,
+    scriptChapters: List<BackupReadAlongChapterRecord>,
   ): JSONObject = JSONObject().apply {
-    put("tracks", JSONArray().apply {
-      tracks.forEach { t ->
-        put(JSONObject().apply {
-          put("infoHash", t.infoHash)
-          put("fileIndex", t.fileIndex)
-          put("bookId", t.bookId)
-          put("offsetMs", t.offsetMs)
-          putNullable("chapterHint", t.chapterHint)
-        })
-      }
-    })
+    put("tracks", encodeReadAlongTrackArray(tracks))
     put("timings", JSONArray().apply {
       timings.forEach { t ->
         put(JSONObject().apply {
@@ -663,6 +756,12 @@ object BackupArchive {
         })
       }
     })
+    if (scriptBooks.isNotEmpty()) {
+      put("scriptBooks", encodeReadAlongBookArray(scriptBooks))
+    }
+    if (scriptChapters.isNotEmpty()) {
+      put("scriptChapters", encodeReadAlongChapterArray(scriptChapters))
+    }
   }
 
   private fun encodePreferences(p: BackupPreferencesRecord): JSONObject = JSONObject().apply {
@@ -682,7 +781,7 @@ object BackupArchive {
   }
 
   // -----------------------------------------------------------------------------------------------
-  // JSON Decoders (null-safe across Android org.json & JVM org.json)
+  // JSON Decoders (null-safe across Android org.json & JVM org.json, strict URL/enum/bounds checks)
   // -----------------------------------------------------------------------------------------------
 
   private fun decodeManifest(json: JSONObject): BackupManifest {
@@ -713,11 +812,23 @@ object BackupArchive {
       for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
         val hash = normalizeBackupInfoHash(obj.optNullableString("infoHash")) ?: continue
+        val statsObj = obj.optJSONObject("stats")
+        val stats = statsObj?.let { s ->
+          BackupBookStats(
+            progressCount = s.optInt("progressCount", 0).coerceAtLeast(0),
+            bookmarkCount = s.optInt("bookmarkCount", 0).coerceAtLeast(0),
+            readAlongBookCount = s.optInt("readAlongBookCount", 0).coerceAtLeast(0),
+            readAlongSyncCount = s.optInt("readAlongSyncCount", 0).coerceAtLeast(0),
+            hasScript = s.optBoolean("hasScript", false),
+          )
+        }
         summaries += BackupBookSummary(
           infoHash = hash,
           title = obj.optNullableString("title").orEmpty().ifBlank { hash.take(12) },
           isDirectHttp = obj.optBoolean("isDirectHttp", hash.startsWith("http:")),
           hasReadAlong = obj.optBoolean("hasReadAlong", false),
+          hasScript = obj.optBoolean("hasScript", stats?.hasScript ?: false),
+          stats = stats,
         )
       }
     }
@@ -725,7 +836,7 @@ object BackupArchive {
       formatVersion = version,
       appVersion = json.optNullableString("appVersion").orEmpty().ifBlank { "unknown" },
       platform = BackupPlatform.fromWire(json.optNullableString("platform")),
-      createdAt = json.optLong("createdAt", 0L),
+      createdAt = json.optLong("createdAt", 0L).coerceAtLeast(0L),
       selectedSections = selected,
       counts = counts,
       bookSummaries = summaries,
@@ -745,12 +856,30 @@ object BackupArchive {
           warnings += "Skipped a library entry with an invalid book identifier."
           continue
         }
+        val rawMagnet = obj.optNullableString("magnetUri")?.takeIf { it.isNotBlank() }
+        val safeMagnet = when {
+          rawMagnet == null -> null
+          isValidBackupMagnetUri(rawMagnet) -> rawMagnet.trim()
+          else -> {
+            warnings += "Ignored an invalid magnet link in '${obj.optNullableString("name") ?: hash.take(12)}'."
+            null
+          }
+        }
+        val rawCover = obj.optNullableString("coverUrl")?.takeIf { it.isNotBlank() }
+        val safeCover = when {
+          rawCover == null -> null
+          isValidBackupHttpUrl(rawCover) -> rawCover.trim()
+          else -> {
+            warnings += "Ignored an unsupported cover URL in '${obj.optNullableString("name") ?: hash.take(12)}'."
+            null
+          }
+        }
         torrents += BackupTorrentRecord(
           infoHash = hash,
           name = obj.optNullableString("name").orEmpty().ifBlank { hash.take(12) },
-          addedAt = obj.optLong("addedAt", System.currentTimeMillis()),
-          magnetUri = obj.optNullableString("magnetUri")?.takeIf { it.isNotBlank() },
-          coverUrl = obj.optNullableString("coverUrl")?.takeIf { it.isNotBlank() },
+          addedAt = obj.optLong("addedAt", System.currentTimeMillis()).coerceAtLeast(0L),
+          magnetUri = safeMagnet,
+          coverUrl = safeCover,
         )
       }
     }
@@ -759,10 +888,16 @@ object BackupArchive {
       for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
         val bookId = normalizeBackupInfoHash(obj.optNullableString("bookId")) ?: continue
-        val audioUrl = obj.optNullableString("audioUrl")?.takeIf { it.isNotBlank() } ?: continue
+        val trackIndex = obj.optInt("trackIndex", -1)
+        if (trackIndex < 0) continue
+        val audioUrl = obj.optNullableString("audioUrl")?.trim()?.takeIf { it.isNotBlank() } ?: continue
+        if (!isValidBackupHttpUrl(audioUrl)) {
+          warnings += "Skipped a direct-HTTP track with an unsupported URL scheme."
+          continue
+        }
         directTracks += BackupDirectTrackRecord(
           bookId = bookId,
-          trackIndex = obj.optInt("trackIndex", 0),
+          trackIndex = trackIndex,
           title = obj.optNullableString("title").orEmpty(),
           audioUrl = audioUrl,
           sizeBytes = obj.optLong("sizeBytes", 0L).coerceAtLeast(0L),
@@ -774,10 +909,11 @@ object BackupArchive {
       for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
         val hash = normalizeBackupInfoHash(obj.optNullableString("infoHash")) ?: continue
+        val sanitizedBook = sanitizeCatalogBookJson(obj.optNullableString("catalogBookJson"))
         catalogMeta += BackupCatalogMetaRecord(
           infoHash = hash,
           title = obj.optNullableString("title")?.takeIf { it.isNotBlank() },
-          catalogBookJson = obj.optNullableString("catalogBookJson")?.takeIf { it.isNotBlank() },
+          catalogBookJson = sanitizedBook,
           speed = obj.optNullableDouble("speed")?.toFloat()?.coerceIn(0.5f, 3.0f),
           scriptMode = obj.optNullableBoolean("scriptMode"),
           sortOrder = obj.optNullableString("sortOrder")?.takeIf { it.isNotBlank() },
@@ -800,12 +936,14 @@ object BackupArchive {
           warnings += "Skipped a playback progress row with an invalid identifier."
           continue
         }
+        val fileIndex = obj.optInt("fileIndex", -1)
+        if (fileIndex < 0) continue
         states += BackupPlaybackStateRecord(
           infoHash = hash,
-          fileIndex = obj.optInt("fileIndex", 0),
+          fileIndex = fileIndex,
           positionMs = obj.optLong("positionMs", 0L).coerceAtLeast(0L),
           durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L),
-          updatedAt = obj.optLong("updatedAt", 0L),
+          updatedAt = obj.optLong("updatedAt", 0L).coerceAtLeast(0L),
           completed = obj.optBoolean("completed", false),
         )
       }
@@ -815,13 +953,15 @@ object BackupArchive {
       for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
         val hash = normalizeBackupInfoHash(obj.optNullableString("infoHash")) ?: continue
+        val fileIndex = obj.optInt("fileIndex", -1)
+        if (fileIndex < 0) continue
         history += BackupHistoryRecord(
           infoHash = hash,
-          fileIndex = obj.optInt("fileIndex", 0),
+          fileIndex = fileIndex,
           fileName = obj.optNullableString("fileName").orEmpty(),
           positionMs = obj.optLong("positionMs", 0L).coerceAtLeast(0L),
           durationMs = obj.optLong("durationMs", 0L).coerceAtLeast(0L),
-          playedAt = obj.optLong("playedAt", 0L),
+          playedAt = obj.optLong("playedAt", 0L).coerceAtLeast(0L),
         )
       }
     }
@@ -838,13 +978,15 @@ object BackupArchive {
           warnings += "Skipped a bookmark with an invalid book identifier."
           continue
         }
+        val fileIndex = obj.optInt("fileIndex", -1)
+        if (fileIndex < 0) continue
         list += BackupBookmarkRecord(
           infoHash = hash,
-          fileIndex = obj.optInt("fileIndex", 0),
+          fileIndex = fileIndex,
           chapterTitle = obj.optNullableString("chapterTitle").orEmpty(),
           positionMs = obj.optLong("positionMs", 0L).coerceAtLeast(0L),
           note = obj.optNullableString("note"),
-          createdAt = obj.optLong("createdAt", System.currentTimeMillis()),
+          createdAt = obj.optLong("createdAt", System.currentTimeMillis()).coerceAtLeast(0L),
         )
       }
     }
@@ -861,14 +1003,20 @@ object BackupArchive {
           warnings += "Skipped a wishlist entry with a missing identifier."
           continue
         }
-        val magnet = obj.optNullableString("magnetUri")?.takeIf { it.isNotBlank() } ?: continue
+        val rawMagnet = obj.optNullableString("magnetUri")?.trim()?.takeIf { it.isNotBlank() } ?: continue
+        if (!isValidBackupMagnetUri(rawMagnet)) {
+          warnings += "Skipped a wishlist entry with an invalid magnet link."
+          continue
+        }
+        val rawCover = obj.optNullableString("coverUrl")?.trim()?.takeIf { it.isNotBlank() }
+        val safeCover = rawCover?.takeIf(::isValidBackupHttpUrl)
         list += BackupWishlistRecord(
           infoHash = rawHash,
           title = obj.optNullableString("title").orEmpty(),
           author = obj.optNullableString("author").orEmpty(),
-          coverUrl = obj.optNullableString("coverUrl")?.takeIf { it.isNotBlank() },
-          magnetUri = magnet,
-          addedAt = obj.optLong("addedAt", System.currentTimeMillis()),
+          coverUrl = safeCover,
+          magnetUri = rawMagnet,
+          addedAt = obj.optLong("addedAt", System.currentTimeMillis()).coerceAtLeast(0L),
         )
       }
     }
@@ -883,26 +1031,46 @@ object BackupArchive {
         val query = obj.optNullableString("query")?.trim()?.takeIf { it.isNotBlank() } ?: continue
         list += BackupSearchRecord(
           query = query,
-          searchedAt = obj.optLong("searchedAt", System.currentTimeMillis()),
+          searchedAt = obj.optLong("searchedAt", System.currentTimeMillis()).coerceAtLeast(0L),
         )
       }
     }
     return list
   }
 
-  private fun decodeReadAlongBooks(
-    json: JSONObject,
+  private data class DecodedReadAlongBooks(
+    val books: List<BackupReadAlongBookRecord>,
+    val chapters: List<BackupReadAlongChapterRecord>,
+    val images: List<BackupReadAlongImageRecord>,
+    val trackLinks: List<BackupReadAlongTrackRecord>,
+  )
+
+  private data class DecodedReadAlongSync(
+    val tracks: List<BackupReadAlongTrackRecord>,
+    val timings: List<BackupReadAlongTimingRecord>,
+    val windows: List<BackupReadAlongWindowRecord>,
+    val scriptBooks: List<BackupReadAlongBookRecord>,
+    val scriptChapters: List<BackupReadAlongChapterRecord>,
+  )
+
+  private fun decodeReadAlongBookArray(
+    arr: JSONArray?,
     warnings: MutableList<String>,
-  ): Triple<List<BackupReadAlongBookRecord>, List<BackupReadAlongChapterRecord>, List<BackupReadAlongImageRecord>> {
+  ): List<BackupReadAlongBookRecord> {
     val books = ArrayList<BackupReadAlongBookRecord>()
-    json.optJSONArray("books")?.let { arr ->
-      for (i in 0 until arr.length()) {
-        val obj = arr.optJSONObject(i) ?: continue
+    arr?.let { list ->
+      for (i in 0 until list.length()) {
+        val obj = list.optJSONObject(i) ?: continue
         val id = obj.optNullableString("id")?.takeIf { it.isNotBlank() } ?: continue
         val hash = normalizeBackupInfoHash(obj.optNullableString("infoHash"))
         if (hash == null) {
           warnings += "Skipped a Read-Along book with an invalid book identifier."
           continue
+        }
+        val rawSource = obj.optNullableString("source")
+        val validSource = normalizeReadAlongSource(rawSource)
+        if (validSource == null) {
+          warnings += "Read-Along book '${obj.optNullableString("title") ?: id}' had unknown source '$rawSource' and was defaulted to NARRATION."
         }
         books += BackupReadAlongBookRecord(
           id = id,
@@ -911,18 +1079,24 @@ object BackupArchive {
           author = obj.optNullableString("author"),
           isbn = obj.optNullableString("isbn"),
           fileName = obj.optNullableString("fileName").orEmpty().ifBlank { "book.epub" },
-          source = obj.optNullableString("source").orEmpty().ifBlank { "NARRATION" },
+          source = validSource ?: TextSyncSource.NARRATION.name,
         )
       }
     }
+    return books
+  }
+
+  private fun decodeReadAlongChapterArray(arr: JSONArray?): List<BackupReadAlongChapterRecord> {
     val chapters = ArrayList<BackupReadAlongChapterRecord>()
-    json.optJSONArray("chapters")?.let { arr ->
-      for (i in 0 until arr.length()) {
-        val obj = arr.optJSONObject(i) ?: continue
+    arr?.let { list ->
+      for (i in 0 until list.length()) {
+        val obj = list.optJSONObject(i) ?: continue
         val bookId = obj.optNullableString("bookId")?.takeIf { it.isNotBlank() } ?: continue
+        val chIdx = obj.optInt("chapterIndex", -1)
+        if (chIdx < 0) continue
         chapters += BackupReadAlongChapterRecord(
           bookId = bookId,
-          chapterIndex = obj.optInt("chapterIndex", 0),
+          chapterIndex = chIdx,
           chapterId = obj.optNullableString("chapterId").orEmpty(),
           href = obj.optNullableString("href").orEmpty(),
           title = obj.optNullableString("title").orEmpty(),
@@ -931,17 +1105,57 @@ object BackupArchive {
         )
       }
     }
+    return chapters
+  }
+
+  private fun decodeReadAlongTrackArray(
+    arr: JSONArray?,
+    warnings: MutableList<String>,
+  ): List<BackupReadAlongTrackRecord> {
+    val tracks = ArrayList<BackupReadAlongTrackRecord>()
+    arr?.let { list ->
+      for (i in 0 until list.length()) {
+        val obj = list.optJSONObject(i) ?: continue
+        val hash = normalizeBackupInfoHash(obj.optNullableString("infoHash"))
+        if (hash == null) {
+          warnings += "Skipped a Read-Along track link with an invalid identifier."
+          continue
+        }
+        val fileIndex = obj.optInt("fileIndex", -1)
+        if (fileIndex < 0) continue
+        val bookId = obj.optNullableString("bookId")?.takeIf { it.isNotBlank() } ?: continue
+        tracks += BackupReadAlongTrackRecord(
+          infoHash = hash,
+          fileIndex = fileIndex,
+          bookId = bookId,
+          offsetMs = obj.optLong("offsetMs", 0L),
+          chapterHint = obj.optNullableInt("chapterHint")?.takeIf { it >= 0 },
+        )
+      }
+    }
+    return tracks
+  }
+
+  private fun decodeReadAlongBooks(
+    json: JSONObject,
+    warnings: MutableList<String>,
+  ): DecodedReadAlongBooks {
+    val books = decodeReadAlongBookArray(json.optJSONArray("books"), warnings)
+    val chapters = decodeReadAlongChapterArray(json.optJSONArray("chapters"))
     val images = ArrayList<BackupReadAlongImageRecord>()
     json.optJSONArray("images")?.let { arr ->
       for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
         val bookId = obj.optNullableString("bookId")?.takeIf { it.isNotBlank() } ?: continue
+        val chIdx = obj.optInt("chapterIndex", -1)
+        val imgOrder = obj.optInt("imageOrder", -1)
+        if (chIdx < 0 || imgOrder < 0) continue
         val rawPath = obj.optNullableString("archivePath") ?: continue
         val safePath = runCatching { validateEntryPath(rawPath) }.getOrNull() ?: continue
         images += BackupReadAlongImageRecord(
           bookId = bookId,
-          chapterIndex = obj.optInt("chapterIndex", 0),
-          imageOrder = obj.optInt("imageOrder", 0),
+          chapterIndex = chIdx,
+          imageOrder = imgOrder,
           imageId = obj.optNullableString("imageId").orEmpty(),
           charOffset = obj.optInt("charOffset", 0).coerceAtLeast(0),
           altText = obj.optNullableString("altText").orEmpty(),
@@ -951,45 +1165,30 @@ object BackupArchive {
         )
       }
     }
-    return Triple(books, chapters, images)
+    val trackLinks = decodeReadAlongTrackArray(json.optJSONArray("trackLinks"), warnings)
+    return DecodedReadAlongBooks(books, chapters, images, trackLinks)
   }
 
   private fun decodeReadAlongSync(
     json: JSONObject,
     warnings: MutableList<String>,
-  ): Triple<List<BackupReadAlongTrackRecord>, List<BackupReadAlongTimingRecord>, List<BackupReadAlongWindowRecord>> {
-    val tracks = ArrayList<BackupReadAlongTrackRecord>()
-    json.optJSONArray("tracks")?.let { arr ->
-      for (i in 0 until arr.length()) {
-        val obj = arr.optJSONObject(i) ?: continue
-        val hash = normalizeBackupInfoHash(obj.optNullableString("infoHash"))
-        if (hash == null) {
-          warnings += "Skipped a Read-Along track link with an invalid identifier."
-          continue
-        }
-        val bookId = obj.optNullableString("bookId")?.takeIf { it.isNotBlank() } ?: continue
-        tracks += BackupReadAlongTrackRecord(
-          infoHash = hash,
-          fileIndex = obj.optInt("fileIndex", 0),
-          bookId = bookId,
-          offsetMs = obj.optLong("offsetMs", 0L),
-          chapterHint = obj.optNullableInt("chapterHint"),
-        )
-      }
-    }
+  ): DecodedReadAlongSync {
+    val tracks = decodeReadAlongTrackArray(json.optJSONArray("tracks"), warnings)
     val timings = ArrayList<BackupReadAlongTimingRecord>()
     json.optJSONArray("timings")?.let { arr ->
       for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
         val hash = normalizeBackupInfoHash(obj.optNullableString("infoHash")) ?: continue
+        val fileIndex = obj.optInt("fileIndex", -1)
+        if (fileIndex < 0) continue
         val bookId = obj.optNullableString("bookId")?.takeIf { it.isNotBlank() } ?: continue
         timings += BackupReadAlongTimingRecord(
           infoHash = hash,
-          fileIndex = obj.optInt("fileIndex", 0),
+          fileIndex = fileIndex,
           bookId = bookId,
           sentenceId = obj.optLong("sentenceId", 0L),
-          startMs = obj.optLong("startMs", 0L),
-          endMs = obj.optLong("endMs", 0L),
+          startMs = obj.optLong("startMs", 0L).coerceAtLeast(0L),
+          endMs = obj.optLong("endMs", 0L).coerceAtLeast(0L),
           text = obj.optNullableString("text").orEmpty(),
         )
       }
@@ -999,17 +1198,24 @@ object BackupArchive {
       for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
         val hash = normalizeBackupInfoHash(obj.optNullableString("infoHash")) ?: continue
+        val fileIndex = obj.optInt("fileIndex", -1)
+        if (fileIndex < 0) continue
         val bookId = obj.optNullableString("bookId")?.takeIf { it.isNotBlank() } ?: continue
+        val startMs = obj.optLong("startMs", 0L).coerceAtLeast(0L)
+        val endMs = obj.optLong("endMs", 0L).coerceAtLeast(0L)
+        if (endMs <= startMs) continue
         windows += BackupReadAlongWindowRecord(
           infoHash = hash,
-          fileIndex = obj.optInt("fileIndex", 0),
+          fileIndex = fileIndex,
           bookId = bookId,
-          startMs = obj.optLong("startMs", 0L),
-          endMs = obj.optLong("endMs", 0L),
+          startMs = startMs,
+          endMs = endMs,
         )
       }
     }
-    return Triple(tracks, timings, windows)
+    val scriptBooks = decodeReadAlongBookArray(json.optJSONArray("scriptBooks"), warnings)
+    val scriptChapters = decodeReadAlongChapterArray(json.optJSONArray("scriptChapters"))
+    return DecodedReadAlongSync(tracks, timings, windows, scriptBooks, scriptChapters)
   }
 
   private fun decodePreferences(json: JSONObject): BackupPreferencesRecord = BackupPreferencesRecord(

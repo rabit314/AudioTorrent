@@ -15,6 +15,7 @@ import com.example.audiotorrent.data.TorrentDatabase
 import com.example.audiotorrent.data.TorrentPreview
 import com.example.audiotorrent.data.TorrentUi
 import com.example.audiotorrent.data.backup.AndroidBackupAccess
+import com.example.audiotorrent.data.backup.BackupExportOptions
 import com.example.audiotorrent.data.sortLibraryBooks
 import com.example.audiotorrent.data.sortedByOrder
 import com.example.audiotorrent.data.audiobookbay.AudioBookBayClient
@@ -296,7 +297,14 @@ class AppContainer(context: Context) {
   /** Set when an external .atbackup file is opened via ACTION_VIEW; consumed by MainNavigation. */
   val pendingBackupFile = MutableStateFlow<File?>(null)
 
-  /** Bumped after every backup import so History, Wishlist, Library & Recent Searches refresh immediately. */
+  /** Set when staging an external .atbackup file fails; consumed by MainNavigation. */
+  val pendingBackupError = MutableStateFlow<String?>(null)
+
+  /** Held across Activity recreation / rotation while Android's SAF CreateDocument picker is open. */
+  @Volatile
+  var pendingExportOptions: BackupExportOptions? = null
+
+  /** Bumped after every backup import so History, Wishlist, Library, TorrentDetail & Recent Searches refresh immediately. */
   val backupRevision = MutableStateFlow(0L)
 
   val backupAccess: AndroidBackupAccess = AndroidBackupAccess(
@@ -305,9 +313,14 @@ class AppContainer(context: Context) {
     catalogMetadata = catalogMetadata,
     readerPreferences = playback.readAlong.readerPreferences,
     homeDiscovery = homeDiscovery,
-    onReloadTorrents = { newHashes, updatedCovers -> engine.reloadImportedTorrents(newHashes, updatedCovers) },
+    onReloadTorrents = { reloadHashes, updatedCovers, updatedCatalog ->
+      engine.reloadImportedTorrents(reloadHashes, updatedCovers, updatedCatalog)
+    },
     onReloadDirectBooks = { newBookIds -> directEngine.reloadImportedBooks(newBookIds) },
     onReloadReadAlong = { affected -> playback.readAlong.reloadCurrentTrackIfAffected(affected) },
+    onPlaybackImported = { updatedPb, updatedBm, updatedCat ->
+      playback.onBackupImported(updatedPb, updatedBm, updatedCat)
+    },
     onDataImported = { notifyBackupImported() },
   )
 

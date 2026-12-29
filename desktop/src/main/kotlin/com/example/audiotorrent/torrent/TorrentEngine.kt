@@ -141,14 +141,16 @@ class TorrentEngine(
   }
 
   /**
-   * Incrementally loads newly imported torrents from SQLite with every file set to
-   * [Priority.IGNORE] (stream-ready, zero auto-download). Never disturbs live handles or streams.
+   * Incrementally loads newly imported torrents (and overlapping torrents whose `.torrent` bytes
+   * were backfilled) from SQLite with every file set to [Priority.IGNORE] (stream-ready, zero
+   * auto-download) while preserving existing wanted flags for overlapping books.
    */
   suspend fun reloadImportedTorrents(
-    newHashes: Set<String>,
+    hashesToReload: Set<String>,
     updatedCoverUrls: Map<String, String>,
+    updatedCatalogHashes: Set<String> = emptySet(),
   ) = withContext(Dispatchers.IO) {
-    if (newHashes.isEmpty()) {
+    if (hashesToReload.isEmpty() && updatedCatalogHashes.isEmpty()) {
       if (updatedCoverUrls.isNotEmpty()) refresh()
       return@withContext
     }
@@ -156,18 +158,49 @@ class TorrentEngine(
       Log.w(TAG, "Torrent session not ready for imported reload: ${it.message}")
       return@withContext
     }
-    for (rawHash in newHashes) {
+    for (rawHash in hashesToReload) {
       val hash = rawHash.lowercase()
       if (hash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX) || stopping) continue
-      if (findHandle(hash) != null) continue
+      removedHashes.remove(hash)
+      fileMetaCache.remove(hash)
+      errors.remove(hash)
       val item = database.getTorrent(hash) ?: continue
       runCatching {
         if (item.torrentBytes != null && item.torrentBytes.isNotEmpty()) {
+          val info = TorrentInfo.bdecode(item.torrentBytes)
+          val actualHash = info.infoHash().toHex().lowercase()
+          if (actualHash != hash) {
+            Log.w(TAG, "Skipped mismatched .torrent blob for $hash (got $actualHash)")
+            return@runCatching
+          }
+          val existing = findHandle(hash)
+          if (existing != null) {
+            val hasMeta = synchronized(metadataLock) {
+              runCatching { existing.isValid && existing.torrentFile() != null }.getOrDefault(false)
+            }
+            if (hasMeta) {
+              catalogMetadata.book(hash)?.let { attachPublicWebseeds(hash, it) }
+              return@runCatching
+            }
+            // Replace stale metadata-less magnet handle with the backfilled .torrent bytes.
+            synchronized(metadataLock) {
+              runCatching { if (existing.isValid) session.remove(existing) }
+            }
+          }
           addTorrentBytesInternal(item.torrentBytes, item.coverUrl, saveToDb = false)
         } else if (!item.magnetUri.isNullOrBlank()) {
-          addMagnetInternal(item.magnetUri, item.coverUrl, saveToDb = false)
+          if (findHandle(hash) == null) {
+            addMagnetInternal(item.magnetUri, item.coverUrl, saveToDb = false)
+          }
         }
       }.onFailure { Log.w(TAG, "Imported torrent reload skipped for $hash: ${it.message}") }
+    }
+    for (rawHash in updatedCatalogHashes) {
+      val hash = rawHash.lowercase()
+      if (hash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX) || hash in hashesToReload || stopping) continue
+      if (findHandle(hash) != null) {
+        catalogMetadata.book(hash)?.let { attachPublicWebseeds(hash, it) }
+      }
     }
     refresh()
   }

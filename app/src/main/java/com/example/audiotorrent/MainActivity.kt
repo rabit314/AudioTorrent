@@ -116,6 +116,10 @@ class MainActivity : ComponentActivity() {
               container.backupAccess
                 .stageIncomingUri(uri, requireExtensionOrMagic = true)
                 .onSuccess { container.pendingBackupFile.value = it }
+                .onFailure { err ->
+                  container.pendingBackupError.value =
+                    err.message ?: "Could not open that backup file."
+                }
             }
           }
           intent.type == "application/x-bittorrent" ||

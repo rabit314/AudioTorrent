@@ -4,13 +4,16 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import com.example.audiotorrent.BuildConfig
 import com.example.audiotorrent.data.BookCatalogMetadata
 import com.example.audiotorrent.data.TorrentDatabase
 import com.example.audiotorrent.data.audiobookbay.AudioBookSource
 import com.example.audiotorrent.data.catalog.HomeDiscoveryFeed
+import com.example.audiotorrent.data.lyrics.BookImageUtils
 import com.example.audiotorrent.data.lyrics.ReaderPreferences
+import com.example.audiotorrent.data.lyrics.TextSyncSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -31,22 +34,27 @@ class AndroidBackupAccess(
   private val catalogMetadata: BookCatalogMetadata,
   private val readerPreferences: ReaderPreferences,
   private val homeDiscovery: HomeDiscoveryFeed,
-  private val onReloadTorrents: suspend (newHashes: Set<String>, updatedCoverUrls: Map<String, String>) -> Unit,
+  private val onReloadTorrents: suspend (hashesToReload: Set<String>, updatedCoverUrls: Map<String, String>, updatedCatalogHashes: Set<String>) -> Unit,
   private val onReloadDirectBooks: suspend (newBookIds: Set<String>) -> Unit,
   private val onReloadReadAlong: (affectedHashes: Set<String>) -> Unit,
+  private val onPlaybackImported: (updatedPlaybackHashes: Set<String>, updatedBookmarkHashes: Set<String>, updatedCatalogHashes: Set<String>) -> Unit = { _, _, _ -> },
   private val onDataImported: () -> Unit,
 ) {
   private val appContext = context.applicationContext
   private val discoveryPrefs = appContext.getSharedPreferences("home_discovery", Context.MODE_PRIVATE)
   private val incomingDir = File(appContext.cacheDir, "incoming_backup")
 
-  fun defaultExportFileName(): String {
-    val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-    return BackupArchive.defaultFileName(date)
+  fun defaultExportFileName(now: Date = Date()): String {
+    val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(now)
+    return BackupArchive.defaultFileName(stamp)
   }
 
+  /**
+   * Lightweight SQLite aggregate preview: never loads `.torrent` blobs, EPUB chapter text,
+   * or timing strings into memory just to render the Export dialog.
+   */
   suspend fun buildExportPreview(): Result<BackupExportPreview> = withContext(Dispatchers.IO) {
-    runCatching { BackupMergeEngine.buildExportPreview(readSnapshot()) }
+    runCatching { readLightweightExportPreview() }
   }
 
   suspend fun exportToUri(uri: Uri, options: BackupExportOptions): Result<Pair<BackupManifest, List<String>>> =
@@ -59,10 +67,22 @@ class AndroidBackupAccess(
           appVersion = BuildConfig.VERSION_NAME,
           platform = BackupPlatform.ANDROID,
         )
+        if (payload.manifest.selectedSections.isEmpty()) {
+          throw IOException("Nothing matched the selected books and categories to export.")
+        }
         val outStream = appContext.contentResolver.openOutputStream(uri)
           ?: throw IOException("Couldn't open the selected location for writing.")
         val warnings = outStream.use { BackupArchive.writeArchive(payload, it) }
         payload.manifest to warnings
+      }.onFailure {
+        // Best-effort cleanup of the empty/partial SAF document created by CreateDocument.
+        runCatching {
+          if (DocumentsContract.isDocumentUri(appContext, uri)) {
+            DocumentsContract.deleteDocument(appContext.contentResolver, uri)
+          } else if (uri.scheme == "file") {
+            uri.path?.let { File(it).delete() }
+          }
+        }
       }
     }
 
@@ -124,7 +144,9 @@ class AndroidBackupAccess(
     options: BackupImportOptions,
     deleteSourceAfter: Boolean = false,
   ): Result<BackupImportSummary> = withContext(Dispatchers.IO) {
+    cleanStaleStagingDirs()
     val stagingDir = File(database.readAlongImagesDir, ".import_staging_${UUID.randomUUID()}")
+    var succeeded = false
     try {
       val payload = file.inputStream().use {
         BackupArchive.readArchiveForImport(it, options.selectedSections, stagingDir).getOrThrow()
@@ -138,8 +160,14 @@ class AndroidBackupAccess(
         targetImagesDir = database.readAlongImagesDir,
       )
 
-      applyMergeTransaction(plan)
+      val orphanedBookIds = applyMergeTransaction(plan)
       promoteStagedImages(plan.imagePromotions)
+      orphanedBookIds.forEach { bookId ->
+        runCatching {
+          val dir = BookImageUtils.safeBookDir(database.readAlongImagesDir, bookId)
+          if (dir.exists()) dir.deleteRecursively()
+        }
+      }
 
       // Apply SharedPreferences-backed metadata through cache-aware helpers after DB commit.
       plan.catalogMetaToApply.forEach { record ->
@@ -156,9 +184,11 @@ class AndroidBackupAccess(
         }
       }
 
-      // Incremental live engine reloads — never touches active handles, streams, or offline files.
-      if (plan.newTorrentHashes.isNotEmpty() || plan.updatedCoverUrls.isNotEmpty()) {
-        runCatching { onReloadTorrents(plan.newTorrentHashes, plan.updatedCoverUrls) }
+      // Incremental live engine reloads — never touches active streams or offline files.
+      if (plan.torrentHashesToReload.isNotEmpty() || plan.updatedCoverUrls.isNotEmpty() || plan.updatedCatalogHashes.isNotEmpty()) {
+        runCatching {
+          onReloadTorrents(plan.torrentHashesToReload, plan.updatedCoverUrls, plan.updatedCatalogHashes)
+        }
       }
       if (plan.newDirectBookIds.isNotEmpty()) {
         runCatching { onReloadDirectBooks(plan.newDirectBookIds) }
@@ -168,17 +198,24 @@ class AndroidBackupAccess(
           onReloadReadAlong(plan.affectedReadAlongHashes)
         }
       }
+      if (plan.updatedPlaybackHashes.isNotEmpty() || plan.updatedBookmarkHashes.isNotEmpty() || plan.updatedCatalogHashes.isNotEmpty()) {
+        withContext(Dispatchers.Main) {
+          onPlaybackImported(plan.updatedPlaybackHashes, plan.updatedBookmarkHashes, plan.updatedCatalogHashes)
+        }
+      }
       withContext(Dispatchers.Main) {
         onDataImported()
       }
 
+      succeeded = true
       Result.success(plan.summary)
     } catch (t: Throwable) {
       Result.failure(t)
     } finally {
       runCatching { if (stagingDir.exists()) stagingDir.deleteRecursively() }
-      if (deleteSourceAfter) {
-        runCatching { if (file.isFile && file.canonicalPath.startsWith(incomingDir.canonicalPath)) file.delete() }
+      // Delete the staged incoming file ONLY on success so retrying after a failure works cleanly.
+      if (succeeded && deleteSourceAfter) {
+        deleteStagedFileIfManaged(file)
       }
     }
   }
@@ -186,7 +223,7 @@ class AndroidBackupAccess(
   fun deleteStagedFileIfManaged(file: File?) {
     if (file == null) return
     runCatching {
-      if (file.isFile && file.canonicalPath.startsWith(incomingDir.canonicalPath)) {
+      if (file.isFile && file.canonicalPath.startsWith(incomingDir.canonicalPath + File.separator)) {
         file.delete()
       }
     }
@@ -207,6 +244,17 @@ class AndroidBackupAccess(
     }
   }
 
+  private fun cleanStaleStagingDirs() {
+    runCatching {
+      val cutoff = System.currentTimeMillis() - 60L * 60L * 1000L
+      database.readAlongImagesDir.listFiles()?.forEach { dir ->
+        if (dir.isDirectory && dir.name.startsWith(".import_staging_") && dir.lastModified() < cutoff) {
+          dir.deleteRecursively()
+        }
+      }
+    }
+  }
+
   private fun readLocalBookMap(): Map<String, String> {
     val db = database.readableDatabase
     val out = LinkedHashMap<String, String>()
@@ -218,6 +266,91 @@ class AndroidBackupAccess(
       }
     }
     return out
+  }
+
+  private fun readLightweightExportPreview(): BackupExportPreview {
+    val db = database.readableDatabase
+    val scriptSource = TextSyncSource.WHISPER_SCRIPT.name
+
+    fun countByHash(sql: String, args: Array<String>? = null): Map<String, Int> {
+      val map = HashMap<String, Int>()
+      db.rawQuery(sql, args).use { c ->
+        while (c.moveToNext()) {
+          val hash = normalizeBackupInfoHash(c.getString(0)) ?: continue
+          map[hash] = (map[hash] ?: 0) + c.getInt(1)
+        }
+      }
+      return map
+    }
+
+    fun singleInt(sql: String, args: Array<String>? = null): Int =
+      db.rawQuery(sql, args).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+
+    val pbByHash = countByHash("SELECT info_hash, COUNT(*) FROM playback_state GROUP BY info_hash")
+    val histByHash = countByHash("SELECT info_hash, COUNT(*) FROM playback_history GROUP BY info_hash")
+    val bmByHash = countByHash("SELECT info_hash, COUNT(*) FROM bookmarks GROUP BY info_hash")
+    val nonScriptRaByHash = countByHash(
+      "SELECT info_hash, COUNT(*) FROM readalong_books WHERE source != ? GROUP BY info_hash",
+      arrayOf(scriptSource),
+    )
+    val scriptRaHashes = HashSet<String>()
+    db.rawQuery("SELECT DISTINCT info_hash FROM readalong_books WHERE source = ?", arrayOf(scriptSource)).use { c ->
+      while (c.moveToNext()) {
+        normalizeBackupInfoHash(c.getString(0))?.let(scriptRaHashes::add)
+      }
+    }
+    val timingsByHash = countByHash("SELECT info_hash, COUNT(*) FROM readalong_timings GROUP BY info_hash")
+    val trackCorrByHash = countByHash(
+      "SELECT info_hash, COUNT(*) FROM readalong_tracks WHERE offset_ms != 0 OR chapter_hint IS NOT NULL GROUP BY info_hash"
+    )
+
+    val perBookStats = LinkedHashMap<String, BackupBookStats>()
+    val books = ArrayList<BackupBookSummary>()
+    db.query("torrents", arrayOf("info_hash", "name"), null, null, null, null, null).use { c ->
+      while (c.moveToNext()) {
+        val hash = normalizeBackupInfoHash(c.getString(0)) ?: continue
+        val rawName = c.getString(1).orEmpty()
+        val cleanTitle = catalogMetadata.book(hash)?.title?.takeIf { it.isNotBlank() }
+          ?: catalogMetadata.title(hash)?.takeIf { it.isNotBlank() }
+          ?: rawName.ifBlank { hash.take(12) }
+        val raBookCount = nonScriptRaByHash[hash] ?: 0
+        val raSyncCount = (timingsByHash[hash] ?: 0) + (trackCorrByHash[hash] ?: 0)
+        val hasScript = hash in scriptRaHashes && raSyncCount > 0
+        val stats = BackupBookStats(
+          progressCount = (pbByHash[hash] ?: 0) + (histByHash[hash] ?: 0),
+          bookmarkCount = bmByHash[hash] ?: 0,
+          readAlongBookCount = raBookCount,
+          readAlongSyncCount = raSyncCount,
+          hasScript = hasScript,
+        )
+        perBookStats[hash] = stats
+        books += BackupBookSummary(
+          infoHash = hash,
+          title = cleanTitle,
+          isDirectHttp = hash.startsWith("http:"),
+          hasReadAlong = raBookCount > 0,
+          hasScript = hasScript,
+          stats = stats,
+        )
+      }
+    }
+    books.sortBy { it.title.lowercase(Locale.ROOT) }
+
+    val counts = LinkedHashMap<BackupSection, Int>()
+    counts[BackupSection.LIBRARY] = books.size
+    counts[BackupSection.PROGRESS] = singleInt("SELECT COUNT(*) FROM playback_state") +
+      singleInt("SELECT COUNT(*) FROM playback_history")
+    counts[BackupSection.BOOKMARKS] = singleInt("SELECT COUNT(*) FROM bookmarks")
+    counts[BackupSection.WISHLIST] = singleInt("SELECT COUNT(*) FROM wishlist_books")
+    counts[BackupSection.SEARCHES] = singleInt("SELECT COUNT(*) FROM recent_searches")
+    counts[BackupSection.READ_ALONG_BOOKS] = singleInt(
+      "SELECT COUNT(*) FROM readalong_books WHERE source != ?",
+      arrayOf(scriptSource),
+    )
+    counts[BackupSection.READ_ALONG_SYNC] = singleInt("SELECT COUNT(*) FROM readalong_timings") +
+      singleInt("SELECT COUNT(*) FROM readalong_tracks WHERE offset_ms != 0 OR chapter_hint IS NOT NULL")
+    counts[BackupSection.PREFERENCES] = 1
+    return BackupExportPreview(books = books, counts = counts, perBookStats = perBookStats)
   }
 
   private fun readSnapshot(): BackupSnapshot {
@@ -439,8 +572,9 @@ class AndroidBackupAccess(
     )
   }
 
-  private fun applyMergeTransaction(plan: BackupMergePlan) {
+  private fun applyMergeTransaction(plan: BackupMergePlan): List<String> {
     val db = database.writableDatabase
+    val orphanedBookIds = ArrayList<String>()
     db.beginTransaction()
     try {
       plan.torrentsToUpsert.forEach { t ->
@@ -478,15 +612,25 @@ class AndroidBackupAccess(
         }, SQLiteDatabase.CONFLICT_REPLACE)
       }
 
+      // Upsert playback_history per (info_hash, file_index) — never create duplicate chapter rows.
       plan.historyToInsert.forEach { h ->
-        db.insert("playback_history", null, ContentValues().apply {
+        val cv = ContentValues().apply {
           put("info_hash", h.infoHash)
           put("file_index", h.fileIndex)
           put("file_name", h.fileName)
           put("position_ms", h.positionMs)
           put("duration_ms", h.durationMs)
           put("played_at", h.playedAt)
-        })
+        }
+        val updated = db.update(
+          "playback_history",
+          cv,
+          "info_hash = ? AND file_index = ?",
+          arrayOf(h.infoHash, h.fileIndex.toString()),
+        )
+        if (updated == 0) {
+          db.insert("playback_history", null, cv)
+        }
       }
 
       plan.bookmarksToInsert.forEach { b ->
@@ -600,15 +744,31 @@ class AndroidBackupAccess(
         }, SQLiteDatabase.CONFLICT_IGNORE)
       }
 
+      if (plan.pruneOrphanedReadAlong) {
+        db.rawQuery("SELECT id FROM readalong_books WHERE id NOT IN (SELECT DISTINCT book_id FROM readalong_tracks)", null).use { c ->
+          while (c.moveToNext()) {
+            c.getString(0)?.let(orphanedBookIds::add)
+          }
+        }
+        db.execSQL("DELETE FROM readalong_images WHERE book_id NOT IN (SELECT DISTINCT book_id FROM readalong_tracks)")
+        db.execSQL("DELETE FROM readalong_chapters WHERE book_id NOT IN (SELECT DISTINCT book_id FROM readalong_tracks)")
+        db.execSQL("DELETE FROM readalong_books WHERE id NOT IN (SELECT DISTINCT book_id FROM readalong_tracks)")
+      }
+
       db.setTransactionSuccessful()
     } finally {
       db.endTransaction()
     }
+    return orphanedBookIds
   }
 
   private fun promoteStagedImages(promotions: List<BackupImagePromotion>) {
+    val promotedDestinations = HashSet<String>()
     promotions.forEach { p ->
       runCatching {
+        val destKey = p.destinationFile.canonicalPath
+        if (!promotedDestinations.add(destKey)) return@forEach
+        if (!p.stagedFile.isFile) return@forEach
         p.destinationFile.parentFile?.mkdirs()
         if (p.destinationFile.exists()) p.destinationFile.delete()
         if (!p.stagedFile.renameTo(p.destinationFile)) {
