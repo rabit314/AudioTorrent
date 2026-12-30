@@ -6,9 +6,13 @@ import com.example.audiotorrent.data.BookCatalogMetadata
 import com.example.audiotorrent.data.BookmarkEntry
 import com.example.audiotorrent.data.TorrentDatabase
 import com.example.audiotorrent.data.TorrentUi
-import com.example.audiotorrent.data.sortedByOrder
 import com.example.audiotorrent.data.lyrics.DesktopReadAlongRepository
 import com.example.audiotorrent.data.lyrics.DesktopTrackSnapshot
+import com.example.audiotorrent.data.lyrics.ReadAlongTimeline
+import com.example.audiotorrent.data.lyrics.SyncTarget
+import com.example.audiotorrent.data.lyrics.TimedLine
+import com.example.audiotorrent.data.sortedByOrder
+import com.example.audiotorrent.desktop.PortableJsonPrefs
 import com.example.audiotorrent.direct.DirectAudioEngine
 import com.example.audiotorrent.stream.StreamServer
 import com.example.audiotorrent.torrent.TorrentEngine
@@ -23,7 +27,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+
+/** Isolated 350 ms playback progress state so ticking never recomposes full screens. */
+data class DesktopPlaybackProgress(
+  val positionMs: Long = 0L,
+  val durationMs: Long = 0L,
+) {
+  val fraction: Float
+    get() = if (durationMs <= 0L) 0f else (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+  val remainingMs: Long
+    get() = (durationMs - positionMs).coerceAtLeast(0L)
+}
 
 data class PlaybackUi(
   val infoHash: String? = null,
@@ -31,14 +45,15 @@ data class PlaybackUi(
   val bookTitle: String = "",
   val chapterTitle: String = "",
   val coverUrl: String? = null,
-  val positionMs: Long = 0L,
-  val durationMs: Long = 0L,
   val isPlaying: Boolean = false,
   val isBuffering: Boolean = false,
   val hasMedia: Boolean = false,
   val hasPrevious: Boolean = false,
   val hasNext: Boolean = false,
+  val currentQueueIndex: Int = -1,
   val speed: Float = 1.0f,
+  val volume: Int = 100,
+  val isMuted: Boolean = false,
   val isVoiceBoost: Boolean = false,
   val error: String? = null,
   val queue: List<AudioFile> = emptyList(),
@@ -53,11 +68,27 @@ class DesktopPlaybackController(
   private val streamServer: StreamServer,
   val readAlong: DesktopReadAlongRepository,
   private val libraryProvider: () -> List<TorrentUi>,
+  private val audioPrefs: PortableJsonPrefs = PortableJsonPrefs("desktop_audio"),
 ) : AutoCloseable {
   private val mpv = MpvAudioPlayer()
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private val mutable = MutableStateFlow(PlaybackUi(error = mpv.errorMessage))
+
+  private val initialVolume = audioPrefs.getInt("volume", 100).coerceIn(0, 150)
+  private val initialMuted = audioPrefs.getBoolean("muted", false)
+  private val initialBoost = audioPrefs.getBoolean("voice_boost", false)
+
+  private val mutable = MutableStateFlow(
+    PlaybackUi(
+      volume = initialVolume,
+      isMuted = initialMuted,
+      isVoiceBoost = initialBoost,
+      error = mpv.errorMessage,
+    )
+  )
   val state: StateFlow<PlaybackUi> = mutable.asStateFlow()
+
+  private val _progress = MutableStateFlow(DesktopPlaybackProgress())
+  val progress: StateFlow<DesktopPlaybackProgress> = _progress.asStateFlow()
 
   private val _historyRevision = MutableStateFlow(0L)
   val historyRevision: StateFlow<Long> = _historyRevision.asStateFlow()
@@ -68,18 +99,25 @@ class DesktopPlaybackController(
   private var pausedAtMillis: Long = 0L
   private var lastSaveAtMillis: Long = 0L
   private var autoAdvanceHandled = false
+  @Volatile private var pendingResumeTargetMs: Long = 0L
 
   fun notifyHistoryChanged() {
     _historyRevision.value = _historyRevision.value + 1L
   }
 
+  fun isLoadedInPlayer(infoHash: String, fileIndex: Int): Boolean {
+    val cur = mutable.value
+    return cur.hasMedia && cur.infoHash == infoHash && cur.fileIndex == fileIndex
+  }
+
   fun onFileMarkedUnplayed(infoHash: String, fileIndex: Int) {
     val cur = mutable.value
     if (cur.infoHash == infoHash && cur.fileIndex == fileIndex) {
+      pendingResumeTargetMs = 0L
       if (!cur.isPlaying && mpv.available) {
         runCatching { mpv.seekMs(0L) }
       }
-      mutable.update { it.copy(positionMs = 0L) }
+      _progress.update { it.copy(positionMs = 0L) }
     }
   }
 
@@ -90,6 +128,7 @@ class DesktopPlaybackController(
     mutable.update {
       it.copy(
         queue = orderedQueue,
+        currentQueueIndex = qIdx,
         hasPrevious = qIdx > 0,
         hasNext = qIdx >= 0 && qIdx < orderedQueue.lastIndex,
       )
@@ -121,6 +160,11 @@ class DesktopPlaybackController(
   }
 
   init {
+    if (mpv.available) {
+      mpv.setVolume(initialVolume)
+      mpv.setMute(initialMuted)
+      mpv.setVoiceBoost(initialBoost)
+    }
     scope.launch {
       while (isActive) {
         delay(350)
@@ -155,12 +199,25 @@ class DesktopPlaybackController(
       val qIdx = queue.indexOfFirst { it.index == fileIndex }
       val bookmarks = database.getBookmarks(infoHash)
 
+      pendingResumeTargetMs = resumeMs
+      _progress.value = DesktopPlaybackProgress(positionMs = resumeMs, durationMs = savedDur)
       mutable.update {
         it.copy(
-          infoHash = infoHash, fileIndex = fileIndex, bookTitle = bookTitle, chapterTitle = chapterTitle,
-          coverUrl = coverUrl, positionMs = resumeMs, durationMs = savedDur, isBuffering = true,
-          hasMedia = true, hasPrevious = qIdx > 0, hasNext = qIdx >= 0 && qIdx < queue.lastIndex,
-          speed = speed, error = null, queue = queue, bookmarks = bookmarks,
+          infoHash = infoHash,
+          fileIndex = fileIndex,
+          bookTitle = bookTitle,
+          chapterTitle = chapterTitle,
+          coverUrl = coverUrl,
+          isBuffering = true,
+          isPlaying = !startPaused,
+          hasMedia = true,
+          currentQueueIndex = qIdx,
+          hasPrevious = qIdx > 0,
+          hasNext = qIdx >= 0 && qIdx < queue.lastIndex,
+          speed = speed,
+          error = null,
+          queue = queue,
+          bookmarks = bookmarks,
         )
       }
 
@@ -181,8 +238,11 @@ class DesktopPlaybackController(
         currentSourceUrlOrPath = source
         autoAdvanceHandled = false
         pausedAtMillis = 0L
+        val cur = mutable.value
         mpv.setSpeed(speed)
-        mpv.setVoiceBoost(mutable.value.isVoiceBoost)
+        mpv.setVolume(cur.volume)
+        mpv.setMute(cur.isMuted)
+        mpv.setVoiceBoost(cur.isVoiceBoost)
         mpv.load(source, startPositionMs = resumeMs, startPaused = startPaused, headers = headers)
         readAlong.onTrackChanged(
           DesktopTrackSnapshot(infoHash, fileIndex, chapterTitle, source, resumeMs, savedDur, !startPaused, speed, queue)
@@ -194,40 +254,74 @@ class DesktopPlaybackController(
     }
   }
 
+  fun jumpToQueueIndex(index: Int) {
+    val cur = mutable.value
+    val hash = cur.infoHash ?: return
+    val target = cur.queue.getOrNull(index) ?: return
+    requestPlayback(hash, target.index, queueOverride = cur.queue, startPaused = false)
+  }
+
   fun togglePlayPause() {
     val cur = mutable.value
     if (!cur.hasMedia) return
+    val pos = _progress.value.positionMs
     if (cur.isPlaying) {
       mpv.pause()
       pausedAtMillis = System.currentTimeMillis()
+      mutable.update { it.copy(isPlaying = false) }
       persistProgress(force = true)
     } else {
-      // Smart auto-rewind after long pauses (> 60 s)
-      if (pausedAtMillis > 0L && System.currentTimeMillis() - pausedAtMillis > 60_000L && cur.positionMs > 10_000L) {
-        val rewound = (cur.positionMs - 7_000L).coerceAtLeast(0L)
+      if (pausedAtMillis > 0L && System.currentTimeMillis() - pausedAtMillis > 60_000L && pos > 10_000L) {
+        val rewound = (pos - 7_000L).coerceAtLeast(0L)
         mpv.seekMs(rewound)
+        _progress.update { it.copy(positionMs = rewound) }
       }
       pausedAtMillis = 0L
       mpv.play()
+      mutable.update { it.copy(isPlaying = true) }
     }
   }
 
   fun seekTo(positionMs: Long) {
     if (!mutable.value.hasMedia) return
-    val clamped = positionMs.coerceIn(0L, mutable.value.durationMs.coerceAtLeast(positionMs))
+    val dur = _progress.value.durationMs
+    val clamped = positionMs.coerceIn(0L, dur.coerceAtLeast(positionMs))
+    pendingResumeTargetMs = 0L
     mpv.seekMs(clamped)
-    mutable.update { it.copy(positionMs = clamped) }
+    _progress.update { it.copy(positionMs = clamped) }
+    val cur = mutable.value
+    val hash = cur.infoHash
+    if (hash != null && currentSourceUrlOrPath.isNotBlank()) {
+      readAlong.onTrackChanged(
+        DesktopTrackSnapshot(hash, cur.fileIndex, cur.chapterTitle, currentSourceUrlOrPath, clamped, dur, cur.isPlaying, cur.speed, cur.queue)
+      )
+    }
     persistProgress(force = true)
   }
 
+  fun seekToLine(line: TimedLine) {
+    val offsetMs = readAlong.state.value.offsetMs
+    seekTo(ReadAlongTimeline.seekPosition(line, offsetMs))
+  }
+
+  fun syncReadAlongNow(target: SyncTarget) {
+    val cur = mutable.value
+    if (!cur.hasMedia || cur.infoHash != target.track.infoHash || cur.fileIndex != target.track.fileIndex) {
+      readAlong.correctionUnavailable("Start or prepare the audio before correcting sync.")
+      return
+    }
+    val prog = _progress.value
+    readAlong.applySyncNow(target, prog.positionMs, prog.durationMs)
+  }
+
   fun skipBy(deltaMs: Long) {
-    seekTo(mutable.value.positionMs + deltaMs)
+    seekTo(_progress.value.positionMs + deltaMs)
   }
 
   fun previous() {
     val cur = mutable.value
     if (!cur.hasMedia) return
-    if (cur.positionMs > 3_500L) {
+    if (_progress.value.positionMs > 3_500L) {
       seekTo(0L)
       return
     }
@@ -246,15 +340,39 @@ class DesktopPlaybackController(
   }
 
   fun setSpeed(speed: Float) {
-    val clamped = speed.coerceIn(0.5f, 3.0f)
+    val clamped = ((speed.coerceIn(0.5f, 3.0f) * 20f).toInt() / 20f).coerceIn(0.5f, 3.0f)
     mpv.setSpeed(clamped)
     mutable.value.infoHash?.let { catalogMetadata.saveSpeed(it, clamped) }
     mutable.update { it.copy(speed = clamped) }
   }
 
+  fun setVolume(volumePercent: Int) {
+    val clamped = volumePercent.coerceIn(0, 150)
+    val unmute = clamped > 0 && mutable.value.isMuted
+    mpv.setVolume(clamped)
+    if (unmute) mpv.setMute(false)
+    audioPrefs.edit {
+      putInt("volume", clamped)
+      if (unmute) putBoolean("muted", false)
+    }
+    mutable.update { it.copy(volume = clamped, isMuted = if (unmute) false else it.isMuted) }
+  }
+
+  fun adjustVolume(deltaPercent: Int) {
+    setVolume(mutable.value.volume + deltaPercent)
+  }
+
+  fun toggleMute() {
+    val next = !mutable.value.isMuted
+    mpv.setMute(next)
+    audioPrefs.edit { putBoolean("muted", next) }
+    mutable.update { it.copy(isMuted = next) }
+  }
+
   fun toggleVoiceBoost() {
     val next = !mutable.value.isVoiceBoost
     mpv.setVoiceBoost(next)
+    audioPrefs.edit { putBoolean("voice_boost", next) }
     mutable.update { it.copy(isVoiceBoost = next) }
   }
 
@@ -265,7 +383,7 @@ class DesktopPlaybackController(
       infoHash = hash,
       fileIndex = cur.fileIndex,
       chapterTitle = cur.chapterTitle,
-      positionMs = cur.positionMs,
+      positionMs = _progress.value.positionMs,
       note = note?.trim()?.takeIf { it.isNotEmpty() },
     )
     scope.launch {
@@ -283,16 +401,26 @@ class DesktopPlaybackController(
   }
 
   fun jumpToBookmark(bm: BookmarkEntry) {
-    requestPlayback(bm.infoHash, bm.fileIndex, startPositionMs = bm.positionMs)
+    if (isLoadedInPlayer(bm.infoHash, bm.fileIndex)) {
+      seekTo(bm.positionMs)
+    } else {
+      requestPlayback(bm.infoHash, bm.fileIndex, startPositionMs = bm.positionMs)
+    }
   }
 
   fun stopIfMatching(infoHash: String, fileIndices: Set<Int>? = null) {
     val cur = mutable.value
     if (cur.infoHash == infoHash && (fileIndices == null || cur.fileIndex in fileIndices)) {
       persistProgress(force = true)
+      pendingResumeTargetMs = 0L
       mpv.stop()
       currentSourceUrlOrPath = ""
-      mutable.value = PlaybackUi(isVoiceBoost = cur.isVoiceBoost)
+      _progress.value = DesktopPlaybackProgress()
+      mutable.value = PlaybackUi(
+        volume = cur.volume,
+        isMuted = cur.isMuted,
+        isVoiceBoost = cur.isVoiceBoost,
+      )
       if (fileIndices == null) readAlong.clearBook(infoHash)
     }
   }
@@ -302,16 +430,27 @@ class DesktopPlaybackController(
     if (!cur.hasMedia || !mpv.available) return
     val snap = mpv.snapshot()
     if (!snap.hasMedia && !cur.isBuffering) return
-    val dur = if (snap.durationMs > 0L) snap.durationMs else cur.durationMs
-    val pos = if (snap.positionMs > 0L || !cur.isBuffering) snap.positionMs else cur.positionMs
-    mutable.update {
-      it.copy(
-        positionMs = pos,
-        durationMs = dur,
-        isPlaying = snap.isPlaying,
-        isBuffering = snap.isBuffering,
-      )
+    val prevProg = _progress.value
+    val dur = if (snap.durationMs > 0L) snap.durationMs else prevProg.durationMs
+    val pos = when {
+      pendingResumeTargetMs > 0L && snap.positionMs <= 0L -> prevProg.positionMs
+      snap.positionMs > 0L -> {
+        pendingResumeTargetMs = 0L
+        snap.positionMs
+      }
+      !cur.isBuffering -> snap.positionMs
+      else -> prevProg.positionMs
     }
+
+    // Update isolated progress StateFlow only when values actually moved.
+    if (pos != prevProg.positionMs || dur != prevProg.durationMs) {
+      _progress.value = DesktopPlaybackProgress(positionMs = pos, durationMs = dur)
+    }
+    // Update metadata StateFlow ONLY when playing/buffering status actually changes.
+    if (snap.isPlaying != cur.isPlaying || snap.isBuffering != cur.isBuffering) {
+      mutable.update { it.copy(isPlaying = snap.isPlaying, isBuffering = snap.isBuffering) }
+    }
+
     val hash = cur.infoHash
     if (hash != null && currentSourceUrlOrPath.isNotBlank()) {
       readAlong.onTrackChanged(
@@ -341,8 +480,9 @@ class DesktopPlaybackController(
     val now = System.currentTimeMillis()
     if (!force && now - lastSaveAtMillis < 8_000L) return
     lastSaveAtMillis = now
-    database.savePlaybackPosition(hash, cur.fileIndex, cur.positionMs, cur.durationMs)
-    database.recordPlaybackHistory(hash, cur.fileIndex, cur.chapterTitle, cur.positionMs, cur.durationMs)
+    val prog = _progress.value
+    database.savePlaybackPosition(hash, cur.fileIndex, prog.positionMs, prog.durationMs)
+    database.recordPlaybackHistory(hash, cur.fileIndex, cur.chapterTitle, prog.positionMs, prog.durationMs)
     onPlaybackProgressPersisted?.invoke(hash)
     notifyHistoryChanged()
   }

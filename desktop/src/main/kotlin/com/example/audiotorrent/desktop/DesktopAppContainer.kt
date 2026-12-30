@@ -6,11 +6,12 @@ import com.example.audiotorrent.data.PreviewFile
 import com.example.audiotorrent.data.TorrentDatabase
 import com.example.audiotorrent.data.TorrentPreview
 import com.example.audiotorrent.data.TorrentUi
-import com.example.audiotorrent.data.sortLibraryBooks
+import com.example.audiotorrent.data.WishlistBook
 import com.example.audiotorrent.data.audiobookbay.AudioBookBayClient
 import com.example.audiotorrent.data.audiobookbay.AudioBookDetail
 import com.example.audiotorrent.data.audiobookbay.AudioBookSource
 import com.example.audiotorrent.data.backup.DesktopBackupAccess
+import com.example.audiotorrent.data.catalog.AudioCatalogSearch
 import com.example.audiotorrent.data.catalog.AudiobookCatalog
 import com.example.audiotorrent.data.catalog.HdAudiobooksClient
 import com.example.audiotorrent.data.catalog.HomeDiscoveryFeed
@@ -18,6 +19,7 @@ import com.example.audiotorrent.data.catalog.LibriVoxClient
 import com.example.audiotorrent.data.lyrics.DesktopReadAlongRepository
 import com.example.audiotorrent.data.lyrics.ReaderPreferences
 import com.example.audiotorrent.data.lyrics.SpeechModelManager
+import com.example.audiotorrent.data.sortLibraryBooks
 import com.example.audiotorrent.direct.DirectAudioEngine
 import com.example.audiotorrent.playback.DesktopPlaybackController
 import com.example.audiotorrent.stream.StreamServer
@@ -30,6 +32,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -53,9 +56,27 @@ class DesktopAppContainer : AutoCloseable {
   val hdaudiobooks = HdAudiobooksClient()
   val catalog = AudiobookCatalog(audiobookbay, librivox, hdaudiobooks)
 
-  private val bookSortTimestamps = MutableStateFlow<Map<String, BookSortTimestamps>>(emptyMap())
+  /** Shared concurrent multi-source search engine (matches Android's AudiobookSearchScreen). */
+  val catalogSearch = AudioCatalogSearch(
+    scope = scope,
+    loader = { source, query, page -> catalog.page(source, query, page) },
+  )
 
-  val readAlong = DesktopReadAlongRepository(database, catalogMetadata, preferences, models)
+  private val bookSortTimestamps = MutableStateFlow<Map<String, BookSortTimestamps>>(emptyMap())
+  private val _wishlist = MutableStateFlow<List<WishlistBook>>(emptyList())
+  val wishlist: StateFlow<List<WishlistBook>> = _wishlist.asStateFlow()
+
+  val readAlong = DesktopReadAlongRepository(
+    database = database,
+    catalogMetadata = catalogMetadata,
+    preferences = preferences,
+    models = models,
+    localFileResolver = { hash, idx ->
+      if (hash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) null
+      else torrentEngine.localFileIfComplete(hash, idx)
+    },
+  )
+
   val playback = DesktopPlaybackController(
     database = database,
     catalogMetadata = catalogMetadata,
@@ -78,6 +99,26 @@ class DesktopAppContainer : AutoCloseable {
   fun refreshBookSortTimestamps() {
     scope.launch {
       bookSortTimestamps.value = database.getBookSortTimestamps()
+    }
+  }
+
+  fun refreshWishlist() {
+    scope.launch {
+      _wishlist.value = database.getWishlist()
+    }
+  }
+
+  fun addToWishlist(book: WishlistBook) {
+    scope.launch {
+      database.addToWishlist(book)
+      _wishlist.value = database.getWishlist()
+    }
+  }
+
+  fun removeFromWishlist(infoHash: String) {
+    scope.launch {
+      database.removeFromWishlist(infoHash)
+      _wishlist.value = database.getWishlist()
     }
   }
 
@@ -111,11 +152,13 @@ class DesktopAppContainer : AutoCloseable {
     torrentEngine.notifyPlaybackStateChanged()
     directEngine.notifyPlaybackStateChanged()
     refreshBookSortTimestamps()
+    refreshWishlist()
     playback.notifyHistoryChanged()
   }
 
   init {
     refreshBookSortTimestamps()
+    refreshWishlist()
     playback.onPlaybackProgressPersisted = { infoHash ->
       if (infoHash.startsWith(TorrentUi.DIRECT_HTTP_PREFIX)) {
         directEngine.notifyPlaybackStateChanged()

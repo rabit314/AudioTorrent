@@ -2,7 +2,11 @@ package com.example.audiotorrent.data.lyrics
 
 import android.util.Log
 import com.example.audiotorrent.desktop.DesktopPaths
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -14,6 +18,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.ServerSocket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -21,7 +26,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Desktop Whisper speech engine powered by bundled `whisper-server.exe` + CPU-variant GGML DLLs.
- * Keeps one warm server process per active model and shuts it down cleanly on model switch or exit.
+ * Keeps one warm server process per active model, automatically restarts & retries once on
+ * socket disconnect or server crash, and supports Android-parity balanced 12.5 s chunking.
  */
 class DesktopWhisperEngine : AutoCloseable {
   private val mutex = Mutex()
@@ -36,14 +42,44 @@ class DesktopWhisperEngine : AutoCloseable {
   @Volatile private var serverPort: Int = 0
   @Volatile private var closed = false
 
-  suspend fun transcribe(model: File, pcm: FloatArray, initialPrompt: String? = null, nThreads: Int = defaultThreads()): List<SpeechWord> =
-    withContext(Dispatchers.IO) {
-      if (pcm.isEmpty() || closed) return@withContext emptyList()
+  /**
+   * Transcribes [pcm] using Android `v0.7.1`'s balanced <=13 s chunking + overlap-anchored
+   * word splicing so 20–24 s windows stay accurate and avoid long-window greedy drops.
+   */
+  suspend fun transcribeBalanced(
+    model: File,
+    pcm: FloatArray,
+    nThreads: Int = defaultThreads(),
+  ): List<SpeechWord> {
+    if (pcm.isEmpty() || closed) return emptyList()
+    val batches = SpeechBatches.planBalanced(pcm.size)
+    if (batches.size <= 1) return transcribe(model, pcm, initialPrompt = null, nThreads = nThreads)
+    val completed = LinkedHashMap<SpeechBatch, List<SpeechWord>>(batches.size)
+    for (batch in batches) {
+      currentCoroutineContext().ensureActive()
+      val slice = pcm.copyOfRange(batch.startSample, batch.endSample)
+      val raw = transcribe(model, slice, initialPrompt = null, nThreads = nThreads)
+      val shifted = raw.map { SpeechWord(it.text, it.startMs + batch.startMs, it.endMs + batch.startMs) }
+      completed[batch] = shifted
+    }
+    return SpeechBatches.merge(completed)
+  }
+
+  suspend fun transcribe(
+    model: File,
+    pcm: FloatArray,
+    initialPrompt: String? = null,
+    nThreads: Int = defaultThreads(),
+  ): List<SpeechWord> = withContext(Dispatchers.IO) {
+    if (pcm.isEmpty() || closed) return@withContext emptyList()
+    val wav = encodeWav16kMono(pcm)
+    var lastError: Throwable? = null
+    for (attempt in 0..1) {
+      currentCoroutineContext().ensureActive()
       val port = mutex.withLock {
         check(!closed) { "Speech engine closed." }
         ensureServer(model, nThreads)
       }
-      val wav = encodeWav16kMono(pcm)
       val body = MultipartBody.Builder()
         .setType(MultipartBody.FORM)
         .addFormDataPart("file", "audio.wav", wav.toRequestBody("audio/wav".toMediaType()))
@@ -56,15 +92,31 @@ class DesktopWhisperEngine : AutoCloseable {
 
       val request = Request.Builder().url("http://127.0.0.1:$port/inference").post(body).build()
       val started = System.nanoTime()
-      val jsonText = http.newCall(request).execute().use { resp ->
-        if (!resp.isSuccessful) error("whisper-server inference failed (HTTP ${resp.code})")
-        resp.body?.string().orEmpty()
+      try {
+        val jsonText = runInterruptible(Dispatchers.IO) {
+          http.newCall(request).execute().use { resp ->
+            if (!resp.isSuccessful) throw IOException("whisper-server inference failed (HTTP ${resp.code})")
+            resp.body?.string().orEmpty()
+          }
+        }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+        val words = parseVerboseJsonWords(jsonText)
+        Log.d(TAG, "whisper-server model=${model.name} samples=${pcm.size} words=${words.size} elapsedMs=$elapsedMs")
+        return@withContext words
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (ioe: IOException) {
+        lastError = ioe
+        if (attempt == 0 && !closed) {
+          Log.w(TAG, "whisper-server connection/HTTP error (${ioe.message}); restarting server and retrying once")
+          mutex.withLock { stopServerLocked() }
+          continue
+        }
+        throw ioe
       }
-      val elapsedMs = (System.nanoTime() - started) / 1_000_000L
-      val words = parseVerboseJsonWords(jsonText)
-      Log.d(TAG, "whisper-server model=${model.name} samples=${pcm.size} words=${words.size} elapsedMs=$elapsedMs")
-      words
     }
+    throw (lastError ?: IllegalStateException("whisper-server inference failed"))
+  }
 
   private fun ensureServer(model: File, nThreads: Int): Int {
     val exe = DesktopPaths.whisperServerExe ?: error("Bundled whisper-server.exe was not found in ${DesktopPaths.whisperDir}.")
@@ -97,7 +149,6 @@ class DesktopWhisperEngine : AutoCloseable {
     loadedModelKey = key
     serverPort = port
 
-    // Drain stdout/stderr asynchronously to prevent pipe deadlocks.
     Thread({
       runCatching {
         proc.inputStream.bufferedReader().forEachLine { line ->
@@ -167,13 +218,13 @@ class DesktopWhisperEngine : AutoCloseable {
       hdr.putInt(36 + dataBytes)
       hdr.put("WAVE".toByteArray(Charsets.US_ASCII))
       hdr.put("fmt ".toByteArray(Charsets.US_ASCII))
-      hdr.putInt(16) // PCM chunk size
-      hdr.putShort(1) // PCM format
-      hdr.putShort(1) // mono
+      hdr.putInt(16)
+      hdr.putShort(1)
+      hdr.putShort(1)
       hdr.putInt(sampleRate)
       hdr.putInt(sampleRate * 2)
-      hdr.putShort(2) // block align
-      hdr.putShort(16) // bits per sample
+      hdr.putShort(2)
+      hdr.putShort(16)
       hdr.put("data".toByteArray(Charsets.US_ASCII))
       hdr.putInt(dataBytes)
       out.write(hdr.array())
@@ -229,7 +280,11 @@ class DesktopWhisperEngine : AutoCloseable {
   }
 }
 
-/** Uses bundled `ffmpeg.exe` to decode any local/HTTP audio window straight into 16 kHz mono float PCM. */
+/**
+ * Cancellation-safe audio window decoder powered by bundled `ffmpeg.exe`.
+ * Decodes local or loopback HTTP audio windows directly to 16 kHz mono float PCM, draining stderr
+ * asynchronously and destroying the child process cleanly if interrupted or cancelled.
+ */
 object FfmpegAudioDecoder {
   fun decodeWindow(sourceUrlOrPath: String, startMs: Long, durationMs: Long): FloatArray {
     val ffmpeg = DesktopPaths.ffmpegExe ?: error("Bundled ffmpeg.exe not found in ${DesktopPaths.binDir}.")
@@ -237,6 +292,7 @@ object FfmpegAudioDecoder {
     val durSec = (durationMs.coerceIn(500L, 45_000L)) / 1000.0
     val cmd = listOf(
       ffmpeg.absolutePath,
+      "-nostdin",
       "-hide_banner", "-loglevel", "error",
       "-ss", String.format(java.util.Locale.US, "%.3f", startSec),
       "-t", String.format(java.util.Locale.US, "%.3f", durSec),
@@ -244,15 +300,31 @@ object FfmpegAudioDecoder {
       "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
     )
     val proc = ProcessBuilder(cmd).redirectError(ProcessBuilder.Redirect.PIPE).start()
-    val pcmBytes = proc.inputStream.use { it.readBytes() }
-    val err = proc.errorStream.bufferedReader().readText()
-    val exit = proc.waitFor()
-    if (exit != 0 || pcmBytes.size < 4) {
-      throw IllegalStateException("Audio decode failed (exit=$exit): ${err.take(200)}")
+    val errBuf = StringBuilder()
+    val errReader = Thread({
+      runCatching {
+        proc.errorStream.bufferedReader().use { br ->
+          val txt = br.readText()
+          synchronized(errBuf) { errBuf.append(txt.take(400)) }
+        }
+      }
+    }, "FfmpegStderrDrain").apply { isDaemon = true; start() }
+
+    try {
+      val pcmBytes = proc.inputStream.use { it.readBytes() }
+      val exit = proc.waitFor()
+      errReader.join(500)
+      if (exit != 0 || pcmBytes.size < 4) {
+        val err = synchronized(errBuf) { errBuf.toString() }
+        throw IllegalStateException("Audio decode failed (exit=$exit): ${err.take(200)}")
+      }
+      val sampleCount = pcmBytes.size / 4
+      val floats = FloatArray(sampleCount)
+      ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(floats)
+      return floats
+    } catch (t: Throwable) {
+      runCatching { proc.destroyForcibly() }
+      throw t
     }
-    val sampleCount = pcmBytes.size / 4
-    val floats = FloatArray(sampleCount)
-    ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(floats)
-    return floats
   }
 }

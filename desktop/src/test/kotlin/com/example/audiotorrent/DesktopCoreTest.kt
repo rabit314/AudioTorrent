@@ -12,9 +12,14 @@ import com.example.audiotorrent.data.TorrentPreview
 import com.example.audiotorrent.data.WishlistBook
 import com.example.audiotorrent.data.lyrics.*
 import com.example.audiotorrent.data.resolveReadAlongAttachScope
+import androidx.compose.ui.graphics.Color
+import com.example.audiotorrent.data.BookCatalogMetadata
 import com.example.audiotorrent.desktop.DesktopPaths
 import com.example.audiotorrent.desktop.DesktopPdfSession
 import com.example.audiotorrent.desktop.DesktopTorrentFileActions
+import com.example.audiotorrent.desktop.DesktopWindowChrome
+import com.example.audiotorrent.desktop.desktopPlayedFilterLabel
+import java.awt.image.BufferedImage
 import com.example.audiotorrent.torrent.TorrentEngine
 import kotlinx.coroutines.runBlocking
 import org.apache.pdfbox.pdmodel.PDDocument
@@ -342,5 +347,119 @@ class DesktopCoreTest {
     assertEquals("English", rbResults.single().language)
     assertEquals("0.9.1", DesktopPaths.APP_VERSION)
     assertEquals(21, DesktopPaths.APP_BUILD)
+  }
+
+  @Test
+  fun desktopStudioChromePreferencesAndReadAlongHelpersWork() {
+    DesktopPaths.initPortableEnvironment()
+
+    // Win32 COLORREF is 0x00BBGGRR
+    val colorRef = DesktopWindowChrome.toWin32ColorRef(Color(red = 0x12 / 255f, green = 0x34 / 255f, blue = 0x56 / 255f))
+    assertEquals(0x00563412, colorRef)
+
+    // Progressive bicubic downscaling respects target dimensions cleanly
+    val largeImg = BufferedImage(2400, 1200, BufferedImage.TYPE_INT_ARGB)
+    val scaled = DesktopWindowChrome.downscaleHighQuality(largeImg, targetWidth = 600, targetHeight = 300)
+    assertEquals(600, scaled.width)
+    assertEquals(300, scaled.height)
+
+    // Window bounds clamping enforces minimum size and valid dimensions
+    val clamped = DesktopWindowChrome.clampBounds(
+      widthDp = 400,
+      heightDp = 300,
+      xDp = -500,
+      yDp = -200,
+      screenWidthDp = 1536,
+      screenHeightDp = 824,
+    )
+    assertEquals(DesktopWindowChrome.MIN_WIDTH_DP, clamped.widthDp)
+    assertEquals(DesktopWindowChrome.MIN_HEIGHT_DP, clamped.heightDp)
+    assertTrue((clamped.xDp ?: -999) >= -40)
+    assertTrue((clamped.yDp ?: -999) >= 0)
+
+    // Reader preferences persist playerMode and columnWidth
+    val prefs = ReaderPreferences()
+    val prevMode = prefs.playerMode.value
+    val prevWidth = prefs.columnWidth.value
+    try {
+      prefs.setPlayerMode(DesktopPlayerMode.FOCUS_READER)
+      prefs.setColumnWidth(ReaderColumnWidth.NARROW)
+      val reloaded = ReaderPreferences()
+      assertEquals(DesktopPlayerMode.FOCUS_READER, reloaded.playerMode.value)
+      assertEquals(ReaderColumnWidth.NARROW, reloaded.columnWidth.value)
+    } finally {
+      prefs.setPlayerMode(prevMode)
+      prefs.setColumnWidth(prevWidth)
+    }
+
+    // Truthful played filter labels (matching Android TorrentScreen.filePlayedFilterLabel)
+    assertEquals("Started (3)", desktopPlayedFilterLabel(playedCount = 0, touchedCount = 3))
+    assertEquals("Active (5)", desktopPlayedFilterLabel(playedCount = 2, touchedCount = 5))
+    assertEquals("Played (5)", desktopPlayedFilterLabel(playedCount = 5, touchedCount = 5))
+  }
+
+  @Test
+  fun readAlongRepositorySearchChapterLookupAndCorrectionWorkflowWork() = runBlocking {
+    DesktopPaths.initPortableEnvironment()
+    val dbFile = File(temp.root, "ra_studio.db")
+    val imgDir = File(temp.root, "ra_imgs")
+    TorrentDatabase(dbFile, imgDir).use { db ->
+      db.saveTorrent(SavedTorrent("h_ra", "Helsreach", 1000L, null, null, null))
+      val store = ReadAlongStore(db)
+      val prefs = ReaderPreferences()
+      val repo = DesktopReadAlongRepository(db, BookCatalogMetadata(), prefs)
+      val track = ReadAlongTrack("h_ra", 0)
+      val book = EpubBook(
+        title = "Helsreach",
+        author = "Aaron Dembski-Bowden",
+        chapters = listOf(
+          EpubChapter(1, "c1", "c1.xhtml", "Chapter I", "I will die on this world. The hive burns around us.", 11),
+          EpubChapter(2, "c2", "c2.xhtml", "Chapter II", "Grimaldus raised his crozius. The Templars stood firm.", 9),
+        ),
+      )
+      val stored = StoredReadAlongBook("h_ra:test1", book, "helsreach.epub")
+      store.attach(track, stored, setOf(0))
+
+      repo.onTrackChanged(
+        DesktopTrackSnapshot(
+          infoHash = "h_ra",
+          fileIndex = 0,
+          title = "Helsreach",
+          audioSourceUrlOrPath = "",
+          positionMs = 45_000L,
+          durationMs = 120_000L,
+          isPlaying = false,
+          speed = 1f,
+          files = listOf(AudioFile(0, "Helsreach.m4b", "Helsreach.m4b", 1000L, 1000L, isAudio = true)),
+        )
+      )
+      // Wait briefly for async loadTrack coroutine to populate lines & paragraphs
+      var attempts = 0
+      while (repo.state.value.paragraphs.isEmpty() && attempts < 40) {
+        kotlinx.coroutines.delay(25)
+        attempts++
+      }
+      val state = repo.state.value
+      assertTrue("Expected paragraphs loaded, phase=${state.phase}", state.paragraphs.isNotEmpty())
+      val initialParagraphs = state.paragraphs
+      val hits = repo.searchInBook("Grimaldus")
+      assertEquals(1, hits.size)
+      assertEquals(2, hits.first().chapterIndex)
+
+      val ch2First = repo.firstSentenceIdForChapter(2)
+      assertNotNull(ch2First)
+
+      // Begin correction -> select target sentence -> cancel cleans up state
+      repo.beginCorrection()
+      assertTrue(repo.state.value.correction.isEditing)
+      repo.selectCorrectionSentence(ch2First!!)
+      assertEquals(ch2First, repo.state.value.correction.target?.sentenceId)
+      repo.cancelCorrection()
+      assertFalse(repo.state.value.correction.isEditing)
+      // Cached paragraphs remain identical reference across state updates
+      assertSame(initialParagraphs, repo.state.value.paragraphs)
+
+      repo.close()
+    }
   }
 }

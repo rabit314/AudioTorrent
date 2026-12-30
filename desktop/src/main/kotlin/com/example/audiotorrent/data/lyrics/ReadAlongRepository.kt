@@ -26,6 +26,15 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
+data class ReaderSearchHit(
+  val sentenceId: Long,
+  val chapterIndex: Int,
+  val chapterTitle: String,
+  val text: String,
+  val startTimeMs: Long,
+  val isTimed: Boolean,
+)
+
 data class DesktopTrackSnapshot(
   val infoHash: String,
   val fileIndex: Int,
@@ -39,11 +48,15 @@ data class DesktopTrackSnapshot(
 )
 
 /**
- * Full v0.8.0 Read-Along & Whisper Script repository for Windows Desktop.
- * Supports explicit lookup across Randombook -> LibGen -> Z-Library -> WeLib -> Project Gutenberg,
- * local & bundled-torrent EPUB/PDF/FB2/TXT/LRC/SRT import (with embedded images),
- * pre-bundled Whisper models, hysteresis lookahead, load-time corrupted-timing self-healing,
- * multi-window passage re-sync, cross-window word stitching, and TXT/SRT export.
+ * Full Android-parity Read-Along & Whisper Script repository for Windows Desktop.
+ *
+ * Key guarantees:
+ * - Caches immutable [ReaderParagraph] lists on EPUB/PDF/FB2/TXT load so background sync windows
+ *   never replace `state.paragraphs` and never cancel active Follow-Narration scrolling.
+ * - Uses balanced 12.5 s Whisper halves + overlap-anchored splicing (`SpeechBatches`) and
+ *   once-per-session empty-window auto-heal (`autoHealEmptyWindowIfNeeded`).
+ * - Supports full Android-parity interactive Correct Sync + Undo, Chapter Hints, Estimated Timing
+ *   fallback, Track Scope editing, Book/Script Navigation & Search, and TXT/SRT export.
  */
 class DesktopReadAlongRepository(
   private val database: TorrentDatabase,
@@ -58,6 +71,7 @@ class DesktopReadAlongRepository(
     randombook = RandombookClient(),
   ),
   private val whisper: DesktopWhisperEngine = DesktopWhisperEngine(),
+  private val localFileResolver: ((String, Int) -> File?)? = null,
 ) : AutoCloseable {
   private val store = ReadAlongStore(database)
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -67,12 +81,15 @@ class DesktopReadAlongRepository(
 
   private var currentBook: StoredReadAlongBook? = null
   private var sentences: List<BookSentence> = emptyList()
+  private var cachedParagraphs: List<ReaderParagraph> = emptyList()
   private var matcher: NarrationMatcher? = null
   private var baseTimings: MutableMap<Long, TimedLine> = HashMap()
   private var chapterHint: Int? = null
+  private var estimatedMode = false
   private var lastTrack: DesktopTrackSnapshot? = null
   private var loadJob: Job? = null
   private var searchJob: Job? = null
+  private var correctionJob: Job? = null
   private var syncLoopJob: Job? = null
   private var activeLookupRequest: BookLookupRequest? = null
   private var activePendingEdition: BookEdition? = null
@@ -81,6 +98,13 @@ class DesktopReadAlongRepository(
   private var lastWindowEndMs = -1L
   private var lastWindowTailWords: List<SpeechWord> = emptyList()
   private val retryReplaceWindowStarts = HashSet<Long>()
+  private val autoRetriedHoleWindows = HashSet<Long>()
+  private var consecutiveDecodeErrors = 0
+  private var correctionEventSeq = 0L
+  private var pendingCorrectionRef: SyncReference? = null
+
+  private data class UndoSnapshot(val offsetMs: Long, val chapterHint: Int?)
+  private var undoSnapshot: UndoSnapshot? = null
 
   @Volatile private var readerVisible = false
 
@@ -92,6 +116,8 @@ class DesktopReadAlongRepository(
     readerVisible = visible
   }
 
+  fun activeSpeechModelTag(): String = models.activeModelTag(preferences.speechModelTier.value)
+
   fun onTrackChanged(snapshot: DesktopTrackSnapshot?) {
     val prev = lastTrack
     lastTrack = snapshot
@@ -99,8 +125,11 @@ class DesktopReadAlongRepository(
       mutable.value = ReadAlongState()
       currentBook = null
       sentences = emptyList()
+      cachedParagraphs = emptyList()
       matcher = null
       baseTimings.clear()
+      estimatedMode = false
+      undoSnapshot = null
       return
     }
     val trackKey = ReadAlongTrack(snapshot.infoHash, snapshot.fileIndex)
@@ -109,6 +138,13 @@ class DesktopReadAlongRepository(
       restingAtHorizon = false
       lastWindowEndMs = -1L
       lastWindowTailWords = emptyList()
+      retryReplaceWindowStarts.clear()
+      autoRetriedHoleWindows.clear()
+      consecutiveDecodeErrors = 0
+      estimatedMode = false
+      undoSnapshot = null
+      pendingCorrectionRef = null
+      correctionJob?.cancel()
       loadTrack(trackKey, snapshot)
     } else {
       updateActiveLine(snapshot.positionMs, snapshot.durationMs)
@@ -120,10 +156,21 @@ class DesktopReadAlongRepository(
     loadJob = scope.launch {
       mutable.update {
         it.copy(
-          track = track, phase = ReadAlongPhase.LOADING, bookId = null, title = null,
-          lines = emptyList(), paragraphs = emptyList(), activeLineIndex = -1,
-          message = "Loading book text…", searching = false, accessUrl = null,
-          syncCoverage = null, preparingAhead = false,
+          track = track,
+          phase = ReadAlongPhase.LOADING,
+          bookId = null,
+          title = null,
+          lines = emptyList(),
+          paragraphs = emptyList(),
+          activeLineIndex = -1,
+          message = "Loading book text…",
+          searching = false,
+          accessUrl = null,
+          accessPrompts = emptyList(),
+          syncCoverage = null,
+          preparingAhead = false,
+          correction = SyncCorrectionState(),
+          canUndoCorrection = false,
         )
       }
       var stored = store.book(track)
@@ -142,6 +189,7 @@ class DesktopReadAlongRepository(
       if (stored == null) {
         currentBook = null
         sentences = emptyList()
+        cachedParagraphs = emptyList()
         matcher = null
         baseTimings.clear()
         mutable.update { st ->
@@ -156,23 +204,70 @@ class DesktopReadAlongRepository(
 
   private fun publishLoadedBook(track: ReadAlongTrack, stored: StoredReadAlongBook, snapshot: DesktopTrackSnapshot) {
     currentBook = stored
-    val loadedSentences = ReadAlongText.sentences(stored.book, stored.id)
-    sentences = loadedSentences
-    matcher = if (stored.source == TextSyncSource.NARRATION && loadedSentences.isNotEmpty()) NarrationMatcher(loadedSentences) else null
+    estimatedMode = false
+    consecutiveDecodeErrors = 0
     val rawTimings = store.timings(track, stored.id)
-    val sanitizedTimings = if (stored.source == TextSyncSource.NARRATION) {
-      sanitizePersistedTimings(track, stored.id, loadedSentences, rawTimings)
-    } else rawTimings
-    baseTimings = sanitizedTimings.associateBy { it.id }.toMutableMap()
     val offset = store.offset(track)
     chapterHint = store.chapterHint(track)
     val windows = store.windows(track, stored.id)
-    val displayLines = buildDisplayLines(stored.source, loadedSentences, baseTimings)
-    val paragraphs = buildParagraphs(stored.source, stored.book.chapters, loadedSentences, displayLines)
+
+    if (stored.source == TextSyncSource.WHISPER_SCRIPT) {
+      val structured = TranscriptAssembler.applyParagraphBreaks(
+        rawTimings.filter { it.text.isNotBlank() && it.isTimed }.sortedBy { it.startTimeMs }
+      )
+      val chapterTitle = stored.book.chapters.firstOrNull()?.title ?: stored.book.title
+      sentences = structured.map { BookSentence(it.id, 1, chapterTitle, it.text, it.isParagraphStart) }
+      matcher = null
+      baseTimings = structured.associateByTo(LinkedHashMap()) { it.id }
+      cachedParagraphs = readerParagraphs(structured, stored.source)
+      val activeIdx = ReadAlongTimeline.activeIndex(structured, snapshot.positionMs, offset, maxStickyGapMs = SCRIPT_STICKY_GAP_MS)
+      val cov = ReadAlongTimeline.computeSyncCoverage(
+        windows = windows,
+        positionMs = snapshot.positionMs,
+        durationMs = snapshot.durationMs,
+        matchedSentences = structured.size,
+        totalBookSentences = structured.size,
+        isSyncingNow = false,
+        syncPausedReason = null,
+        syncSpeedRatio = lastSyncSpeedRatio,
+        playbackSpeed = snapshot.speed,
+      )
+      mutable.value = ReadAlongState(
+        track = track,
+        phase = ReadAlongPhase.READY,
+        bookId = stored.id,
+        title = stored.book.title,
+        isbn = null,
+        chapters = stored.book.chapters,
+        lines = structured,
+        paragraphs = cachedParagraphs,
+        activeLineIndex = activeIdx,
+        offsetMs = offset,
+        source = stored.source,
+        matchedSentences = structured.size,
+        trackIndices = store.associatedTracks(stored.id),
+        syncCoverage = cov,
+        syncProgress = cov.trackTimedRatio.takeIf { it > 0f },
+        transcribingFullTrack = preferences.syncMode.value == SyncMode.FULL_TRACK,
+      )
+      return
+    }
+
+    val loadedSentences = ReadAlongText.sentences(stored.book, stored.id)
+    sentences = loadedSentences
+    matcher = if (stored.source == TextSyncSource.NARRATION && loadedSentences.isNotEmpty()) NarrationMatcher(loadedSentences) else null
+    val sanitizedTimings = if (stored.source == TextSyncSource.NARRATION) {
+      sanitizePersistedTimings(track, stored.id, loadedSentences, rawTimings)
+    } else rawTimings
+    baseTimings = sanitizedTimings.associateByTo(LinkedHashMap()) { it.id }
+    val displayLines = buildDisplayLines(stored.source, loadedSentences, baseTimings, snapshot.durationMs)
+    // Build & cache paragraphs ONCE for non-script books so background sync windows never rebuild them!
+    cachedParagraphs = buildParagraphs(stored.source, stored.book.chapters, loadedSentences, displayLines)
     val matched = baseTimings.size
     val activeIdx = ReadAlongTimeline.activeIndex(displayLines, snapshot.positionMs, offset)
+    val effectiveWindows = store.windows(track, stored.id)
     val coverage = ReadAlongTimeline.computeSyncCoverage(
-      windows = windows,
+      windows = effectiveWindows,
       positionMs = snapshot.positionMs,
       durationMs = snapshot.durationMs,
       matchedSentences = matched,
@@ -191,14 +286,14 @@ class DesktopReadAlongRepository(
       isbn = stored.book.isbn,
       chapters = stored.book.chapters,
       lines = displayLines,
-      paragraphs = paragraphs,
+      paragraphs = cachedParagraphs,
       activeLineIndex = activeIdx,
       offsetMs = offset,
       source = stored.source,
       matchedSentences = matched,
       trackIndices = store.associatedTracks(stored.id),
       syncCoverage = coverage,
-      transcribingFullTrack = preferences.syncMode.value == SyncMode.FULL_TRACK && stored.source == TextSyncSource.WHISPER_SCRIPT,
+      syncProgress = coverage.trackTimedRatio.takeIf { it > 0f },
     )
   }
 
@@ -219,13 +314,35 @@ class DesktopReadAlongRepository(
     source: TextSyncSource,
     bookSentences: List<BookSentence>,
     timings: Map<Long, TimedLine>,
+    durationMs: Long = lastTrack?.durationMs ?: 0L,
   ): List<TimedLine> {
     if (source == TextSyncSource.WHISPER_SCRIPT) {
-      return timings.values.sortedBy { it.startTimeMs }
+      return TranscriptAssembler.applyParagraphBreaks(
+        timings.values.filter { it.text.isNotBlank() && it.isTimed }.sortedBy { it.startTimeMs }
+      )
     }
     if (bookSentences.isEmpty()) return emptyList()
+    if (estimatedMode && durationMs > 0L) {
+      return buildEstimatedDisplayLines(bookSentences, durationMs)
+    }
     val raw = bookSentences.map { s -> s.withTiming(timings[s.id]) }
     return if (source == TextSyncSource.NARRATION) interpolateGaps(raw) else raw
+  }
+
+  private fun buildEstimatedDisplayLines(bookSentences: List<BookSentence>, durationMs: Long): List<TimedLine> {
+    val activeChapter = chapterHint?.let { ch -> bookSentences.filter { it.chapterIndex == ch } }?.takeIf { it.isNotEmpty() }
+      ?: bookSentences
+    val totalWords = activeChapter.sumOf { ReadAlongText.tokens(it.text).size.coerceAtLeast(1) }.coerceAtLeast(1)
+    val timedById = HashMap<Long, TimedLine>(activeChapter.size)
+    var cursor = 0L
+    activeChapter.forEachIndexed { idx, s ->
+      val words = ReadAlongText.tokens(s.text).size.coerceAtLeast(1)
+      val end = if (idx == activeChapter.lastIndex) durationMs
+      else (cursor + (durationMs * words / totalWords)).coerceAtMost(durationMs)
+      timedById[s.id] = TimedLine(s.id, cursor, maxOf(cursor + 100L, end), s.text, s.isParagraphStart)
+      cursor = end
+    }
+    return bookSentences.map { s -> s.withTiming(timedById[s.id]) }
   }
 
   private fun sanitizePersistedTimings(
@@ -291,7 +408,8 @@ class DesktopReadAlongRepository(
   private fun updateActiveLine(positionMs: Long, durationMs: Long) {
     val st = mutable.value
     if (st.lines.isEmpty()) return
-    val idx = ReadAlongTimeline.activeIndex(st.lines, positionMs, st.offsetMs)
+    val stickyGap = if (st.isScriptSource) SCRIPT_STICKY_GAP_MS else Long.MAX_VALUE
+    val idx = ReadAlongTimeline.activeIndex(st.lines, positionMs, st.offsetMs, maxStickyGapMs = stickyGap)
     val windows = st.syncCoverage?.syncedWindowsMs.orEmpty()
     val cov = ReadAlongTimeline.computeSyncCoverage(
       windows = windows,
@@ -308,6 +426,8 @@ class DesktopReadAlongRepository(
       mutable.update { it.copy(activeLineIndex = idx, syncCoverage = cov) }
     }
   }
+
+  // ---------- Book Search & Acquisition ----------
 
   fun searchBooks(query: String, author: String = "", provider: TextProvider = TextProvider.ALL) {
     val snap = lastTrack ?: return
@@ -367,6 +487,17 @@ class DesktopReadAlongRepository(
       } catch (t: Throwable) {
         mutable.update { it.copy(searching = false, lookupMessage = t.message ?: "Book search failed.") }
       }
+    }
+  }
+
+  fun dismissLookupStatus() {
+    mutable.update {
+      it.copy(
+        lookupMessage = null,
+        accessUrl = null,
+        accessPrompts = emptyList(),
+        isDownloadAccess = false,
+      )
     }
   }
 
@@ -462,23 +593,19 @@ class DesktopReadAlongRepository(
     }
   }
 
-  fun importLocalFile(file: File) {
+  fun importLocalFile(file: File, targetTracksOverride: Set<Int>? = null) {
     val snap = lastTrack ?: return
     scope.launch {
       mutable.update { it.copy(phase = ReadAlongPhase.LOADING, message = "Importing ${file.name}…") }
       runCatching {
         val bytes = file.inputStream().use { BookImport.read(it) }
-        importBytes(bytes, file.name, null, snap)
+        importBytes(bytes, file.name, null, snap, targetTracksOverride)
       }.onFailure { t ->
         mutable.update { it.copy(phase = ReadAlongPhase.ERROR, message = t.message ?: "Could not import file.") }
       }
     }
   }
 
-  /**
-   * Attaches a downloaded local ebook/transcript file directly from a torrent to one or more of
-   * that torrent's audio tracks, even if another book (or no book) is currently loaded in the player.
-   */
   suspend fun attachLocalFileToTorrent(
     infoHash: String,
     targetTrackIndices: Set<Int>,
@@ -550,7 +677,13 @@ class DesktopReadAlongRepository(
     }
   }
 
-  private suspend fun importBytes(bytes: ByteArray, fileName: String, mime: String?, snapshot: DesktopTrackSnapshot) = withContext(Dispatchers.IO) {
+  private suspend fun importBytes(
+    bytes: ByteArray,
+    fileName: String,
+    mime: String?,
+    snapshot: DesktopTrackSnapshot,
+    targetTracksOverride: Set<Int>? = null,
+  ) = withContext(Dispatchers.IO) {
     val track = ReadAlongTrack(snapshot.infoHash, snapshot.fileIndex)
     val source = BookImport.source(bytes, fileName, mime)
     val textContent = String(bytes, Charsets.UTF_8)
@@ -567,22 +700,25 @@ class DesktopReadAlongRepository(
       }
       else -> BookImport.book(bytes, fileName)
     }
-    val bookId = ReadAlongText.digest(bytes).take(24)
+    val bookId = "${snapshot.infoHash}:${ReadAlongText.digest(bytes).take(24)}"
     val stored = StoredReadAlongBook(bookId, book, fileName, source)
-    val defaultTracks = ReadAlongText.defaultTracks(snapshot.files, snapshot.fileIndex)
-    store.attach(track, stored, defaultTracks)
+    val targetTracks = (targetTracksOverride?.takeIf { it.isNotEmpty() } ?: ReadAlongText.defaultTracks(snapshot.files, snapshot.fileIndex)) + snapshot.fileIndex
+    store.attach(track, stored, targetTracks)
     if (source == TextSyncSource.LRC || source == TextSyncSource.SRT) {
       val parsed = if (source == TextSyncSource.LRC) LrcParser.parseLrc(textContent) else LrcParser.parseSrt(textContent)
       val sents = ReadAlongText.sentences(book, bookId)
       val mapped = parsed.mapIndexedNotNull { idx, line ->
         sents.getOrNull(idx)?.let { TimedLine(it.id, line.startTimeMs, line.endTimeMs, it.text) }
       }
-      store.saveWindow(track, bookId, 0L, mapped.lastOrNull()?.endTimeMs ?: 1L, mapped, complete = true, persistText = false)
+      targetTracks.forEach { idx ->
+        store.saveWindow(ReadAlongTrack(snapshot.infoHash, idx), bookId, 0L, mapped.lastOrNull()?.endTimeMs ?: 1L, mapped, complete = true, persistText = false)
+      }
     }
     catalogMetadata.setScriptModeEnabled(snapshot.infoHash, false)
     restingAtHorizon = false
     lastWindowEndMs = -1L
     lastWindowTailWords = emptyList()
+    autoRetriedHoleWindows.clear()
     publishLoadedBook(track, stored, snapshot)
   }
 
@@ -608,6 +744,7 @@ class DesktopReadAlongRepository(
     restingAtHorizon = false
     lastWindowEndMs = -1L
     lastWindowTailWords = emptyList()
+    autoRetriedHoleWindows.clear()
     publishLoadedBook(track, stored, snapshot)
   }
 
@@ -615,22 +752,50 @@ class DesktopReadAlongRepository(
     val track = mutable.value.track ?: return
     val bookId = mutable.value.bookId ?: return
     searchJob?.cancel()
+    correctionJob?.cancel()
     activePendingEdition = null
     restingAtHorizon = false
     lastWindowEndMs = -1L
     lastWindowTailWords = emptyList()
+    autoRetriedHoleWindows.clear()
     scope.launch {
       store.clearScriptBook(track, bookId)
       catalogMetadata.setScriptModeEnabled(track.infoHash, false)
       currentBook = null
       sentences = emptyList()
+      cachedParagraphs = emptyList()
       matcher = null
       baseTimings.clear()
+      estimatedMode = false
+      undoSnapshot = null
       mutable.update { ReadAlongState(track = track, phase = ReadAlongPhase.EMPTY) }
     }
   }
 
-  /** Reloads the currently active Read-Along track if an import updated it, without stopping mpv. */
+  fun clearGeneratedScript() = removeBookText()
+
+  fun updateTrackSelection(newIndices: Set<Int>) {
+    val snap = lastTrack ?: return
+    val book = currentBook ?: return
+    val track = mutable.value.track ?: return
+    val merged = newIndices + track.fileIndex
+    scope.launch {
+      val currentIndices = store.associatedTracks(book.id)
+      val toAdd = merged - currentIndices
+      val toRemove = (currentIndices - merged) - track.fileIndex
+      toAdd.forEach { idx -> store.linkTrackToBook(ReadAlongTrack(snap.infoHash, idx), book.id) }
+      toRemove.forEach { idx -> store.clearScriptBook(ReadAlongTrack(snap.infoHash, idx), book.id) }
+      val updated = store.associatedTracks(book.id)
+      mutable.update { it.copy(trackIndices = updated) }
+    }
+  }
+
+  fun setTranscribeFullTrack(enabled: Boolean) {
+    preferences.setSyncMode(if (enabled) SyncMode.FULL_TRACK else SyncMode.BALANCED)
+    restingAtHorizon = false
+    mutable.update { it.copy(transcribingFullTrack = enabled) }
+  }
+
   fun reloadCurrentTrackIfAffected(affectedHashes: Set<String>) {
     val snapshot = lastTrack ?: return
     if (snapshot.infoHash.lowercase() !in affectedHashes && snapshot.infoHash !in affectedHashes) return
@@ -644,15 +809,349 @@ class DesktopReadAlongRepository(
     if (mutable.value.track?.infoHash == infoHash) {
       loadJob?.cancel()
       searchJob?.cancel()
+      correctionJob?.cancel()
       activePendingEdition = null
       restingAtHorizon = false
       lastWindowEndMs = -1L
       lastWindowTailWords = emptyList()
+      autoRetriedHoleWindows.clear()
       currentBook = null
       sentences = emptyList()
+      cachedParagraphs = emptyList()
       matcher = null
       baseTimings.clear()
+      estimatedMode = false
+      undoSnapshot = null
       mutable.value = ReadAlongState()
+    }
+  }
+
+  // ---------- Interactive Correct Sync, Undo, Chapter Hint & Estimated Timing ----------
+
+  fun beginCorrection(sentenceId: Long? = null) {
+    val st = mutable.value
+    if (st.bookId == null) return
+    val target = sentenceId?.let { st.syncTarget(it) }
+    val msg = if (target != null) "Press Sync now when the selected sentence begins."
+    else "Click a sentence, then press Sync now when it begins."
+    mutable.update {
+      it.copy(
+        correction = SyncCorrectionState(
+          phase = SyncCorrectionPhase.SELECTING,
+          target = target,
+          message = msg,
+          event = it.correction.event,
+        )
+      )
+    }
+  }
+
+  fun selectCorrectionSentence(sentenceId: Long) {
+    val st = mutable.value
+    if (!st.correction.isEditing) return
+    val target = st.syncTarget(sentenceId) ?: return
+    mutable.update {
+      it.copy(
+        correction = it.correction.copy(
+          phase = SyncCorrectionPhase.SELECTING,
+          target = target,
+          message = "Press Sync now when this sentence begins.",
+          canRetry = false,
+        )
+      )
+    }
+  }
+
+  fun cancelCorrection() {
+    correctionJob?.cancel()
+    pendingCorrectionRef = null
+    mutable.update { it.copy(correction = SyncCorrectionState(event = it.correction.event)) }
+  }
+
+  fun correctionUnavailable(message: String) {
+    mutable.update {
+      it.copy(
+        correction = it.correction.copy(
+          phase = SyncCorrectionPhase.ERROR,
+          message = message,
+          canRetry = false,
+        )
+      )
+    }
+  }
+
+  fun applySyncNow(target: SyncTarget, positionMs: Long, durationMs: Long) {
+    val st = mutable.value
+    if (!st.accepts(target)) return
+    val book = currentBook ?: return
+    val snap = lastTrack ?: return
+    val line = st.lines.firstOrNull { it.id == target.sentenceId } ?: return
+    val targetIdx = sentences.indexOfFirst { it.id == target.sentenceId }
+    val targetSentence = sentences.getOrNull(targetIdx)
+
+    undoSnapshot = UndoSnapshot(st.offsetMs, chapterHint)
+
+    if (line.isTimed) {
+      val nextOffset = ReadAlongTimeline.calibration(line, positionMs)
+      chapterHint = targetSentence?.chapterIndex ?: chapterHint
+      store.setCorrection(target.track, target.bookId, nextOffset, chapterHint)
+      val nextIdx = ReadAlongTimeline.activeIndex(st.lines, positionMs, nextOffset)
+      mutable.update {
+        it.copy(
+          offsetMs = nextOffset,
+          activeLineIndex = nextIdx,
+          canUndoCorrection = true,
+          correction = SyncCorrectionState(
+            phase = SyncCorrectionPhase.APPLIED,
+            target = target,
+            event = ++correctionEventSeq,
+          ),
+        )
+      }
+      return
+    }
+
+    // Untimed sentence in NARRATION: decode local 30 s window around playhead and match with hint.
+    if (book.source != TextSyncSource.NARRATION || targetIdx < 0 || durationMs <= 0L) {
+      if (targetSentence != null) {
+        chapterHint = targetSentence.chapterIndex
+        store.setCorrection(target.track, target.bookId, st.offsetMs, targetSentence.chapterIndex)
+        restingAtHorizon = false
+      }
+      mutable.update {
+        it.copy(
+          canUndoCorrection = true,
+          correction = SyncCorrectionState(
+            phase = SyncCorrectionPhase.APPLIED,
+            target = target,
+            event = ++correctionEventSeq,
+          ),
+        )
+      }
+      return
+    }
+
+    val ref = SyncReference(target, positionMs, durationMs)
+    pendingCorrectionRef = ref
+    runCorrectionMatch(ref, snap, book, targetIdx, targetSentence)
+  }
+
+  fun retryCorrection() {
+    val ref = pendingCorrectionRef ?: return
+    val snap = lastTrack ?: return
+    val book = currentBook ?: return
+    val targetIdx = sentences.indexOfFirst { it.id == ref.target.sentenceId }
+    val targetSentence = sentences.getOrNull(targetIdx)
+    if (targetIdx < 0) return
+    runCorrectionMatch(ref, snap, book, targetIdx, targetSentence)
+  }
+
+  private fun runCorrectionMatch(
+    ref: SyncReference,
+    snapshot: DesktopTrackSnapshot,
+    book: StoredReadAlongBook,
+    targetIdx: Int,
+    targetSentence: BookSentence?,
+  ) {
+    correctionJob?.cancel()
+    correctionJob = scope.launch {
+      mutable.update {
+        it.copy(
+          correction = SyncCorrectionState(
+            phase = SyncCorrectionPhase.MATCHING,
+            target = ref.target,
+            message = "Matching the selected passage…",
+            event = it.correction.event,
+          )
+        )
+      }
+      try {
+        val modelFile = models.activeFile(preferences.speechModelTier.value)
+        if (!modelFile.isFile) {
+          mutable.update {
+            it.copy(
+              correction = it.correction.copy(
+                phase = SyncCorrectionPhase.ERROR,
+                message = "Speech model missing.",
+                needsModel = true,
+              )
+            )
+          }
+          return@launch
+        }
+        val audioSource = resolveAudioSource(snapshot)
+        val pcm = syncMutex.withLock {
+          runInterruptible(Dispatchers.IO) {
+            FfmpegAudioDecoder.decodeWindow(audioSource, ref.windowStartMs, ref.windowDurationMs)
+          }
+        }
+        val rawWords = whisper.transcribeBalanced(modelFile, pcm, DesktopWhisperEngine.defaultThreads())
+        val shifted = rawWords.map { SpeechWord(it.text, it.startMs + ref.windowStartMs, it.endMs + ref.windowStartMs) }
+        val matched = matcher?.align(shifted, targetIdx).orEmpty()
+        if (matched.isEmpty()) {
+          // Even if acoustic match failed, anchor chapter hint and queue playhead window retry.
+          if (targetSentence != null) {
+            chapterHint = targetSentence.chapterIndex
+            store.setChapterHint(ref.target.track, targetSentence.chapterIndex)
+          }
+          val winStart = (ref.positionMs / 20_000L) * 20_000L
+          store.retryWindow(ref.target.track, book.id, winStart, winStart + 20_000L, clearTimingsInWindow = false)
+          restingAtHorizon = false
+          mutable.update {
+            it.copy(
+              correction = it.correction.copy(
+                phase = SyncCorrectionPhase.ERROR,
+                message = "Could not match speech at that spot. Try another sentence nearby or Retry.",
+                canRetry = true,
+              )
+            )
+          }
+          return@launch
+        }
+        val winStart = (ref.positionMs / 20_000L) * 20_000L
+        val winEnd = minOf(winStart + 20_000L, ref.durationMs)
+        val filtered = filterMonotonic(matched, excludeRange = winStart until winEnd)
+        store.replaceWindowTimings(ref.target.track, book.id, winStart, winEnd, filtered, complete = true, persistText = false)
+        baseTimings.entries.removeAll { (_, l) ->
+          val mid = (l.startTimeMs + l.endTimeMs) / 2L
+          l.startTimeMs in winStart until winEnd || mid in winStart until winEnd
+        }
+        filtered.forEach { baseTimings[it.id] = it }
+        if (targetSentence != null) {
+          chapterHint = targetSentence.chapterIndex
+        }
+        val updatedLines = buildDisplayLines(book.source, sentences, baseTimings, ref.durationMs)
+        val matchedTarget = updatedLines.firstOrNull { it.id == ref.target.sentenceId && it.isTimed }
+        val nextOffset = if (matchedTarget != null) {
+          ReadAlongTimeline.calibration(matchedTarget, ref.positionMs)
+        } else mutable.value.offsetMs
+        store.setCorrection(ref.target.track, book.id, nextOffset, chapterHint)
+        val livePos = lastTrack?.positionMs ?: ref.positionMs
+        val windows = store.windows(ref.target.track, book.id)
+        val cov = ReadAlongTimeline.computeSyncCoverage(
+          windows = windows,
+          positionMs = livePos,
+          durationMs = ref.durationMs,
+          matchedSentences = baseTimings.size,
+          totalBookSentences = sentences.size,
+          isSyncingNow = false,
+          syncPausedReason = null,
+          syncSpeedRatio = lastSyncSpeedRatio,
+          playbackSpeed = lastTrack?.speed ?: 1f,
+        )
+        restingAtHorizon = false
+        mutable.update {
+          it.copy(
+            phase = ReadAlongPhase.READY,
+            lines = updatedLines,
+            offsetMs = nextOffset,
+            activeLineIndex = ReadAlongTimeline.activeIndex(updatedLines, livePos, nextOffset),
+            matchedSentences = baseTimings.size,
+            syncCoverage = cov,
+            canUndoCorrection = true,
+            correction = SyncCorrectionState(
+              phase = SyncCorrectionPhase.APPLIED,
+              target = ref.target,
+              event = ++correctionEventSeq,
+            ),
+          )
+        }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (t: Throwable) {
+        mutable.update {
+          it.copy(
+            correction = it.correction.copy(
+              phase = SyncCorrectionPhase.ERROR,
+              message = t.message ?: "Sync matching failed.",
+              canRetry = true,
+            )
+          )
+        }
+      }
+    }
+  }
+
+  fun undoSyncCorrection() {
+    val snap = undoSnapshot ?: return
+    val track = mutable.value.track ?: return
+    val bookId = mutable.value.bookId ?: return
+    undoSnapshot = null
+    chapterHint = snap.chapterHint
+    store.setCorrection(track, bookId, snap.offsetMs, snap.chapterHint)
+    val pos = lastTrack?.positionMs ?: 0L
+    mutable.update {
+      it.copy(
+        offsetMs = snap.offsetMs,
+        activeLineIndex = ReadAlongTimeline.activeIndex(it.lines, pos, snap.offsetMs),
+        canUndoCorrection = false,
+      )
+    }
+  }
+
+  fun resetSyncCorrection() {
+    val track = mutable.value.track ?: return
+    val bookId = mutable.value.bookId ?: return
+    undoSnapshot = UndoSnapshot(mutable.value.offsetMs, chapterHint)
+    chapterHint = null
+    store.setCorrection(track, bookId, 0L, null)
+    val pos = lastTrack?.positionMs ?: 0L
+    mutable.update {
+      it.copy(
+        offsetMs = 0L,
+        activeLineIndex = ReadAlongTimeline.activeIndex(it.lines, pos, 0L),
+        canUndoCorrection = true,
+      )
+    }
+  }
+
+  fun chooseChapter(chapter: EpubChapter) {
+    val track = mutable.value.track ?: return
+    val book = currentBook ?: return
+    chapterHint = chapter.index
+    store.setChapterHint(track, chapter.index)
+    restingAtHorizon = false
+    if (estimatedMode) {
+      val dur = lastTrack?.durationMs ?: 0L
+      val updatedLines = buildDisplayLines(book.source, sentences, baseTimings, dur)
+      mutable.update {
+        it.copy(
+          lines = updatedLines,
+          activeLineIndex = ReadAlongTimeline.activeIndex(updatedLines, lastTrack?.positionMs ?: 0L, it.offsetMs),
+        )
+      }
+    }
+  }
+
+  fun useEstimatedTiming() {
+    val book = currentBook ?: return
+    val dur = lastTrack?.durationMs ?: 0L
+    if (dur <= 0L) return
+    estimatedMode = true
+    val updatedLines = buildDisplayLines(book.source, sentences, baseTimings, dur)
+    val pos = lastTrack?.positionMs ?: 0L
+    mutable.update {
+      it.copy(
+        source = TextSyncSource.EPUB_PACED,
+        lines = updatedLines,
+        activeLineIndex = ReadAlongTimeline.activeIndex(updatedLines, pos, it.offsetMs),
+      )
+    }
+  }
+
+  fun useNarrationTiming() {
+    val book = currentBook ?: return
+    estimatedMode = false
+    val dur = lastTrack?.durationMs ?: 0L
+    val updatedLines = buildDisplayLines(book.source, sentences, baseTimings, dur)
+    val pos = lastTrack?.positionMs ?: 0L
+    restingAtHorizon = false
+    mutable.update {
+      it.copy(
+        source = book.source,
+        lines = updatedLines,
+        activeLineIndex = ReadAlongTimeline.activeIndex(updatedLines, pos, it.offsetMs),
+      )
     }
   }
 
@@ -661,31 +1160,28 @@ class DesktopReadAlongRepository(
     val bookId = mutable.value.bookId ?: return
     val next = mutable.value.offsetMs + deltaMs
     store.setOffset(track, next, bookId)
-    mutable.update { it.copy(offsetMs = next) }
+    val pos = lastTrack?.positionMs ?: 0L
+    mutable.update {
+      it.copy(
+        offsetMs = next,
+        activeLineIndex = ReadAlongTimeline.activeIndex(it.lines, pos, next),
+      )
+    }
   }
 
+  /** Direct 1-click sync (used by right-click "Sync audio to this sentence"). */
   fun syncHere(sentenceId: Long) {
     val snap = lastTrack ?: return
-    val track = mutable.value.track ?: return
-    val bookId = mutable.value.bookId ?: return
-    val line = mutable.value.lines.firstOrNull { it.id == sentenceId } ?: return
-    val targetSent = sentences.firstOrNull { it.id == sentenceId }
-    if (line.isTimed) {
-      val nextOffset = ReadAlongTimeline.calibration(line, snap.positionMs)
-      store.setCorrection(track, bookId, nextOffset, targetSent?.chapterIndex)
-      chapterHint = targetSent?.chapterIndex
-      mutable.update { it.copy(offsetMs = nextOffset) }
-    } else if (targetSent != null) {
-      chapterHint = targetSent.chapterIndex
-      store.setCorrection(track, bookId, mutable.value.offsetMs, targetSent.chapterIndex)
-      restingAtHorizon = false
-      val windowStart = (snap.positionMs / 20_000L) * 20_000L
-      store.retryWindow(track, bookId, windowStart, windowStart + 20_000L, clearTimingsInWindow = false)
-    }
+    val target = mutable.value.syncTarget(sentenceId) ?: return
+    applySyncNow(target, snap.positionMs, snap.durationMs)
   }
 
   fun onSyncModeChanged() {
     restingAtHorizon = false
+    val full = preferences.syncMode.value == SyncMode.FULL_TRACK
+    if (currentBook?.source == TextSyncSource.WHISPER_SCRIPT) {
+      mutable.update { it.copy(transcribingFullTrack = full) }
+    }
   }
 
   fun retryCurrentPassage() {
@@ -695,6 +1191,7 @@ class DesktopReadAlongRepository(
     if (snap.durationMs <= 0L) return
     val base = (snap.positionMs.coerceAtLeast(0L) / 20_000L) * 20_000L
     val spanEnd = minOf(base + 40_000L, snap.durationMs)
+    consecutiveDecodeErrors = 0
     scope.launch {
       store.retryWindowsRange(
         track = track,
@@ -707,6 +1204,7 @@ class DesktopReadAlongRepository(
         var cursor = base
         while (cursor < spanEnd) {
           retryReplaceWindowStarts += cursor
+          autoRetriedHoleWindows -= cursor
           cursor += 20_000L
         }
       } else {
@@ -718,7 +1216,45 @@ class DesktopReadAlongRepository(
       lastWindowEndMs = -1L
       lastWindowTailWords = emptyList()
       restingAtHorizon = false
+      if (mutable.value.phase == ReadAlongPhase.ERROR) {
+        mutable.update { it.copy(phase = ReadAlongPhase.READY, message = null) }
+      }
     }
+  }
+
+  // ---------- Book Navigation & Search ----------
+
+  fun searchInBook(rawQuery: String, limit: Int = 80): List<ReaderSearchHit> {
+    val q = rawQuery.trim()
+    if (q.length < 2) return emptyList()
+    val lines = mutable.value.lines
+    if (lines.isEmpty()) return emptyList()
+    val sentenceById = HashMap<Long, BookSentence>(sentences.size)
+    sentences.forEach { sentenceById[it.id] = it }
+    val hits = ArrayList<ReaderSearchHit>()
+    for (line in lines) {
+      if (line.text.contains(q, ignoreCase = true)) {
+        val meta = sentenceById[line.id]
+        hits += ReaderSearchHit(
+          sentenceId = line.id,
+          chapterIndex = meta?.chapterIndex ?: 1,
+          chapterTitle = meta?.chapterTitle ?: mutable.value.title.orEmpty(),
+          text = line.text,
+          startTimeMs = line.startTimeMs,
+          isTimed = line.isTimed,
+        )
+        if (hits.size >= limit) break
+      }
+    }
+    return hits
+  }
+
+  fun firstSentenceIdForChapter(chapterIndex: Int): Long? =
+    sentences.firstOrNull { it.chapterIndex == chapterIndex }?.id
+
+  fun hasMultiChapterScripts(): Boolean {
+    val infoHash = mutable.value.track?.infoHash ?: return false
+    return store.scriptChaptersForTorrent(infoHash).size > 1
   }
 
   fun exportCurrentScriptTxt(): String {
@@ -736,23 +1272,57 @@ class DesktopReadAlongRepository(
     return ScriptExporter.toBookPlainText(mutable.value.title ?: "Audiobook Script", chapters)
   }
 
+  // ---------- Background Sync Scheduler ----------
+
+  private fun resolveAudioSource(snapshot: DesktopTrackSnapshot): String {
+    val local = localFileResolver?.invoke(snapshot.infoHash, snapshot.fileIndex)
+    if (local != null && local.isFile) return local.absolutePath
+    return snapshot.audioSourceUrlOrPath
+  }
+
+  private fun autoHealEmptyWindowIfNeeded(
+    track: ReadAlongTrack,
+    book: StoredReadAlongBook,
+    activeWinStart: Long,
+    durationMs: Long,
+  ): Boolean {
+    if (book.source != TextSyncSource.NARRATION) return false
+    if (activeWinStart in autoRetriedHoleWindows) return false
+    val winEnd = minOf(activeWinStart + 20_000L, durationMs)
+    val hasAnyTimingInWindow = baseTimings.values.any { l ->
+      l.isTimed && (l.startTimeMs in activeWinStart until winEnd || (l.startTimeMs + l.endTimeMs) / 2L in activeWinStart until winEnd)
+    }
+    if (hasAnyTimingInWindow) return false
+    autoRetriedHoleWindows += activeWinStart
+    retryReplaceWindowStarts += activeWinStart
+    store.retryWindowsRange(track, book.id, activeWinStart, winEnd, clearTimingsInRange = false)
+    Log.i(TAG, "Auto-healing empty legacy window [$activeWinStart..$winEnd)")
+    return true
+  }
+
   private suspend fun syncSchedulerLoop() {
     while (scope.isActive) {
       delay(800)
       val snap = lastTrack ?: continue
       val book = currentBook ?: continue
+      if (estimatedMode) continue
       if (book.source != TextSyncSource.NARRATION && book.source != TextSyncSource.WHISPER_SCRIPT) continue
       val mode = preferences.syncMode.value
       val fullTrack = mode == SyncMode.FULL_TRACK
       if (!readerVisible && !fullTrack) continue
       if (snap.durationMs <= 0L) continue
+      if (mutable.value.correction.phase == SyncCorrectionPhase.MATCHING) continue
       val tier = preferences.speechModelTier.value
       val modelFile = models.activeFile(tier)
       if (!modelFile.isFile) continue
 
       val track = ReadAlongTrack(snap.infoHash, snap.fileIndex)
-      val windows = store.windows(track, book.id)
       val activeWinStart = (snap.positionMs.coerceAtLeast(0L) / 20_000L) * 20_000L
+      var windows = store.windows(track, book.id)
+      val activeSyncedBefore = windows.any { activeWinStart in it.first until it.last }
+      if (activeSyncedBefore && autoHealEmptyWindowIfNeeded(track, book, activeWinStart, snap.durationMs)) {
+        windows = store.windows(track, book.id)
+      }
       val activeSynced = windows.any { activeWinStart in it.first until it.last }
       val merged = ReadAlongTimeline.mergeWindows(windows, snap.durationMs)
       val containing = merged.firstOrNull { snap.positionMs in it.first..it.last }
@@ -772,6 +1342,16 @@ class DesktopReadAlongRepository(
       )
       if (!shouldRun || nextStart == null) {
         if (nextStart == null) restingAtHorizon = true
+        val pausedReason = when {
+          !snap.isPlaying && mode == SyncMode.PLAYHEAD_ONLY && activeSynced -> "Paused (Playhead mode)"
+          nextStart == null && aheadMs > 0L -> "Synced ahead — resting"
+          else -> null
+        }
+        if (mutable.value.syncCoverage?.syncPausedReason != pausedReason) {
+          mutable.update { st ->
+            st.copy(syncCoverage = st.syncCoverage?.copy(syncPausedReason = pausedReason))
+          }
+        }
         continue
       }
       restingAtHorizon = false
@@ -802,13 +1382,19 @@ class DesktopReadAlongRepository(
     mutable.update { it.copy(preparingAhead = true) }
     val wallStart = System.nanoTime()
     try {
-      val pcm = withContext(Dispatchers.IO) {
-        FfmpegAudioDecoder.decodeWindow(snapshot.audioSourceUrlOrPath, decodeStart, decodeDur)
+      val audioSource = resolveAudioSource(snapshot)
+      val pcm = runInterruptible(Dispatchers.IO) {
+        FfmpegAudioDecoder.decodeWindow(audioSource, decodeStart, decodeDur)
       }
-      val rawWords = whisper.transcribe(modelFile, pcm, null, DesktopWhisperEngine.defaultThreads())
+      val rawWords = if (isScript) {
+        whisper.transcribeBalanced(modelFile, pcm, DesktopWhisperEngine.defaultThreads())
+      } else {
+        whisper.transcribeBalanced(modelFile, pcm, DesktopWhisperEngine.defaultThreads())
+      }
       val shifted = rawWords.map { SpeechWord(it.text, it.startMs + decodeStart, it.endMs + decodeStart) }
       val elapsedMs = ((System.nanoTime() - wallStart) / 1_000_000L).coerceAtLeast(1L)
       lastSyncSpeedRatio = (decodeDur.toFloat() / elapsedMs.toFloat()).coerceIn(0.1f, 50f)
+      consecutiveDecodeErrors = 0
 
       if (isScript) {
         val assembled = TranscriptAssembler.assembleWindow(
@@ -855,12 +1441,21 @@ class DesktopReadAlongRepository(
       }
 
       if (currentBook?.id == book.id && mutable.value.track == track) {
-        val updatedLines = buildDisplayLines(book.source, sentences, baseTimings)
-        val updatedParagraphs = buildParagraphs(book.source, book.book.chapters, sentences, updatedLines)
+        val updatedLines = buildDisplayLines(book.source, sentences, baseTimings, snapshot.durationMs)
+        // CRITICAL: For EPUB/PDF/FB2 NARRATION, keep cachedParagraphs untouched so FlowingReader
+        // NEVER recreates its sentence->paragraph map or cancels Follow-Narration mid-scroll!
+        val updatedParagraphs = if (isScript) {
+          val chapterTitle = book.book.chapters.firstOrNull()?.title ?: book.book.title
+          sentences = updatedLines.map { BookSentence(it.id, 1, chapterTitle, it.text, it.isParagraphStart) }
+          readerParagraphs(updatedLines, book.source).also { cachedParagraphs = it }
+        } else {
+          cachedParagraphs
+        }
         val windows = store.windows(track, book.id)
+        val livePos = lastTrack?.positionMs ?: snapshot.positionMs
         val cov = ReadAlongTimeline.computeSyncCoverage(
           windows = windows,
-          positionMs = lastTrack?.positionMs ?: snapshot.positionMs,
+          positionMs = livePos,
           durationMs = snapshot.durationMs,
           matchedSentences = baseTimings.size,
           totalBookSentences = sentences.size,
@@ -869,15 +1464,18 @@ class DesktopReadAlongRepository(
           syncSpeedRatio = lastSyncSpeedRatio,
           playbackSpeed = lastTrack?.speed ?: 1f,
         )
+        val stickyGap = if (isScript) SCRIPT_STICKY_GAP_MS else Long.MAX_VALUE
         mutable.update {
           it.copy(
             phase = ReadAlongPhase.READY,
             lines = updatedLines,
             paragraphs = updatedParagraphs,
-            activeLineIndex = ReadAlongTimeline.activeIndex(updatedLines, lastTrack?.positionMs ?: snapshot.positionMs, it.offsetMs),
+            activeLineIndex = ReadAlongTimeline.activeIndex(updatedLines, livePos, it.offsetMs, maxStickyGapMs = stickyGap),
             matchedSentences = baseTimings.size,
+            alignmentAttempted = true,
             preparingAhead = false,
             syncCoverage = cov,
+            syncProgress = cov.trackTimedRatio.takeIf { r -> r > 0f },
             analysisMillis = elapsedMs,
           )
         }
@@ -885,8 +1483,21 @@ class DesktopReadAlongRepository(
     } catch (ce: CancellationException) {
       throw ce
     } catch (t: Throwable) {
-      Log.w(TAG, "Window sync failed at $windowStartMs ms: ${t.message}")
-      mutable.update { it.copy(preparingAhead = false) }
+      consecutiveDecodeErrors++
+      Log.w(TAG, "Window sync failed at $windowStartMs ms (#$consecutiveDecodeErrors): ${t.message}")
+      val isScriptEmptyError = isScript && baseTimings.isEmpty() && consecutiveDecodeErrors >= 3
+      mutable.update { st ->
+        st.copy(
+          preparingAhead = false,
+          alignmentAttempted = true,
+          phase = if (isScriptEmptyError) ReadAlongPhase.ERROR else st.phase,
+          message = if (isScriptEmptyError) (t.message ?: "Could not decode audio for script generation.") else st.message,
+          syncCoverage = st.syncCoverage?.copy(
+            isSyncingNow = false,
+            syncPausedReason = "Waiting for audio buffer…",
+          ),
+        )
+      }
       delay(3_000)
     }
   }
@@ -946,11 +1557,13 @@ class DesktopReadAlongRepository(
     syncLoopJob?.cancel()
     loadJob?.cancel()
     searchJob?.cancel()
+    correctionJob?.cancel()
     scope.cancel()
     whisper.close()
   }
 
   companion object {
     private const val TAG = "DesktopReadAlong"
+    private const val SCRIPT_STICKY_GAP_MS = 12_000L
   }
 }

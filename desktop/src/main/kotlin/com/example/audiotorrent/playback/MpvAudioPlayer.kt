@@ -96,6 +96,14 @@ class MpvAudioPlayer : AutoCloseable {
     setStringProp("speed", String.format(Locale.US, "%.2f", speed.coerceIn(0.5f, 3.0f)))
   }
 
+  fun setVolume(volumePercent: Int) {
+    setStringProp("volume", volumePercent.coerceIn(0, 150).toString())
+  }
+
+  fun setMute(muted: Boolean) {
+    setStringProp("mute", if (muted) "yes" else "no")
+  }
+
   fun setVoiceBoost(enabled: Boolean) {
     if (enabled) {
       setStringProp("af", "lavfi=[highpass=f=85,dynaudnorm=f=150:g=11:p=0.92]")

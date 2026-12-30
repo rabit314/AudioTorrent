@@ -1,7 +1,9 @@
 ﻿param(
   [string]$Version = "0.9.1",
   [string]$OutZip = "d:\Work\Projects\AudioTorrent\exports\AudioTorrent-v0.9.1-win64-portable.zip",
-  [switch]$SkipGradleBuild
+  [string]$InstallDir = "",
+  [switch]$SkipGradleBuild,
+  [switch]$SkipZip
 )
 
 $ErrorActionPreference = "Stop"
@@ -98,15 +100,68 @@ if ($logContent -notmatch "SmokeTest") {
 Write-Host "=== SMOKE TEST LOG ==="
 Get-Content $logFile | Select-Object -First 30
 
-# Remove test-generated data\ so the shipped zip starts completely clean!
+# Remove test-generated data\ so the shipped build starts completely clean!
 Remove-Item $dataDir -Recurse -Force
 
-Write-Host "Creating portable zip archive: $OutZip ..."
-$outParent = Split-Path $OutZip -Parent
-New-Item -ItemType Directory -Force -Path $outParent | Out-Null
-if (Test-Path $OutZip) { Remove-Item $OutZip -Force }
+if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
+  $targetDir = [System.IO.Path]::GetFullPath($InstallDir)
+  Write-Host "Deploying in-place to $targetDir (preserving data\) ..."
 
-python -c "
+  # Refuse to overwrite if AudioTorrent.exe is currently running from $targetDir
+  $runningInTarget = Get-Process -Name "AudioTorrent" -ErrorAction SilentlyContinue | Where-Object {
+    $p = $null
+    try { $p = $_.Path } catch { $p = $null }
+    $p -and $p.StartsWith($targetDir, [System.StringComparison]::OrdinalIgnoreCase)
+  }
+  if ($runningInTarget) {
+    throw "AudioTorrent.exe is currently running from $targetDir (PID: $(($runningInTarget.Id) -join ', ')). Close it before updating."
+  }
+
+  $targetDataDir = Join-Path $targetDir "data"
+  $targetDbPath = Join-Path $targetDataDir "audiotorrent.db"
+  $hadDataDir = Test-Path $targetDataDir
+  $dbBefore = if (Test-Path $targetDbPath) { Get-Item $targetDbPath } else { $null }
+
+  New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+
+  # Replace ONLY application runtime & executable files; NEVER touch data\
+  foreach ($dirName in @("app", "runtime")) {
+    $destSub = Join-Path $targetDir $dirName
+    if (Test-Path $destSub) { Remove-Item $destSub -Recurse -Force }
+    Copy-Item -Path (Join-Path $appOut $dirName) -Destination $destSub -Recurse -Force
+  }
+  foreach ($fileName in @("AudioTorrent.exe", "README.md", "README.txt")) {
+    $srcFile = Join-Path $appOut $fileName
+    if (Test-Path $srcFile) {
+      Copy-Item -Path $srcFile -Destination (Join-Path $targetDir $fileName) -Force
+    }
+  }
+
+  if ($hadDataDir -and -not (Test-Path $targetDataDir)) {
+    throw "SAFETY FAILURE: $targetDataDir disappeared during deployment!"
+  }
+  if ($null -ne $dbBefore) {
+    if (-not (Test-Path $targetDbPath)) {
+      throw "SAFETY FAILURE: $targetDbPath missing after deployment!"
+    }
+    $dbAfter = Get-Item $targetDbPath
+    if ($dbAfter.Length -ne $dbBefore.Length -or $dbAfter.LastWriteTimeUtc -ne $dbBefore.LastWriteTimeUtc) {
+      throw "SAFETY FAILURE: $targetDbPath was modified during deployment!"
+    }
+    Write-Host "Verified preserved data\audiotorrent.db ($($dbAfter.Length) bytes, unchanged)."
+  }
+  Write-Host "========================================"
+  Write-Host "DEPLOYED IN-PLACE: $targetDir"
+  Write-Host "========================================"
+}
+
+if (-not $SkipZip) {
+  Write-Host "Creating portable zip archive: $OutZip ..."
+  $outParent = Split-Path $OutZip -Parent
+  New-Item -ItemType Directory -Force -Path $outParent | Out-Null
+  if (Test-Path $OutZip) { Remove-Item $OutZip -Force }
+
+  python -c "
 import zipfile
 from pathlib import Path
 src = Path(r'$stageRoot')
@@ -116,13 +171,16 @@ with zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6
         if p.is_file():
             zf.write(p, p.relative_to(src).as_posix())
 "
-if ($LASTEXITCODE -ne 0) { throw "Failed creating zip archive" }
+  if ($LASTEXITCODE -ne 0) { throw "Failed creating zip archive" }
 
-$zipItem = Get-Item $OutZip
-$zipSha = (Get-FileHash $OutZip -Algorithm SHA256).Hash.ToUpperInvariant()
-Write-Host "========================================"
-Write-Host "PACKAGED: $($zipItem.FullName)"
-Write-Host "SIZE_BYTES: $($zipItem.Length)"
-Write-Host "SIZE_MIB: $([math]::Round($zipItem.Length / 1MB, 2))"
-Write-Host "SHA256: $zipSha"
-Write-Host "========================================"
+  $zipItem = Get-Item $OutZip
+  $zipSha = (Get-FileHash $OutZip -Algorithm SHA256).Hash.ToUpperInvariant()
+  Write-Host "========================================"
+  Write-Host "PACKAGED: $($zipItem.FullName)"
+  Write-Host "SIZE_BYTES: $($zipItem.Length)"
+  Write-Host "SIZE_MIB: $([math]::Round($zipItem.Length / 1MB, 2))"
+  Write-Host "SHA256: $zipSha"
+  Write-Host "========================================"
+} else {
+  Write-Host "Skipped zip creation (-SkipZip). Staged app image at: $appOut"
+}

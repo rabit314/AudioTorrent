@@ -154,7 +154,7 @@ fun DesktopTorrentPreviewDialog(
                   }
                 },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().trackDesktopTextInputFocus(),
               )
             }
 

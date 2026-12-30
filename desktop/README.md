@@ -67,12 +67,18 @@ AudioTorrent\
 - **One-tap Read-Along attach:** Click **Read-Along** on any downloaded companion `.epub`, `.pdf`, `.fb2`, `.txt`, `.lrc`, or `.srt` file inside a torrent to attach it to the audiobook's tracks (with folder-aware scope selection for multi-book omnibuses).
 - **External actions:** Open safe non-audio files in your default Windows app, **Reveal in File Explorer**, or **Save copy…** anywhere on disk (direct execution of `.exe`/`.bat`/`.ps1`/`.msi`/`.apk` files is blocked for safety).
 
-### Player & Keyboard Shortcuts
-- **Controls:** Previous/Next chapter, **−10s / +30s**, Play/Pause, scrubbable seek slider, **Speed** (`0.5×–3.0×`, remembered per book), **Boost** (Voice Boost audio normalization), smart auto-rewind after pauses longer than 60 seconds, and timestamped **Bookmarks** with notes.
-- **Keyboard Shortcuts:**
+### Player, Adaptive Modes & Keyboard Shortcuts
+- **3 Player Modes:** Switch seamlessly between **Split** (side-by-side artwork/controls and Read-Along page), **Focus Reader** (distraction-free reading with compact bottom audio strip), and **Cover** (focused artwork and transport view), plus a slide-over **Chapters & Bookmarks** side panel.
+- **Controls:** Previous/Next chapter, **−10s / +30s**, Play/Pause, scrubbable seek slider, **Volume & Mute** (persisted up to 150%), **Speed** (`0.5×–3.0×`, remembered per book), **Boost** (Voice Boost audio normalization), smart auto-rewind after pauses longer than 60 seconds, and timestamped **Bookmarks** with one-click quote capture from the active sentence.
+- **Focus-Safe Keyboard Shortcuts** (automatically suspended while typing in text fields):
   - `Space` — Play / Pause
-  - `←` (Left arrow) — Back 10 seconds
-  - `→` (Right arrow) — Forward 30 seconds
+  - `←` / `J` — Back 10 seconds
+  - `→` / `L` — Forward 30 seconds
+  - `↑` / `↓` — Volume +5% / −5%
+  - `M` — Mute / Unmute
+  - `F` — Toggle Follow narration (in Player)
+  - `Ctrl+F` — Search inside the Read-Along book (in Player)
+  - `Esc` — Close side panel / exit Focus Reader / navigate back
 
 ### Synchronized Read-Along, Book Images & Whisper Scripts
 - **Find book text:** Inside the Player, click **Find book text** (or **Replace edition**) to search **Randombook (`randombook.org`, `libgen.pw`, `libgen.xyz`) → LibGen → Z-Library → WeLib → Project Gutenberg**, showing subtle file sizes (`KB/MB/GB`) when available. When direct sources return no editions, clear **Open Z-Library** / **Open WeLib** prompt buttons appear automatically.
@@ -83,7 +89,7 @@ AudioTorrent\
   - **Accurate (`base.en-q8_0`, 82 MB)** — default balanced choice for desktop CPUs.
   - **High Accuracy (`small.en-q5_1`, 190 MB)** — best punctuation and hard accents on modern PCs.
 - **Generate script from audio:** Click **Generate script** if no ebook exists, then export via the Tune (`⚙`) button → **Export .txt**, **Export .srt**, or **Export book**.
-- **Sync controls:** Click the status chip (`Synced` / `Syncing…`) to switch speech models, lookahead horizon (**Playhead +1 min**, **Balanced 5m/3m**, **Extended 15m/10m**, **Full track**), text size, Serif/Sans font, nudge sync offset (`±0.5s`), or click **Re-sync passage** to re-align a multi-window span. Long-press any sentence to sync it to the current audio position.
+- **Follow-Text & Sync Controls:** Read-Along smoothly tracks and centers the active sentence inside long paragraphs; scrolling manually pauses auto-follow and shows a floating **"Follow narration"** pill so you can browse freely and snap back anytime. Click the header pill (`Synced` / `Syncing…`) to switch speech models, lookahead horizon (**Playhead +1 min**, **Balanced 5m/3m**, **Extended 15m/10m**, **Full track**), click the Appearance (`Aa`) button for text size, Serif/Sans font, and column width (**Narrow / Medium / Wide**), use **Book Nav & Search** to jump chapters or search inside the book, or open **Correct Sync** (or right-click any sentence) to align audio to an exact sentence with one-click **Undo**.
 - **Site verification popup:** If LibGen, WeLib, or Z-Library asks you to verify you're human or log in, a built-in Edge WebView2 window opens (saving cookies strictly inside `data\webview\`). Complete the check and click **Use This Page** (or **Download**). If Windows WebView2 Runtime is missing on an older PC, click **Open in Browser** to download manually and import the file.
 
 ### Themes

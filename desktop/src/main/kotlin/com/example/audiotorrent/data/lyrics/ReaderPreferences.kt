@@ -121,6 +121,28 @@ enum class SpeechModelTier(
   }
 }
 
+enum class DesktopPlayerMode(val label: String) {
+  SPLIT("Split"),
+  FOCUS_READER("Focus Reader"),
+  COVER("Cover");
+
+  companion object {
+    fun fromPersisted(raw: String?): DesktopPlayerMode =
+      entries.firstOrNull { it.name == raw } ?: SPLIT
+  }
+}
+
+enum class ReaderColumnWidth(val label: String, val maxWidthDp: Int) {
+  NARROW("Narrow", 580),
+  MEDIUM("Medium", 700),
+  WIDE("Wide", 880);
+
+  companion object {
+    fun fromPersisted(raw: String?): ReaderColumnWidth =
+      entries.firstOrNull { it.name == raw } ?: MEDIUM
+  }
+}
+
 /** Portable app-wide reading, theme, and sync preferences backed by `data/prefs/readalong_reader.json`. */
 class ReaderPreferences {
   private val preferences = PortableJsonPrefs("readalong_reader")
@@ -192,6 +214,12 @@ class ReaderPreferences {
   private val speechModelTierState = MutableStateFlow(SpeechModelTier.fromPersisted(preferences.getString("speech_model_tier", null)))
   val speechModelTier = speechModelTierState.asStateFlow()
 
+  private val playerModeState = MutableStateFlow(DesktopPlayerMode.fromPersisted(preferences.getString("desktop_player_mode", null)))
+  val playerMode = playerModeState.asStateFlow()
+
+  private val columnWidthState = MutableStateFlow(ReaderColumnWidth.fromPersisted(preferences.getString("reader_column_width", null)))
+  val columnWidth = columnWidthState.asStateFlow()
+
   fun setTextSize(value: Int) {
     val next = normalize(value)
     size.value = next
@@ -238,6 +266,16 @@ class ReaderPreferences {
   fun setSpeechModelTier(tier: SpeechModelTier) {
     speechModelTierState.value = tier
     preferences.edit { putString("speech_model_tier", tier.name) }
+  }
+
+  fun setPlayerMode(mode: DesktopPlayerMode) {
+    playerModeState.value = mode
+    preferences.edit { putString("desktop_player_mode", mode.name) }
+  }
+
+  fun setColumnWidth(width: ReaderColumnWidth) {
+    columnWidthState.value = width
+    preferences.edit { putString("reader_column_width", width.name) }
   }
 
   fun toBackupRecord(homeDiscoverySource: String): BackupPreferencesRecord {

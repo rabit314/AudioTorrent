@@ -65,7 +65,16 @@ KEY FEATURES
     High Accuracy (small.en-q5_1, 190 MB)
 - Export generated scripts to .txt, whole-book .txt, or .srt.
 - 10 paired Light/Dark themes (Dark Forest, Soft Sage, etc.), Accent, OLED, Contrast.
-- Shortcuts: Space = Play/Pause, Left Arrow = -10s, Right Arrow = +30s.
+- Desktop-native Studio UI: crisp ClearType text, high-quality artwork scaling,
+  themed Windows title bar, persistent window bounds, visible scrollbars, hover shelf
+  navigation, right-click context menus, and persistent Now Playing dock with volume.
+- Adaptive 3-Mode Player (Split / Focus Reader / Cover) with slide-over Chapters &
+  Bookmarks panel, smooth sentence-level Follow-Text with floating "Follow narration"
+  resume pill, centered book-width page (Narrow / Medium / Wide), in-book search, and
+  interactive Correct Sync + Undo.
+- Shortcuts (suspended while typing in text fields):
+    Space = Play/Pause, Left/J = -10s, Right/L = +30s, Up/Down = Volume +/-5%,
+    M = Mute, F = Follow narration, Ctrl+F = Search in Book, Esc = Back / Close panel.
 
 TROUBLESHOOTING
 ---------------

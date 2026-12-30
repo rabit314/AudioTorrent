@@ -69,7 +69,7 @@ fun ThemeCustomizationSection(
     }
     Text(
       text = when (appearance.mode) {
-        ThemeMode.SYSTEM -> "Follows Android theme · ${appearance.lightTheme.label} (day) / ${appearance.darkTheme.label} (night)"
+        ThemeMode.SYSTEM -> "Follows system theme · ${appearance.lightTheme.label} (day) / ${appearance.darkTheme.label} (night)"
         ThemeMode.LIGHT -> "Using ${appearance.lightTheme.label} · Night pair: ${appearance.darkTheme.label}"
         ThemeMode.DARK -> "Using ${appearance.darkTheme.label} · Day pair: ${appearance.lightTheme.label}"
       },

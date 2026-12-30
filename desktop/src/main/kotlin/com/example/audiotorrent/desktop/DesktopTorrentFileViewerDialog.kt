@@ -28,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toComposeImageBitmap
@@ -386,6 +387,7 @@ private fun DesktopPdfViewerBody(
               bitmap = bmp,
               contentDescription = "PDF page ${pageIndex + 1} of $totalPages",
               contentScale = ContentScale.Fit,
+              filterQuality = FilterQuality.High,
               modifier = Modifier
                 .fillMaxSize()
                 .padding(16.dp)
@@ -443,6 +445,7 @@ private fun DesktopPdfViewerBody(
                 label = { Text("Page (1–$totalPages)") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
+                modifier = Modifier.trackDesktopTextInputFocus(),
               )
             },
             confirmButton = {
@@ -643,6 +646,7 @@ private fun DesktopEbookPreviewViewerBody(
                   bitmap = bmp,
                   contentDescription = placement.altText.ifBlank { "Illustration" },
                   contentScale = ContentScale.Fit,
+                  filterQuality = FilterQuality.High,
                   modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 100.dp, max = 380.dp)
