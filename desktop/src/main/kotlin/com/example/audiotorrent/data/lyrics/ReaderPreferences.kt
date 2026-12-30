@@ -132,14 +132,15 @@ enum class DesktopPlayerMode(val label: String) {
   }
 }
 
-enum class ReaderColumnWidth(val label: String, val maxWidthDp: Int) {
+enum class ReaderColumnWidth(val label: String, val maxWidthDp: Int?) {
   NARROW("Narrow", 580),
   MEDIUM("Medium", 700),
-  WIDE("Wide", 880);
+  WIDE("Wide", 880),
+  FULL("Full", null);
 
   companion object {
     fun fromPersisted(raw: String?): ReaderColumnWidth =
-      entries.firstOrNull { it.name == raw } ?: MEDIUM
+      entries.firstOrNull { it.name == raw } ?: FULL
   }
 }
 

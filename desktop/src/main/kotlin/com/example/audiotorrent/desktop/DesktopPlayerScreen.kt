@@ -44,7 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.audiotorrent.data.AudioFile
@@ -732,7 +732,7 @@ fun DesktopPlayerScreen(
                       textSizeSp = textSize,
                       lineSpacingExtraSp = spacingPref.extraSp,
                       fontFamily = composeFont,
-                      columnMaxWidth = columnWidth.maxWidthDp.dp,
+                      columnMaxWidth = columnWidth.maxWidthDp?.dp ?: Dp.Unspecified,
                       palette = palette,
                       activeSentenceId = activeId,
                       selectedSentenceId = selectedId,
@@ -2080,7 +2080,7 @@ private fun DesktopReaderAppearanceDialog(
         }
 
         Text("Reading column width", style = MaterialTheme.typography.labelLarge)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
           ReaderColumnWidth.entries.forEach { width ->
             FilterChip(selected = columnWidth == width, onClick = { onColumnWidthChange(width) }, label = { Text(width.label) })
           }

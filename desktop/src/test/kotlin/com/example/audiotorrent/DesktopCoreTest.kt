@@ -377,7 +377,9 @@ class DesktopCoreTest {
     assertTrue((clamped.xDp ?: -999) >= -40)
     assertTrue((clamped.yDp ?: -999) >= 0)
 
-    // Reader preferences persist playerMode and columnWidth
+    // Reader preferences default to Full width and persist playerMode & columnWidth
+    assertEquals(ReaderColumnWidth.FULL, ReaderColumnWidth.fromPersisted(null))
+    assertNull(ReaderColumnWidth.FULL.maxWidthDp)
     val prefs = ReaderPreferences()
     val prevMode = prefs.playerMode.value
     val prevWidth = prefs.columnWidth.value

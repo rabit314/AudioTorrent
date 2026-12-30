@@ -70,7 +70,7 @@ KEY FEATURES
   navigation, right-click context menus, and persistent Now Playing dock with volume.
 - Adaptive 3-Mode Player (Split / Focus Reader / Cover) with slide-over Chapters &
   Bookmarks panel, smooth sentence-level Follow-Text with floating "Follow narration"
-  resume pill, centered book-width page (Narrow / Medium / Wide), in-book search, and
+  resume pill, configurable reading width (Full by default, plus Wide / Medium / Narrow), in-book search, and
   interactive Correct Sync + Undo.
 - Shortcuts (suspended while typing in text fields):
     Space = Play/Pause, Left/J = -10s, Right/L = +30s, Up/Down = Volume +/-5%,

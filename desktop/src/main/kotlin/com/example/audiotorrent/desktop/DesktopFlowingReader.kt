@@ -128,8 +128,9 @@ fun DesktopFlowingReader(
 
   val density = LocalDensity.current.density
   val fontScale = LocalDensity.current.fontScale
+  val colKey = if (columnMaxWidth == Dp.Unspecified) "full" else columnMaxWidth.value.roundToInt().toString()
   val currentMetrics = if (viewportWidth > 0) {
-    "$viewportWidth:$textSizeSp:$fontScale:$density:${fontFamily.hashCode()}:$lineSpacingExtraSp:${columnMaxWidth.value}"
+    "$viewportWidth:$textSizeSp:$fontScale:$density:${fontFamily.hashCode()}:$lineSpacingExtraSp:$colKey"
   } else null
 
   fun TextLayoutResult.matchesCurrentMetrics(): Boolean =
@@ -305,9 +306,14 @@ fun DesktopFlowingReader(
         key = { _, it -> it.key },
         contentType = { _, it -> if (it.image != null) "image" else "paragraph" },
       ) { index, block ->
+        val widthModifier = if (columnMaxWidth == Dp.Unspecified) {
+          Modifier.fillMaxWidth()
+        } else {
+          Modifier.widthIn(max = columnMaxWidth).fillMaxWidth()
+        }
         val img = block.image
         if (img != null) {
-          Box(Modifier.widthIn(max = columnMaxWidth).fillMaxWidth()) {
+          Box(widthModifier) {
             InlineBookImageCard(
               image = img,
               palette = palette,
@@ -317,7 +323,7 @@ fun DesktopFlowingReader(
         } else {
           val localActiveId = activeSentenceId?.takeIf { sentenceToParagraphIndex[it] == index }
           val localSelectedId = selectedSentenceId?.takeIf { sentenceToParagraphIndex[it] == index }
-          Box(Modifier.widthIn(max = columnMaxWidth).fillMaxWidth()) {
+          Box(widthModifier) {
             DesktopReaderParagraphBlock(
               block = block,
               textSizeSp = textSizeSp,
